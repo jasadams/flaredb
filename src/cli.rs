@@ -332,13 +332,12 @@ pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usi
 /// The most the Parquet footer cache starts with.
 const MAX_FOOTER_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
-/// The size the server starts `DataFusion`'s file metadata cache (Parquet
-/// footers and page indexes) with: 5% of the shared memory limit, at most
-/// 512 MiB. It is a ceiling outside the shared pool, in the headroom the limit
-/// leaves. `SET datafusion.runtime.metadata_cache_limit` changes it.
+/// The size of the server's `DataFusion` file metadata cache (Parquet footers
+/// and page indexes): 10% of the shared memory limit, at most 512 MiB. It is a
+/// ceiling outside the shared pool, in the headroom the limit leaves.
 #[must_use]
 pub fn footer_cache_bytes(memory_limit: usize) -> usize {
-    (memory_limit / 20).min(MAX_FOOTER_CACHE_BYTES)
+    (memory_limit / 10).min(MAX_FOOTER_CACHE_BYTES)
 }
 
 /// Resolve `--upsert-key-memory`, the limit all upsert tables share. An
@@ -365,9 +364,9 @@ pub fn resolve_upsert_key_memory(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_footer_cache_starts_at_five_percent_of_the_memory_limit_up_to_512_mib() {
+    fn the_footer_cache_is_ten_percent_of_the_memory_limit_up_to_512_mib() {
         const MIB: usize = 1024 * 1024;
-        assert_eq!(super::footer_cache_bytes(256 * MIB), 256 * MIB / 20);
+        assert_eq!(super::footer_cache_bytes(256 * MIB), 256 * MIB / 10);
         assert_eq!(super::footer_cache_bytes(64 * 1024 * MIB), 512 * MIB);
     }
 

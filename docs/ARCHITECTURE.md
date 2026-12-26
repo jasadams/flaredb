@@ -511,8 +511,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.
   `--column-cache-size` (default `auto`, 20% of `--memory-limit`, as StarRocks sizes its data cache).
 - **Footer cache**: DataFusion's file metadata cache, on the query runtime, bounded in bytes
-  and outside the shared pool. It starts at the smaller of 512 MiB and 5% of `--memory-limit`;
-  `SET datafusion.runtime.metadata_cache_limit` changes it. For a file of 1M wide rows (105
+  and outside the shared pool. Its size is the smaller of 512 MiB and 10% of `--memory-limit`
+  (`SET` does nothing at the query entry points). For a file of 1M wide rows (105
   columns) an entry is about 97 KB with the footer alone and 3.87 MB with page indexes, which
   only filtered scans load. When the files read do not all fit, entries are evicted and read
   again. A file is looked up by its path and the size its Iceberg manifest records, with a

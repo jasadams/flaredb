@@ -48,8 +48,7 @@ pub(crate) struct ForeignPinnedTable {
 /// The one table view a statement resolved.
 #[derive(Debug, Clone)]
 pub(crate) enum SegmentCapture {
-    /// One of the table's own snapshots, and the footer cache its provider
-    /// scans with.
+    /// One of the table's own snapshots.
     Native(Arc<TableSnapshot>),
     /// A foreign table pinned by our Iceberg scan provider.
     Foreign(Arc<ForeignPinnedTable>),

@@ -490,9 +490,8 @@ impl ParquetSegment {
     /// order (FLA-105).
     /// The footer of this segment's remote file, from the shared footer cache.
     /// The handle keeps none of it: a footer grows with columns times row
-    /// groups, and only the cache can evict it. The file's size comes from a
-    /// live `store.head()`, not the catalog `size_bytes`, so a rewritten object
-    /// is read at its real size (FLA-120).
+    /// groups, and only the cache can evict it. The file's size is the one the
+    /// catalog records from the Iceberg manifest.
     async fn segment_footer_metadata(
         &self,
         footers: &Arc<FileMetadataCache>,

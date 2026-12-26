@@ -170,8 +170,7 @@ impl AsyncFileReader for CachedIcebergReader {
                 });
             let metadata = match cached {
                 Some(cached)
-                    if (!self.column_index || cached.column_index().is_some())
-                        && (!self.offset_index || cached.offset_index().is_some()) =>
+                    if !lacks_wanted_index(&cached, self.column_index, self.offset_index) =>
                 {
                     return Ok(cached);
                 }
@@ -197,6 +196,23 @@ impl AsyncFileReader for CachedIcebergReader {
             Ok(metadata)
         })
     }
+}
+
+/// Whether the file has a page index of a wanted kind that `metadata` does not
+/// hold. A file written without one (`PyIceberg`'s default) has nothing to add.
+fn lacks_wanted_index(metadata: &ParquetMetaData, column_index: bool, offset_index: bool) -> bool {
+    let columns = || {
+        metadata
+            .row_groups()
+            .iter()
+            .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
+    };
+    (column_index
+        && metadata.column_index().is_none()
+        && columns().any(|column| column.column_index_offset().is_some()))
+        || (offset_index
+            && metadata.offset_index().is_none()
+            && columns().any(|column| column.offset_index_offset().is_some()))
 }
 
 #[cfg(test)]
@@ -249,11 +265,17 @@ mod tests {
     }
 
     fn metadata() -> Arc<ParquetMetaData> {
+        metadata_written_with(None)
+    }
+
+    fn metadata_written_with(
+        properties: Option<parquet::file::properties::WriterProperties>,
+    ) -> Arc<ParquetMetaData> {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let batch =
             RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![7, 9]))])
                 .expect("physical batch");
-        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).expect("writer");
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, properties).expect("writer");
         writer.write(&batch).expect("write physical rows");
         let bytes = writer.into_inner().expect("finish parquet");
         Arc::new(
@@ -369,6 +391,44 @@ mod tests {
             .expect("its own footer");
         assert_eq!(loads.load(Ordering::Relaxed), 2);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_without_page_indexes_is_served_from_its_cached_footer() {
+        let properties = parquet::file::properties::WriterProperties::builder()
+            .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let footer = metadata_written_with(Some(properties));
+        assert!(
+            footer
+                .row_group(0)
+                .column(0)
+                .column_index_offset()
+                .is_none()
+        );
+        assert!(
+            footer
+                .row_group(0)
+                .column(0)
+                .offset_index_offset()
+                .is_none()
+        );
+        let cache = footers();
+        let loads = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let open = || {
+            let reader = Box::new(ConfiguredReader {
+                metadata: Arc::clone(&footer),
+                loads: loads.clone(),
+                observed_options: observed.clone(),
+            });
+            wrap_reader(cache.clone(), &context(), reader).expect("wrap configured reader")
+        };
+        let cold = open().get_metadata(None).await.expect("configured footer");
+        let warm = open().get_metadata(None).await.expect("warm footer");
+        assert!(Arc::ptr_eq(&cold, &warm));
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
