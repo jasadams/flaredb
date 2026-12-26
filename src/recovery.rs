@@ -715,7 +715,6 @@ fn live_provider(
             Arc::clone(schema),
             Vec::new(),
             Arc::clone(mutable_segments),
-            Arc::clone(&repl_state.parquet_metadata_cache),
         )?
         .with_object_store_config(repl_state.object_store_config.clone())
         // The process-wide index LRU caches, as OlapSchema's tables use: a live

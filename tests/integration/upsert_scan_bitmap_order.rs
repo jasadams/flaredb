@@ -231,7 +231,7 @@ async fn upsert_scan_group_by_counts_are_exact_and_stable() {
     ];
 
     for iteration in 0..20 {
-        let result = crate::common::scan_aggregate(&segment, None, None, None, &request)
+        let result = crate::common::scan_aggregate(&segment, None, None, &request)
             .await
             .unwrap_or_else(|e| panic!("query failed on iteration {iteration}: {e:#}"));
         let observed = extract_counts(&result);

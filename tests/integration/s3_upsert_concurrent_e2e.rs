@@ -222,14 +222,12 @@ fn build_session(
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         32 * 1024 * 1024,
     ));
-    let pq_cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(256));
 
     let olap_schema = OlapSchema::new(
         Arc::clone(catalog),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         None,
-        Arc::clone(&pq_cache),
     )
     .with_object_store_config(Some(Arc::clone(config)))
     .with_bitmap_registry(Arc::clone(bitmaps));

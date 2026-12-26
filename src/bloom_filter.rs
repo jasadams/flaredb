@@ -942,6 +942,10 @@ mod tests {
             }
         }
 
+        fn footers() -> Arc<datafusion::execution::cache::cache_manager::FileMetadataCache> {
+            Arc::new(datafusion::execution::cache::default_cache::DefaultCache::new(1 << 20))
+        }
+
         #[tokio::test]
         async fn segment_remote_bloom_coverage_accumulates_a_then_b_then_a() {
             use crate::segment_query::Segment;
@@ -980,13 +984,13 @@ mod tests {
             assert!(!temporary.path().join("data.parquet").exists());
             let a = absent_request("A");
             let b = absent_request("B");
-            segment.ensure_bloom(&a).await.unwrap();
+            segment.ensure_bloom(&footers(), &a).await.unwrap();
             assert!(segment.can_prune(&a));
             assert!(!segment.can_prune(&b), "loading A must not mark B covered");
-            segment.ensure_bloom(&b).await.unwrap();
+            segment.ensure_bloom(&footers(), &b).await.unwrap();
             assert!(segment.can_prune(&a));
             assert!(segment.can_prune(&b));
-            segment.ensure_bloom(&a).await.unwrap();
+            segment.ensure_bloom(&footers(), &a).await.unwrap();
             assert!(segment.can_prune(&a));
             assert!(segment.can_prune(&b));
             let mut present = a;
@@ -1055,12 +1059,12 @@ mod tests {
             )
             .await;
             let absent = absent_request("A");
-            new.ensure_bloom(&absent).await.unwrap();
+            new.ensure_bloom(&footers(), &absent).await.unwrap();
             assert!(
                 !new.can_prune(&absent),
                 "new immutable generation contains m"
             );
-            old.ensure_bloom(&absent).await.unwrap();
+            old.ensure_bloom(&footers(), &absent).await.unwrap();
             assert!(
                 old.can_prune(&absent),
                 "late old generation still proves m absent"

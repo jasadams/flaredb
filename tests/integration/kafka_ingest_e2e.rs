@@ -32,7 +32,6 @@ use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::live_table::{LiveTable, new_live_table_registry};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask};
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
@@ -218,14 +217,12 @@ async fn register(
             })
         })
         .collect();
-    let cache = Arc::new(ParquetMetadataCache::new(16));
     let bitmaps: BitmapRegistry = new_bitmap_registry();
     let provider = Arc::new(
         LiveTable::new(
             Arc::clone(&schema),
             Vec::new(),
             Arc::new(RwLock::new(segments.clone())),
-            cache,
         )
         .unwrap()
         .with_bitmap_registry(Arc::clone(&bitmaps)),
@@ -432,13 +429,11 @@ async fn an_active_partition_cannot_be_registered_again() {
         .await
         .unwrap();
     let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
-    let cache = Arc::new(ParquetMetadataCache::new(16));
     let provider = Arc::new(
         LiveTable::new(
             Arc::clone(&schema),
             Vec::new(),
             Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
-            cache,
         )
         .unwrap(),
     );

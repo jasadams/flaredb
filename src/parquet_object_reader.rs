@@ -16,7 +16,7 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 
 /// Storage-owned Parquet byte-range access used by data, metadata, and blooms.
-/// Callers loading metadata must supply the live file size; readers constructed
+/// Callers loading metadata must supply the file's size; readers constructed
 /// with cached metadata need no HEAD or footer reads.
 /// Metadata policy remains owned by the caller; reads never consult the catalog
 /// for object sizes or hide storage errors.
@@ -25,7 +25,6 @@ pub struct ObjectStoreParquetReader {
     store: Arc<dyn ObjectStore>,
     path: object_store::path::Path,
     file_size: u64,
-    metadata_size_hint: Option<usize>,
 }
 
 impl ObjectStoreParquetReader {
@@ -34,17 +33,11 @@ impl ObjectStoreParquetReader {
             store,
             path,
             file_size: 0,
-            metadata_size_hint: None,
         }
     }
 
     pub(crate) const fn with_file_size(mut self, file_size: u64) -> Self {
         self.file_size = file_size;
-        self
-    }
-
-    pub(crate) const fn with_footer_size_hint(mut self, hint: usize) -> Self {
-        self.metadata_size_hint = Some(hint);
         self
     }
 }
@@ -79,8 +72,7 @@ impl AsyncFileReader for ObjectStoreParquetReader {
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
         async move {
             let mut reader = ParquetMetaDataReader::new()
-                .with_metadata_options(options.map(|options| options.metadata_options().clone()))
-                .with_prefetch_hint(self.metadata_size_hint);
+                .with_metadata_options(options.map(|options| options.metadata_options().clone()));
             reader = reader.with_decryption_properties(
                 options
                     .and_then(ArrowReaderOptions::file_decryption_properties)

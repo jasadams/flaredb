@@ -26,7 +26,6 @@ use crate::index_state::{
     INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes, SidecarKind,
 };
 use crate::ingestion::live_table::LiveTable;
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
@@ -40,7 +39,6 @@ pub struct RecoveryTargets<'a> {
     /// Receives each upsert table's primary-key index.
     pub pk_index_registry: &'a PkIndexRegistry,
     /// Caches holding entries for index files that a stale binding retires.
-    pub parquet_metadata_cache: &'a ParquetMetadataCache,
     pub star_tree_cache: &'a StarTreeIndexCache,
     pub inverted_cache: &'a InvertedIndexCache,
     pub bloom_cache: &'a BloomFilterCache,
@@ -410,7 +408,6 @@ fn retire_sidecars(targets: RecoveryTargets<'_>, segment_dir: &Path) -> Result<(
                 .file_name()
                 .is_some_and(|name| name == "data.parquet" || name == INDEXES_FILENAME)
         {
-            targets.parquet_metadata_cache.invalidate(&path);
             targets.star_tree_cache.invalidate(&path);
             targets.inverted_cache.invalidate(&path);
             targets.bloom_cache.invalidate(&path);

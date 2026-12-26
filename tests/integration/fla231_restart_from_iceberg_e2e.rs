@@ -967,7 +967,6 @@ async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
             sink: &sink,
             bitmap_registry: &bitmaps,
             pk_index_registry: &pk,
-            parquet_metadata_cache: &caches.metadata,
             star_tree_cache: &caches.star_tree,
             inverted_cache: &caches.inverted,
             bloom_cache: &caches.bloom,

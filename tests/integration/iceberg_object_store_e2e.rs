@@ -21,7 +21,6 @@ use rust_olap::iceberg_object_store::ObjectStoreStorageFactory;
 use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::object_storage::{ObjectStorageConfig, build_object_store};
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
@@ -132,7 +131,7 @@ async fn scan_ids(
             ))
         })
         .collect();
-    let table = FlareTable::new(schema(), segments, Arc::new(ParquetMetadataCache::new(0)));
+    let table = FlareTable::new(schema(), segments);
     let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
     ctx.runtime_env().register_object_store(
         &url::Url::parse(&format!("s3://{bucket}/")).expect("url"),

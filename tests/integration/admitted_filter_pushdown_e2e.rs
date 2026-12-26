@@ -16,7 +16,6 @@ use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
@@ -58,16 +57,9 @@ fn frozen() -> (TempDir, Arc<FlareTable>) {
     ));
     let hot = Arc::new(MutableSegment::new(schema(), 0, 0));
     hot.append(batch(&[0, 9]), 1).unwrap();
-    let cache = Arc::new(ParquetMetadataCache::new(0));
-    let live = LiveTable::new(
-        schema(),
-        vec![sealed],
-        Arc::new(RwLock::new(vec![hot])),
-        Arc::clone(&cache),
-    )
-    .unwrap();
+    let live = LiveTable::new(schema(), vec![sealed], Arc::new(RwLock::new(vec![hot]))).unwrap();
     let snapshot = live.snapshot().unwrap();
-    (directory, Arc::new(FlareTable::over(snapshot, cache)))
+    (directory, Arc::new(FlareTable::over(snapshot)))
 }
 
 fn volatile_counter(counter: Arc<AtomicUsize>) -> datafusion::logical_expr::ScalarUDF {

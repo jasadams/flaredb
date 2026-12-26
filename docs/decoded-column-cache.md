@@ -12,8 +12,8 @@ recently used entries it would displace; those entries are then evicted before d
 Entries a running query still holds are never displaced, because that frees no pool memory.
 Otherwise the fill is refused before any decoding and the scan streams the file uncached.
 The size of a fill is taken from the file's own Parquet footer, which the scan already
-holds (the metadata cache or a preloaded footer; for a remote object the identity the scan
-verified, so no extra request), plus one validity bit per row. Booleans take one bit per row
+holds (the metadata cache or a preloaded footer), so sizing adds no request, plus one
+validity bit per row. Booleans take one bit per row
 and fixed-width columns their exact width. A variable-width column takes its uncompressed
 column-chunk bytes (the value plus a 4-byte length per row, close to the Arrow data plus
 offsets) and at least 4 bytes per row; a dictionary-encoded chunk, whose pages hold only the

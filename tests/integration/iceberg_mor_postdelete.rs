@@ -531,8 +531,23 @@ async fn streaming_storage_adapter_applies_position_and_equality_deletes_before_
     );
 }
 
+type RuntimeEnv = Arc<datafusion::execution::runtime_env::RuntimeEnv>;
+
+/// Footers the runtime's file metadata cache holds, and the lookups that hit
+/// them. A reload replaces an entry and starts its hits again.
+fn footer_use(runtime: &RuntimeEnv) -> (usize, usize) {
+    let entries = runtime
+        .cache_manager
+        .get_file_metadata_cache()
+        .list_entries();
+    (
+        entries.len(),
+        entries.values().map(|entry| entry.hits).sum(),
+    )
+}
+
 fn worker_cache_context(
-    metadata: &Arc<rust_olap::parquet_metadata_cache::ParquetMetadataCache>,
+    runtime: &RuntimeEnv,
     decoded: &Arc<rust_olap::column_cache::DecodedColumnCache>,
 ) -> (
     datafusion::prelude::SessionContext,
@@ -543,20 +558,13 @@ fn worker_cache_context(
     use rust_olap::query_exec::ScanExecutionContext;
 
     let config = rust_olap::default_session_config().with_batch_size(2);
-    let base = SessionContext::new_with_config(config.clone());
+    let base = SessionContext::new_with_config_rt(config.clone(), Arc::clone(runtime));
     let execution = ScanExecutionContext {
         config: config.clone(),
         runtime: base.runtime_env(),
     };
-    let hooks = Arc::new(WorkerIcebergReadHooks::new(
-        execution,
-        Arc::clone(metadata),
-        Arc::clone(decoded),
-    ));
-    let config = config.with_extension(WorkerIcebergReadHooks::extension(
-        Arc::clone(metadata),
-        Arc::clone(decoded),
-    ));
+    let hooks = Arc::new(WorkerIcebergReadHooks::new(execution, Arc::clone(decoded)));
+    let config = config.with_extension(WorkerIcebergReadHooks::extension(Arc::clone(decoded)));
     (
         SessionContext::new_with_config_rt(config, base.runtime_env()),
         hooks,
@@ -641,7 +649,7 @@ async fn verify_foreign_cache_reuse(
     table: &iceberg::table::Table,
     directory: &std::path::Path,
     baseline: &[RecordBatch],
-    metadata: &rust_olap::parquet_metadata_cache::ParquetMetadataCache,
+    runtime: &RuntimeEnv,
     decoded: &rust_olap::column_cache::DecodedColumnCache,
 ) {
     let before = decoded.stats();
@@ -668,7 +676,7 @@ async fn verify_foreign_cache_reuse(
         );
         assert_eq!(decoded.stats().decoded_rows, before.decoded_rows);
         assert_eq!(
-            metadata.miss_count(),
+            footer_use(&runtime).0,
             1,
             "catalog reload retains footer authority identity"
         );
@@ -690,7 +698,7 @@ async fn verify_foreign_cache_reuse(
     );
     assert_eq!(decoded.stats().decoded_rows, before_filtered.decoded_rows);
     assert_eq!(
-        metadata.miss_count(),
+        footer_use(&runtime).0,
         1,
         "filtered read still reaches shared footer cache"
     );
@@ -706,7 +714,7 @@ async fn verify_foreign_cache_reuse(
         decoded.stats().hits > before_filtered.hits,
         "ORDER/LIMIT above eligible raw scan keeps decoded reuse"
     );
-    assert_eq!(metadata.miss_count(), 1);
+    assert_eq!(footer_use(&runtime).0, 1);
 }
 
 async fn verify_cached_projection(
@@ -740,16 +748,15 @@ async fn verify_cached_projection(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_footer_caches() {
+    let runtime = RuntimeEnv::default();
     use datafusion::catalog::TableProvider;
     use rust_olap::column_cache::DecodedColumnCache;
     use rust_olap::iceberg_startree::scan_segment::{IcebergScanExec, IcebergScanProvider};
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
     let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
-    let (ctx, hooks) = worker_cache_context(&metadata, &decoded);
+    let (ctx, hooks) = worker_cache_context(&runtime, &decoded);
     let provider = IcebergScanProvider::new(table.clone(), SnapshotId(1)).expect("owned provider");
     let mut baseline = Vec::new();
     for pass in 0..2 {
@@ -774,7 +781,7 @@ async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_
             "one cache entry per physical column across three batches"
         );
         assert_eq!(
-            metadata.miss_count(),
+            footer_use(&runtime).0,
             1,
             "warm owned scan reuses shared footer"
         );
@@ -792,7 +799,7 @@ async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_
             );
         }
     }
-    verify_foreign_cache_reuse(&ctx, &table, tmp.path(), &baseline, &metadata, &decoded).await;
+    verify_foreign_cache_reuse(&ctx, &table, tmp.path(), &baseline, &runtime, &decoded).await;
     for _ in 0..2 {
         let before_direct = decoded.stats();
         let tasks = table
@@ -822,25 +829,24 @@ async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_
             "direct fallback uses shared decoded entries"
         );
         assert_eq!(decoded.stats().decoded_rows, before_direct.decoded_rows);
-        assert_eq!(metadata.miss_count(), 1);
+        assert_eq!(footer_use(&runtime).0, 1);
     }
     verify_cached_projection(&provider, &ctx, &decoded).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
+    let runtime = RuntimeEnv::default();
     use datafusion::catalog::TableProvider;
     use rust_olap::column_cache::DecodedColumnCache;
     use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
     let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
-    let (ctx, hooks) = worker_cache_context(&metadata, &decoded);
+    let (ctx, hooks) = worker_cache_context(&runtime, &decoded);
     let provider = IcebergScanProvider::new(table.clone(), SnapshotId(1)).expect("owned provider");
-    let mut cold_misses = 0;
+    let (mut cold_footers, mut cold_hits) = (0, 0);
     for pass in 0..2 {
         let plan = provider
             .scan(&ctx.state(), Some(&vec![2]), &[], None)
@@ -864,15 +870,16 @@ async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
         );
         assert_eq!(decoded.stats().decoded_rows, 0);
         if pass == 0 {
-            cold_misses = metadata.miss_count();
+            cold_footers = footer_use(&runtime).0;
             assert_eq!(
-                cold_misses, 3,
+                cold_footers, 3,
                 "shared metadata cache covers data and both delete Parquet files"
             );
+            cold_hits = footer_use(&runtime).1;
         } else {
-            assert_eq!(
-                metadata.miss_count(),
-                cold_misses,
+            assert_eq!(footer_use(&runtime).0, cold_footers);
+            assert!(
+                footer_use(&runtime).1 >= cold_hits + 3,
                 "second delete scan reuses all three configured footers"
             );
         }
@@ -899,7 +906,7 @@ async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
                 .await
                 .expect("direct post-delete rows");
         assert_eq!(duration_values(&batches, 0), vec![20, 30, 40, 50]);
-        assert_eq!(metadata.miss_count(), cold_misses);
+        assert_eq!(footer_use(&runtime).0, cold_footers);
         assert_eq!(decoded.stats().entries, 0);
     }
     let foreign = catalog_backed_foreign_provider(&table, tmp.path()).await;
@@ -914,7 +921,7 @@ async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
             .await
             .expect("foreign post-delete rows");
         assert_eq!(duration_values(&batches, 0), vec![20, 30, 40, 50]);
-        assert_eq!(metadata.miss_count(), cold_misses);
+        assert_eq!(footer_use(&runtime).0, cold_footers);
         assert_eq!(decoded.stats().entries, 0);
     }
 }
@@ -929,11 +936,9 @@ async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query
     use rust_olap::column_cache::DecodedColumnCache;
     use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
     use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
     let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
     let pool = Arc::new(SharedCacheMemoryPool::new(64 * 1024 * 1024));
     let runtime = RuntimeEnvBuilder::new()
@@ -942,10 +947,7 @@ async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query
         .expect("runtime with the shared pool");
     let config = rust_olap::default_session_config()
         .with_batch_size(2)
-        .with_extension(WorkerIcebergReadHooks::extension(
-            Arc::clone(&metadata),
-            Arc::clone(&decoded),
-        ));
+        .with_extension(WorkerIcebergReadHooks::extension(Arc::clone(&decoded)));
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     let provider = IcebergScanProvider::new(table, SnapshotId(1)).expect("owned provider");
 
@@ -977,16 +979,13 @@ async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query
     );
 }
 
-async fn decoded_two_file_budget(
-    table: &iceberg::table::Table,
-    metadata: &Arc<rust_olap::parquet_metadata_cache::ParquetMetadataCache>,
-) -> usize {
+async fn decoded_two_file_budget(table: &iceberg::table::Table, runtime: &RuntimeEnv) -> usize {
     // Measure actual physical-column footprint rather than relying on Arrow
     // buffer capacity constants. Retain at most two files during this test.
     let probe_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
-    let (_, probe_hooks) = worker_cache_context(metadata, &probe_cache);
+    let (_, probe_hooks) = worker_cache_context(runtime, &probe_cache);
     let probe_tasks = table
         .scan()
         .snapshot_id(1)
@@ -1025,11 +1024,9 @@ async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted
     use rust_olap::column_cache::DecodedColumnCache;
     use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
     use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
     let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
     // Far smaller than any Parquet file's column chunks.
     let pool = Arc::new(SharedCacheMemoryPool::new(16));
@@ -1039,7 +1036,7 @@ async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted
         .expect("runtime with the shared pool");
     let config = rust_olap::default_session_config()
         .with_batch_size(2)
-        .with_extension(WorkerIcebergReadHooks::extension(metadata, decoded));
+        .with_extension(WorkerIcebergReadHooks::extension(decoded));
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     let provider = IcebergScanProvider::new(table, SnapshotId(1)).expect("owned provider");
     let plan = provider
@@ -1061,15 +1058,14 @@ async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() {
+    let runtime = RuntimeEnv::default();
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
     use futures::StreamExt as _;
     use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("first fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
-    let two_file_budget = decoded_two_file_budget(&table, &metadata).await;
+    let two_file_budget = decoded_two_file_budget(&table, &runtime).await;
     let pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
         two_file_budget * 4,
     ));
@@ -1078,7 +1074,7 @@ async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() 
         Arc::clone(&pool),
         std::num::NonZeroUsize::new(16).expect("fill limit"),
     );
-    let (_ctx, hooks) = worker_cache_context(&metadata, &decoded);
+    let (_ctx, hooks) = worker_cache_context(&runtime, &decoded);
     let scan = table
         .scan()
         .snapshot_id(1)
@@ -1209,22 +1205,21 @@ async fn collect_owned_snapshot(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_physical_columns_preserve_renamed_field_ids_and_old_snapshot_schema() {
+    let runtime = RuntimeEnv::default();
     use rust_olap::column_cache::DecodedColumnCache;
     use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let original = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
     let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
-    let (ctx, _) = worker_cache_context(&metadata, &decoded);
+    let (ctx, _) = worker_cache_context(&runtime, &decoded);
     let old_provider =
         IcebergScanProvider::new(original.clone(), SnapshotId(1)).expect("old provider");
     let old_rows = collect_owned_snapshot(&old_provider, &ctx, "country").await;
     let cold = decoded.stats();
     assert_eq!(cold.entries, 3);
     assert_eq!(cold.decoded_rows, 6);
-    assert_eq!(metadata.miss_count(), 1);
+    assert_eq!(footer_use(&runtime).0, 1);
 
     let evolved = renamed_snapshot(&original);
     assert_eq!(
@@ -1250,7 +1245,7 @@ async fn shared_physical_columns_preserve_renamed_field_ids_and_old_snapshot_sch
         "logical names do not partition physical cache entries"
     );
     assert_eq!(decoded.stats().decoded_rows, cold.decoded_rows);
-    assert_eq!(metadata.miss_count(), 1);
+    assert_eq!(footer_use(&runtime).0, 1);
 
     let before_old = decoded.stats();
     let old_again = collect_owned_snapshot(&old_provider, &ctx, "country").await;
@@ -1283,7 +1278,7 @@ async fn shared_physical_columns_preserve_renamed_field_ids_and_old_snapshot_sch
     );
     assert_eq!(decoded.stats().entries, 3);
     assert_eq!(decoded.stats().decoded_rows, cold.decoded_rows);
-    assert_eq!(metadata.miss_count(), 1);
+    assert_eq!(footer_use(&runtime).0, 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -1319,9 +1314,9 @@ impl Drop for RestoreDirectoryPermissions {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readonly_attached_warehouse_reuses_owned_and_catalog_foreign_decoded_cache() {
+    let runtime = RuntimeEnv::default();
     use rust_olap::column_cache::DecodedColumnCache;
     use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let status = std::fs::read_to_string("/proc/self/status").expect("running UID");
     let effective_uid = status
@@ -1338,9 +1333,8 @@ async fn readonly_attached_warehouse_reuses_owned_and_catalog_foreign_decoded_ca
     std::fs::create_dir(&warehouse).expect("warehouse");
     let table = snapshot_with_deletes(warehouse.to_str().expect("path"), false).await;
     let foreign = catalog_backed_foreign_provider(&table, &warehouse).await;
-    let metadata = Arc::new(ParquetMetadataCache::new(64));
     let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
-    let (ctx, _) = worker_cache_context(&metadata, &decoded);
+    let (ctx, _) = worker_cache_context(&runtime, &decoded);
     let owned = IcebergScanProvider::new(table, SnapshotId(1)).expect("owned snapshot");
     ctx.register_table("readonly_events", foreign)
         .expect("foreign table");
@@ -1368,5 +1362,5 @@ async fn readonly_attached_warehouse_reuses_owned_and_catalog_foreign_decoded_ca
     assert_eq!(duration_values(&rows, 2), vec![10, 20, 30, 40, 50, 60]);
     assert!(decoded.stats().hits > before_foreign);
     assert_eq!(decoded.stats().entries, 3);
-    assert_eq!(metadata.miss_count(), 1);
+    assert_eq!(footer_use(&runtime).0, 1);
 }

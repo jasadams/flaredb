@@ -77,7 +77,6 @@ struct AggregateStreamInner {
 }
 
 impl AggregateStreamInner {
-    // TODO: check if we get Null handling correct
     /// # Examples
     /// - Example 1
     ///   Accumulators: min(c1)
@@ -102,14 +101,15 @@ impl AggregateStreamInner {
         };
 
         let mut predicates: Vec<Arc<dyn PhysicalExpr>> =
-            Vec::with_capacity(filter_state.supported_accumulators_info.len());
+            Vec::with_capacity(filter_state.accumulator_dyn_filter_info.len());
 
-        for acc_info in &filter_state.supported_accumulators_info {
-            // Skip if we don't yet have a meaningful bound
+        for acc_info in &filter_state.accumulator_dyn_filter_info {
+            // Every aggregate needs a bound before we can prune rows. Otherwise,
+            // another aggregate's predicate could discard its first non-NULL value.
             let bound = {
                 let guard = acc_info.shared_bound.lock();
                 if (*guard).is_null() {
-                    continue;
+                    return Ok(lit(true));
                 }
                 guard.clone()
             };
@@ -164,7 +164,7 @@ impl AggregateStreamInner {
 
         let mut bounds_changed = false;
 
-        for acc_info in &filter_state.supported_accumulators_info {
+        for acc_info in &filter_state.accumulator_dyn_filter_info {
             let acc =
                 self.accumulators
                     .get_mut(acc_info.aggr_index)
@@ -255,9 +255,9 @@ fn scalar_cmp_null_short_circuit(
     v1: &ScalarValue,
     v2: &ScalarValue,
 ) -> Option<ScalarValue> {
-    match (v1, v2) {
-        (ScalarValue::Null, ScalarValue::Null) => Some(ScalarValue::Null),
-        (ScalarValue::Null, other) | (other, ScalarValue::Null) => Some(other.clone()),
+    match (v1.is_null(), v2.is_null()) {
+        (true, _) => Some(v2.clone()),
+        (_, true) => Some(v1.clone()),
         _ => None,
     }
 }

@@ -9,7 +9,6 @@ use datafusion::prelude::SessionContext;
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
 
@@ -162,9 +161,8 @@ async fn a_float32_at_the_edge_of_rows_in_memory_is_found() {
         sink,
         rust_olap::bitmap_registry::new_bitmap_registry(),
     );
-    let cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = Arc::new(
-        LiveTable::new(schema(), Vec::new(), list, cache)
+        LiveTable::new(schema(), Vec::new(), list)
             .expect("live table")
             .with_live_index_caches(&inverted),
     );
@@ -222,9 +220,8 @@ async fn doubles(values: &[&[f64]]) -> (TempDir, SessionContext) {
         sink,
         rust_olap::bitmap_registry::new_bitmap_registry(),
     );
-    let cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = Arc::new(
-        LiveTable::new(schema, Vec::new(), list, cache)
+        LiveTable::new(schema, Vec::new(), list)
             .expect("live table")
             .with_live_index_caches(&inverted),
     );

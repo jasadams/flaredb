@@ -32,8 +32,9 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   are not recorded per segment and are left out.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
   `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
-- `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators with the joins patched to
-  yield (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
+- `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators, patched so joins yield and the
+  `MIN`/`MAX` scan filter prunes only what no aggregate needs
+  (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
 - Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka`, `roaring`,
   `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
   `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
@@ -81,8 +82,8 @@ table that is ingesting publishes a new one as it changes (`LiveTable`,
 - **Sealed segments.** It groups them by storage, prunes (below), turns the inverted-index and
   upsert-validity bitmaps into a Parquet `RowSelection`, and returns DataFusion's own Parquet
   scan. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
-  DataFusion's plan shape and adds the decoded-column cache. Footers come from
-  `src/parquet_metadata_cache.rs`.
+  DataFusion's plan shape and adds the decoded-column cache. Footers come from DataFusion's
+  file metadata cache (section 10).
 - **Rows in memory.** Only the columns the scan asks for are read and cast to the table's
   types, and each column is kept until the segment next changes. A partition whose statistics
   or dictionaries rule the filters out is not read.
@@ -509,8 +510,16 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
   decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.
   `--column-cache-size` (default `auto`, 20% of `--memory-limit`, as StarRocks sizes its data cache).
-- **Footer cache** (`src/parquet_metadata_cache.rs`): Parquet metadata, with object identity
-  checks for S3 (a custom cache; the design replaces it with DataFusion's).
+- **Footer cache**: DataFusion's file metadata cache, on the query runtime, bounded in bytes
+  and outside the shared pool. Its size is the smaller of 512 MiB and 10% of `--memory-limit`
+  (`SET` does nothing at the query entry points). For a file of 1M wide rows (105
+  columns) an entry is about 97 KB with the footer alone and 3.87 MB with page indexes, which
+  only filtered scans load. When the files read do not all fit, entries are evicted and read
+  again. A file is looked up by its path and the size its Iceberg manifest records, with a
+  fixed modified time, so a lookup asks the store nothing: a data file is never rewritten under
+  its name (section 6 and `src/iceberg_sink.rs`). Native scans, plan-time footer reads and the
+  Iceberg reader (`src/parquet_footer.rs`, `src/iceberg_startree/metadata_hooks.rs`) share it.
+  Concurrent first reads of one file are not collapsed into one.
 - **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of the machine's
   memory, `src/system_memory.rs`: on Linux the smallest limit on the process's cgroup or any
   ancestor when one is below physical memory, otherwise `/proc/meminfo`; on macOS

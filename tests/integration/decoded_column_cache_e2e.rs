@@ -18,7 +18,6 @@ use roaring::RoaringBitmap;
 use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
 use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate,
@@ -105,15 +104,8 @@ fn context_with_partitions(
             SessionContext::new_with_config_rt(config.clone(), runtime)
         },
     );
-    ctx.register_table(
-        "events",
-        Arc::new(FlareTable::new(
-            schema(),
-            segments,
-            Arc::new(ParquetMetadataCache::new(64)),
-        )),
-    )
-    .unwrap();
+    ctx.register_table("events", Arc::new(FlareTable::new(schema(), segments)))
+        .unwrap();
     ctx
 }
 
@@ -518,7 +510,7 @@ async fn scan(
     cache: Option<&Arc<DecodedColumnCache>>,
     request: &AggregationRequest,
 ) -> datafusion::common::Result<RecordBatch> {
-    crate::common::scan_aggregate(segment, None, cache, None, request).await
+    crate::common::scan_aggregate(segment, None, cache, request).await
 }
 
 fn sum_request() -> AggregationRequest {
@@ -1113,77 +1105,9 @@ async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() 
         assert_eq!(
             store.reads(),
             reads,
-            "warm remote scan may HEAD identity but must read zero Parquet bytes"
+            "a warm remote scan must read zero Parquet bytes"
         );
     }
-}
-
-#[tokio::test]
-async fn same_remote_key_replacement_refreshes_decoded_data_and_footer_together() {
-    let tmp = tempfile::tempdir().unwrap();
-    let size = write_file(tmp.path(), 1);
-    let store = Arc::new(common::CountingObjectStore::in_memory());
-    let key = ObjectPath::from("same/data.parquet");
-    store
-        .put(
-            &key,
-            std::fs::read(tmp.path().join("data.parquet"))
-                .unwrap()
-                .into(),
-        )
-        .await
-        .unwrap();
-    std::fs::remove_file(tmp.path().join("data.parquet")).unwrap();
-    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
-        tmp.path().to_owned(),
-        schema(),
-        None,
-        None,
-        3,
-        Arc::new(StarTreeIndexCache::new(0)),
-        None,
-        None,
-        None,
-        "s3://replace-bucket/same/data.parquet".to_owned(),
-        size,
-    ));
-    let cache = Arc::new(DecodedColumnCache::new(1 << 20));
-    let ctx = context(vec![segment], &cache);
-    ctx.runtime_env().register_object_store(
-        &url::Url::parse("s3://replace-bucket/").unwrap(),
-        store.clone(),
-    );
-    assert_eq!(rows(&ctx, "SELECT id FROM events").await.len(), 3);
-    let before = cache.stats();
-
-    // Change row count and page offsets, while retaining URL and declared schema.
-    // A fresh decoded key paired with the old immutable footer is still wrong.
-    let batch = RecordBatch::try_new(
-        schema(),
-        vec![
-            Arc::new(Int64Array::from(vec![101, 102, 103, 104, 105, 106])),
-            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])),
-            Arc::new(StringArray::from(vec!["replacement"; 6])),
-        ],
-    )
-    .unwrap();
-    let mut bytes = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut bytes, schema(), None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    store.put(&key, bytes.into()).await.unwrap();
-    let expected: Vec<_> = (101..107).map(|id| vec![id.to_string()]).collect();
-    assert_eq!(rows(&ctx, "SELECT id FROM events").await, expected);
-    assert_eq!(cache.stats().misses, before.misses + 1);
-    let reads = store.reads();
-    let misses = cache.stats().misses;
-    assert_eq!(rows(&ctx, "SELECT id FROM events").await, expected);
-    assert_eq!(cache.stats().misses, misses);
-    assert_eq!(
-        store.reads(),
-        reads,
-        "replacement is warm after its first new-version read"
-    );
 }
 
 #[tokio::test]
@@ -1378,15 +1302,8 @@ fn fla202_context_with_partitions(
         .unwrap();
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     for (name, segments) in tables {
-        ctx.register_table(
-            name,
-            Arc::new(FlareTable::new(
-                schema(),
-                segments,
-                Arc::new(ParquetMetadataCache::new(64)),
-            )),
-        )
-        .unwrap();
+        ctx.register_table(name, Arc::new(FlareTable::new(schema(), segments)))
+            .unwrap();
     }
     ctx
 }
@@ -1823,9 +1740,9 @@ async fn dictionary_encoded_strings_with_statistics_are_sized_from_the_footer() 
     }
 }
 
-/// FLA-202: sizing a fill reads the file's footer. For a remote object that
-/// must reuse the identity the scan already verified with one HEAD, not add a
-/// request of its own.
+/// FLA-202: sizing a fill reads the file's footer. A remote object is
+/// identified by its manifest size, so neither the scan nor the sizing asks the
+/// store about it.
 #[tokio::test]
 async fn cold_remote_fill_estimates_without_an_extra_object_store_request() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1858,9 +1775,5 @@ async fn cold_remote_fill_estimates_without_an_extra_object_store_request() {
         .register_object_store(&url::Url::parse("s3://bucket/").unwrap(), store.clone());
     assert_eq!(rows(&ctx, "SELECT id FROM events").await.len(), 3);
     assert_eq!(cache.stats().misses, 1, "a cold cached fill");
-    assert_eq!(
-        store.heads(),
-        1,
-        "one HEAD verifies the object; sizing the fill must not repeat it"
-    );
+    assert_eq!(store.heads(), 0, "the manifest identifies the object");
 }

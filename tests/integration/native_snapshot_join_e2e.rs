@@ -82,14 +82,12 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
         1,
     ));
     source.append(batch(&[2]), 1).expect("hot row");
-    let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
     let cold = Vec::new();
     let provider = Arc::new(
         LiveTable::new(
             schema(),
             cold,
             Arc::new(std::sync::RwLock::new(vec![Arc::clone(&source)])),
-            cache,
         )
         .expect("mutable provider")
         .with_bitmap_registry(rust_olap::bitmap_registry::new_bitmap_registry()),

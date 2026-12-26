@@ -15,7 +15,6 @@ use tempfile::TempDir;
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::Catalog;
 use rust_olap::object_storage::ObjectStorageConfig;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::star_tree::planner::StarTreePlanner;
@@ -128,14 +127,12 @@ fn build_session(
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         32 * 1024 * 1024,
     ));
-    let pq_cache = Arc::new(ParquetMetadataCache::new(256));
 
     let olap_schema = OlapSchema::new(
         Arc::clone(catalog),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         None,
-        Arc::clone(&pq_cache),
     )
     .with_object_store_config(Some(Arc::clone(config)))
     .with_bitmap_registry(Arc::clone(bitmaps));
@@ -281,7 +278,6 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
     let catalog2 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps2 = bitmap_registry::new_bitmap_registry();
     let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
-    let metadata = ParquetMetadataCache::new(16);
     let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
@@ -297,7 +293,6 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
             sink: &sink2,
             bitmap_registry: &bitmaps2,
             pk_index_registry: &pk,
-            parquet_metadata_cache: &metadata,
             star_tree_cache: &star_tree,
             inverted_cache: &inverted,
             bloom_cache: &bloom,
@@ -381,14 +376,12 @@ fn provider_over_hot_rows(
     catalog: &Arc<RwLock<Catalog>>,
     config: &Arc<ObjectStorageConfig>,
 ) -> Arc<rust_olap::ingestion::live_table::LiveTable> {
-    let cache = Arc::new(ParquetMetadataCache::new(0));
     let empty = Vec::new();
     let provider = Arc::new(
         rust_olap::ingestion::live_table::LiveTable::new(
             Arc::clone(schema),
             empty,
             Arc::new(RwLock::new(vec![Arc::clone(source)])),
-            cache,
         )
         .unwrap()
         .with_object_store_config(Some(Arc::clone(config))),

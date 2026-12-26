@@ -14,7 +14,6 @@ use rust_olap::catalog::Catalog;
 use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::indexer::BackgroundIndexer;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
 use crate::table_config_loader::apply_table_config;
 use commands::bloom::handle_bloom;
@@ -221,7 +220,6 @@ pub struct ReplState {
     /// Process-wide LRU cache for Parquet footer metadata. Shared with
     /// background tasks so file replacements and deletions can invalidate
     /// stale entries.
-    pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
     /// Shared storage cache, invalidated by DROP.
     pub decoded_column_cache: Option<Arc<rust_olap::column_cache::DecodedColumnCache>>,
     /// Process-wide star-tree LRU cache, shared with live tables so all four
@@ -276,7 +274,6 @@ impl ReplState {
         data_dir: &std::path::Path,
         health_registry: HealthRegistry,
         task_health: TaskHealthRegistry,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
         storage: StorageWiring,
         index_caches: IndexCaches,
     ) -> Self {
@@ -320,7 +317,6 @@ impl ReplState {
             pk_index_registry,
             bitmap_registry,
             table_provider_registry,
-            parquet_metadata_cache,
             decoded_column_cache: None,
             object_store_config,
             star_tree_cache,
@@ -1001,7 +997,6 @@ pub fn recovery_targets(
         sink: &repl_state.iceberg_sink,
         bitmap_registry: &repl_state.bitmap_registry,
         pk_index_registry: &repl_state.pk_index_registry,
-        parquet_metadata_cache: &repl_state.parquet_metadata_cache,
         star_tree_cache: &repl_state.star_tree_cache,
         inverted_cache: &repl_state.inverted_cache,
         bloom_cache: &repl_state.bloom_cache,

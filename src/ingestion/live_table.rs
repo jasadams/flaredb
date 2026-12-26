@@ -24,7 +24,6 @@ use crate::column_cache::DecodedColumnCache;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::table_snapshot::{
     MutableSegmentView, SEGMENT_HANDLE_CONSUMER, TableSnapshot, next_mutable_snapshot,
@@ -89,7 +88,6 @@ pub struct LiveTable {
     publication: Mutex<()>,
     snapshot: Arc<RwLock<Arc<TableSnapshot>>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
-    parquet_metadata_cache: Arc<ParquetMetadataCache>,
     /// S3 object storage config. When set, immutable segments rebuilt from the
     /// catalog carry their `parquet_location` + store config so the
     /// DataFusion-native scan path streams S3-backed segments instead of
@@ -140,7 +138,6 @@ impl LiveTable {
         schema: SchemaRef,
         segments: Vec<Arc<ParquetSegment>>,
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Result<Self> {
         let metadata = segments
             .iter()
@@ -164,7 +161,6 @@ impl LiveTable {
             publication: Mutex::new(()),
             snapshot: Arc::new(RwLock::new(Arc::new(seed))),
             mutable_segments,
-            parquet_metadata_cache,
             object_store_config: None,
             star_tree_cache: Arc::new(StarTreeIndexCache::new(0)),
             inverted_cache: None,
@@ -179,11 +175,6 @@ impl LiveTable {
     #[must_use]
     pub const fn schema(&self) -> &SchemaRef {
         &self.schema
-    }
-
-    #[must_use]
-    pub const fn parquet_metadata_cache(&self) -> &Arc<ParquetMetadataCache> {
-        &self.parquet_metadata_cache
     }
 
     fn mutable_views(
@@ -359,7 +350,6 @@ impl LiveTable {
             inverted_cache: self.inverted_cache.as_ref(),
             bloom_cache: self.bloom_cache.as_ref(),
             range_cache: self.range_cache.as_ref(),
-            metadata_cache: &self.parquet_metadata_cache,
             column_cache: self.column_cache.as_ref(),
             handle_account: self.handle_account.as_ref(),
             object_store: self.object_store_config.as_ref(),
@@ -605,15 +595,7 @@ mod tests {
             .append(make_batch(&schema, &["Tokyo"], &["Japan"], &[10]), 1)
             .unwrap();
         let list = Arc::new(RwLock::new(vec![Arc::clone(&source)]));
-        let provider = Arc::new(
-            LiveTable::new(
-                Arc::clone(&schema),
-                vec![],
-                list,
-                Arc::new(ParquetMetadataCache::new(0)),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(LiveTable::new(Arc::clone(&schema), vec![], list).unwrap());
         provider.refresh_from_catalog(&catalog, "cities").unwrap();
         assert_eq!(count_via_scan(&provider, "cities").await, 1);
 
@@ -658,7 +640,6 @@ mod tests {
             Arc::clone(&schema),
             vec![],
             Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
-            Arc::new(ParquetMetadataCache::new(0)),
         )
         .unwrap();
         let before = provider.snapshot().unwrap();
@@ -726,13 +707,7 @@ mod tests {
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
 
         // Create the LiveTable and register it with DataFusion.
-        let provider = LiveTable::new(
-            schema,
-            immutable_table,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        )
-        .unwrap();
+        let provider = LiveTable::new(schema, immutable_table, mutable_segments).unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table(
             "hybrid_test",
@@ -800,13 +775,7 @@ mod tests {
             .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
-        let provider = LiveTable::new(
-            schema,
-            immutable_table,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        )
-        .unwrap();
+        let provider = LiveTable::new(schema, immutable_table, mutable_segments).unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table(
             "filter_hybrid",
@@ -864,13 +833,7 @@ mod tests {
             .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
-        let provider = LiveTable::new(
-            schema,
-            immutable_table,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        )
-        .unwrap();
+        let provider = LiveTable::new(schema, immutable_table, mutable_segments).unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table(
             "mutable_only",
@@ -895,13 +858,7 @@ mod tests {
         let immutable_table = vec![];
         let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
-        let provider = LiveTable::new(
-            schema,
-            immutable_table,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        )
-        .unwrap();
+        let provider = LiveTable::new(schema, immutable_table, mutable_segments).unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table(
             "empty_hybrid",
@@ -952,13 +909,7 @@ mod tests {
         .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![seg1, seg2]));
-        let provider = LiveTable::new(
-            schema,
-            immutable_table,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        )
-        .unwrap();
+        let provider = LiveTable::new(schema, immutable_table, mutable_segments).unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table(
             "multi_mutable",

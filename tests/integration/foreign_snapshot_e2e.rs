@@ -21,7 +21,6 @@ use rust_olap::iceberg_attach::attach_iceberg_catalog_from_handle;
 use rust_olap::iceberg_startree::build::artifact_key;
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::session::{SessionParts, build_session};
@@ -160,7 +159,6 @@ fn star_tree_session(
 ) -> datafusion::prelude::SessionContext {
     let inverted = Arc::new(InvertedIndexCache::new(16 * 1024 * 1024));
     let bloom = Arc::new(BloomFilterCache::new(16 * 1024 * 1024));
-    let metadata = Arc::new(ParquetMetadataCache::new(0));
     let source = Arc::new(IcebergSegmentSource::new(
         Arc::clone(&registry),
         Arc::new(StarTreeIndexCache::new(0)),
@@ -184,7 +182,6 @@ fn star_tree_session(
                     Arc::clone(&inverted),
                     Arc::clone(&bloom),
                     None,
-                    Arc::clone(&metadata),
                 )
                 .with_bitmap_registry(bitmaps),
             ),

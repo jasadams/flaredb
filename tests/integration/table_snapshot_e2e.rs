@@ -16,7 +16,6 @@ use rust_olap::bitmap_registry::{invalidate_rows, new_bitmap_registry, register_
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -75,12 +74,10 @@ fn captured_snapshot_keeps_sealed_validity_and_hot_rows_together() {
     .unwrap();
     let hot = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 0));
     hot.append(batch(&[10, 20]), 2).unwrap();
-    let cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = LiveTable::new(
         schema(),
         Vec::new(),
         Arc::new(RwLock::new(vec![Arc::clone(&hot)])),
-        cache,
     )
     .unwrap()
     .with_bitmap_registry(Arc::clone(&bitmaps));

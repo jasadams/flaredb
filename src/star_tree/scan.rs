@@ -37,7 +37,6 @@ use tokio::sync::mpsc::Sender;
 
 use super::builder::StarTreeIndex;
 use super::serve::{metric_positions, select_star_tree};
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::query_exec::{QueryStats, QueryStatsSlot};
 use crate::segment_query::AggregationRequest;
@@ -60,7 +59,6 @@ pub(crate) struct SegmentScan {
     /// The partial aggregate the planner built, over a [`PendingScanExec`].
     pub(crate) partial: Arc<dyn ExecutionPlan>,
     pub(crate) snapshot: Arc<TableSnapshot>,
-    pub(crate) cache: Arc<ParquetMetadataCache>,
 }
 
 impl SegmentScan {
@@ -73,9 +71,9 @@ impl SegmentScan {
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let snapshot = Arc::clone(&self.snapshot);
         let provider = if mutable {
-            FlareTable::part_of(snapshot, segments, Arc::clone(&self.cache))
+            FlareTable::part_of(snapshot, segments)
         } else {
-            FlareTable::sealed_part_of(&snapshot, segments, Arc::clone(&self.cache))
+            FlareTable::sealed_part_of(&snapshot, segments)
         }
         .with_complete_column_scans();
         let pending = pending_scan(&self.partial)?;

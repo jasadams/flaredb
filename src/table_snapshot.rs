@@ -338,7 +338,6 @@ pub struct SnapshotCatalog<'a> {
     pub inverted_cache: Option<&'a Arc<crate::index_cache::InvertedIndexCache>>,
     pub bloom_cache: Option<&'a Arc<crate::index_cache::BloomFilterCache>>,
     pub range_cache: Option<&'a Arc<crate::index_cache::RangeIndexCache>>,
-    pub metadata_cache: &'a Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     pub column_cache: Option<&'a Arc<crate::column_cache::DecodedColumnCache>>,
     /// The consumer the segment handles count what they hold against.
     pub handle_account: Option<&'a Arc<MemoryReservation>>,
@@ -397,7 +396,6 @@ pub struct CatalogCapture {
     inverted_cache: Option<Arc<crate::index_cache::InvertedIndexCache>>,
     bloom_cache: Option<Arc<crate::index_cache::BloomFilterCache>>,
     range_cache: Option<Arc<crate::index_cache::RangeIndexCache>>,
-    metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     column_cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
     handle_account: Option<Arc<MemoryReservation>>,
     object_store: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
@@ -487,8 +485,7 @@ impl CatalogCapture {
             self.range_cache.as_ref().map(Arc::clone),
             segment.parquet_location.clone(),
             segment.size_bytes,
-        )
-        .with_metadata_cache(Arc::clone(&self.metadata_cache));
+        );
         if let Some(column_cache) = &self.column_cache {
             handle = handle.with_column_cache(Arc::clone(column_cache));
         }
@@ -564,7 +561,6 @@ impl TableSnapshot {
             inverted_cache: input.inverted_cache.map(Arc::clone),
             bloom_cache: input.bloom_cache.map(Arc::clone),
             range_cache: input.range_cache.map(Arc::clone),
-            metadata_cache: Arc::clone(input.metadata_cache),
             column_cache: input.column_cache.map(Arc::clone),
             handle_account: input.handle_account.map(Arc::clone),
             object_store: input.object_store.map(Arc::clone),
@@ -626,7 +622,6 @@ mod tests {
         previous: Option<&SealedHandles>,
     ) -> TableSnapshot {
         let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
-        let metadata_cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
         TableSnapshot::capture_catalog(&SnapshotCatalog {
             catalog,
             bitmaps: None,
@@ -635,7 +630,6 @@ mod tests {
             inverted_cache: None,
             bloom_cache: None,
             range_cache: None,
-            metadata_cache: &metadata_cache,
             column_cache: None,
             handle_account: None,
             object_store: None,
@@ -712,7 +706,6 @@ mod tests {
         }
         let catalog = Arc::new(RwLock::new(catalog));
         let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
-        let metadata_cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let snapshot = TableSnapshot::capture_catalog(&SnapshotCatalog {
             catalog: &catalog,
             bitmaps: None,
@@ -721,7 +714,6 @@ mod tests {
             inverted_cache: None,
             bloom_cache: None,
             range_cache: None,
-            metadata_cache: &metadata_cache,
             column_cache: None,
             handle_account: Some(&account),
             object_store: None,

@@ -26,3 +26,24 @@ and `SET` has no effect at the entry points).
 
 Remove this directory and the `[patch.crates-io]` entry when upstream releases a
 fix. `tests/integration/join_cancel_e2e.rs` shows whether a release has it.
+
+## MIN/MAX dynamic filter skips rows it needs (FLA-269)
+
+Upstream fixes: apache/datafusion#25579 and #24817, backported as they are. Both
+are first released in 56.0.0 (neither is in 55.2 or 55.3).
+
+An ungrouped query with two or more `MIN`/`MAX` could answer wrongly, depending
+on timing: the filter the aggregate pushes into the scan left out an aggregate
+that had no bound yet (a typed NULL was not recognised as no bound), or one whose
+argument is not a plain column, and then pruned rows only that aggregate needed.
+
+Changed files:
+
+- `src/aggregates/aggregate_stream.rs`: no filter until every aggregate has a
+  bound; a typed NULL counts as NULL when bounds are combined (#25579).
+- `src/aggregates/mod.rs`: no dynamic filter unless every aggregate is `MIN`/`MAX`
+  of a column (#24817).
+
+Remove these changes when the pinned DataFusion is 56.0.0 or later.
+`tests/integration/minmax_dynamic_filter_e2e.rs` shows whether a release has them.
+

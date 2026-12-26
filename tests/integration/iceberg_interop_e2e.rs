@@ -106,7 +106,6 @@ use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, stre
 use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::publish::SealedPublication;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::FlareTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::Admission;
@@ -1194,14 +1193,12 @@ impl UpsertWriter {
                 offset,
             ))
         });
-        let cache = Arc::new(ParquetMetadataCache::new(0));
         let empty = Vec::new();
         let provider = Arc::new(
             LiveTable::new(
                 Arc::clone(&schema),
                 empty,
                 Arc::new(RwLock::new(segments.to_vec())),
-                cache,
             )
             .expect("mutable table provider")
             .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),

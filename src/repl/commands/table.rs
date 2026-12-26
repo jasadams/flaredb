@@ -539,8 +539,7 @@ mod drop_tests {
         assert_eq!(store.keyspace_count(), 2);
         let providers = new_live_table_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
-        let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-        let provider = LiveTable::new(schema(), Vec::new(), Arc::clone(&mutable_segments), cache)?;
+        let provider = LiveTable::new(schema(), Vec::new(), Arc::clone(&mutable_segments))?;
         register_live_table(&providers, "t", Arc::new(provider))?;
         let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
             std::collections::HashMap::from([("t".to_owned(), mutable_segments)]),
@@ -707,7 +706,6 @@ mod drop_tests {
                     Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
                     Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
                     None,
-                    Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16)),
                 )),
             )?;
         let plan = ctx
@@ -816,14 +814,7 @@ mod drop_tests {
             .with_column_cache(Arc::clone(&cache)),
         );
         let ctx = SessionContext::new_with_config(SessionConfig::new());
-        ctx.register_table(
-            "t",
-            Arc::new(FlareTable::new(
-                schema(),
-                vec![parquet],
-                Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16)),
-            )),
-        )?;
+        ctx.register_table("t", Arc::new(FlareTable::new(schema(), vec![parquet])))?;
         let rows = ctx.sql("SELECT id FROM t").await?.collect().await?;
         assert_eq!(
             rows.iter()

@@ -19,7 +19,6 @@ use crate::iceberg_sink::IcebergSink;
 use crate::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use crate::index_cache::StarTreeIndexCache;
 use crate::object_storage::ObjectStorageConfig;
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use crate::star_tree::planner::StarTreePlanner;
@@ -110,7 +109,6 @@ pub struct ServerSessionParts {
     pub data_dir: PathBuf,
     pub index_cache: Arc<StarTreeIndexCache>,
     pub column_cache: Arc<DecodedColumnCache>,
-    pub metadata_cache: Arc<ParquetMetadataCache>,
     pub sink: Arc<IcebergSink>,
     /// Attached foreign catalogs and their star-trees.
     pub iceberg_registry: Arc<IcebergStarTreeRegistry>,
@@ -143,7 +141,6 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
         data_dir,
         index_cache,
         column_cache,
-        metadata_cache,
         sink,
         iceberg_registry,
         object_store,
@@ -168,10 +165,7 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
         .with_extension(sink)
         .with_extension(Arc::clone(&column_cache))
         .with_extension(
-            crate::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
-                metadata_cache,
-                column_cache,
-            ),
+            crate::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(column_cache),
         );
     let ctx = build_session(SessionParts {
         config,

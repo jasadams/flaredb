@@ -6,34 +6,39 @@
 //! Iceberg continues to own snapshots, field IDs, schema evolution and deletes.
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
+use datafusion::datasource::physical_plan::{ParquetFileMetrics, ParquetFileReaderFactory};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::{ObjectStoreRegistry as _, ObjectStoreUrl};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt as _, StreamExt, TryStreamExt};
 use iceberg::arrow::{ParquetReadContext, ParquetReadHooks, RawParquetScan};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::file::metadata::ParquetMetaData;
 use sha2::{Digest, Sha256};
 
 use crate::cached_parquet_source::{DecodePool, PartitionDecode};
 use crate::column_cache::DecodedColumnCache;
-use crate::parquet_metadata_cache::{ParquetMetadataCache, PreloadedMetadataReaderFactory};
+use crate::parquet_object_reader::ObjectStoreParquetReader;
 use crate::query_exec::ScanExecutionContext;
 
 #[derive(Debug)]
 pub struct WorkerIcebergReadHooks {
     execution: ScanExecutionContext,
-    metadata: Arc<ParquetMetadataCache>,
     decoded: Arc<DecodedColumnCache>,
     /// The scan stream's decode reservation, shared by every reader it opens
     /// (data files, delete files, the raw cached read), so none of them frees
@@ -44,16 +49,11 @@ pub struct WorkerIcebergReadHooks {
 
 impl WorkerIcebergReadHooks {
     #[must_use]
-    pub fn new(
-        execution: ScanExecutionContext,
-        metadata: Arc<ParquetMetadataCache>,
-        decoded: Arc<DecodedColumnCache>,
-    ) -> Self {
+    pub fn new(execution: ScanExecutionContext, decoded: Arc<DecodedColumnCache>) -> Self {
         let decode = DecodePool::new(Arc::clone(&execution.runtime.memory_pool));
         let partition = decode.partition(0);
         Self {
             execution,
-            metadata,
             decoded,
             decode,
             partition,
@@ -63,7 +63,6 @@ impl WorkerIcebergReadHooks {
     /// Bind caches to each invoking query's current configuration and runtime.
     #[must_use]
     pub fn extension(
-        metadata: Arc<ParquetMetadataCache>,
         decoded: Arc<DecodedColumnCache>,
     ) -> Arc<iceberg_datafusion::IcebergParquetReadHooksFactory> {
         Arc::new(iceberg_datafusion::IcebergParquetReadHooksFactory(
@@ -73,16 +72,15 @@ impl WorkerIcebergReadHooks {
                         config: context.session_config().clone(),
                         runtime: context.runtime_env(),
                     },
-                    Arc::clone(&metadata),
                     Arc::clone(&decoded),
                 ))
             }),
         ))
     }
 
-    async fn raw_stream(
+    fn raw_stream(
         &self,
-        scan: RawParquetScan,
+        scan: &RawParquetScan,
     ) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream> {
         let physical_path = scan.task.data_file_path().to_owned();
         // Iceberg data files are immutable and uniquely named: the path and the
@@ -95,16 +93,17 @@ impl WorkerIcebergReadHooks {
         let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
         let url = url::Url::parse(&format!("iceberg-cache://{digest}/")).map_err(iceberg_error)?;
         let location = Path::from("data.parquet");
+        let meta = ObjectMeta {
+            location: location.clone(),
+            size: scan.task.file_size_in_bytes(),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            e_tag: Some(digest),
+            version: None,
+        };
         let store: Arc<dyn ObjectStore> = Arc::new(IcebergFileStore {
             file_io: scan.file_io.clone(),
             file_path: physical_path,
-            meta: ObjectMeta {
-                location: location.clone(),
-                size: scan.task.file_size_in_bytes(),
-                last_modified: chrono::DateTime::UNIX_EPOCH,
-                e_tag: Some(digest),
-                version: None,
-            },
+            meta: meta.clone(),
             bytes_read: Arc::clone(&scan.bytes_read),
         });
         // A scan-local registry shares the worker's memory, spill and cache
@@ -148,7 +147,7 @@ impl WorkerIcebergReadHooks {
             source,
         )
         .with_file(PartitionedFile {
-            object_meta: store.head(&location).await.map_err(iceberg_error)?,
+            object_meta: meta,
             ..PartitionedFile::new(location.to_string(), scan.task.file_size_in_bytes())
         })
         .with_projection_indices(Some(projection))
@@ -173,8 +172,12 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
         // the query runtime's pool outside it.
         // Row groups are mapped per file: the pipeline opens several at once.
         let location = context.path.clone();
-        let reader =
-            super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)?;
+        let footers = self
+            .execution
+            .runtime
+            .cache_manager
+            .get_file_metadata_cache();
+        let reader = super::metadata_hooks::wrap_reader(footers, &context, reader)?;
         Ok(crate::cached_parquet_source::pooled_reader(
             reader,
             Arc::clone(&self.partition),
@@ -188,7 +191,6 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
     ) -> BoxFuture<'static, iceberg::Result<Option<iceberg::scan::ArrowRecordBatchStream>>> {
         let hooks = Self {
             execution: self.execution.clone(),
-            metadata: Arc::clone(&self.metadata),
             decoded: Arc::clone(&self.decoded),
             decode: Arc::clone(&self.decode),
             partition: Arc::clone(&self.partition),
@@ -197,7 +199,7 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
             if !scan.cache_eligible || hooks.decoded.budget_bytes() == 0 {
                 return Ok(None);
             }
-            hooks.raw_stream(scan).await.map(Some)
+            hooks.raw_stream(&scan).map(Some)
         })
     }
 }
@@ -205,6 +207,98 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
 fn iceberg_error(error: impl Into<anyhow::Error>) -> iceberg::Error {
     iceberg::Error::new(iceberg::ErrorKind::Unexpected, "worker Parquet scan failed")
         .with_source(error)
+}
+
+// ─── PreloadedMetadataReaderFactory ──────────────────────────────────────
+
+/// A [`ParquetFileReaderFactory`] that serves an already-loaded
+/// [`ParquetMetaData`] for the file it scans, so `DataFusion` does NOT re-read
+/// the Parquet footer from object storage.
+///
+/// The Iceberg reader has read the footer (through the footer cache) before it
+/// asks for a raw read, so it is handed on here and not looked up again. Byte reads
+/// (column chunks) still go to the store and are counted in `bytes_scanned`.
+#[derive(Debug)]
+struct PreloadedMetadataReaderFactory {
+    metadata: Arc<ParquetMetaData>,
+    store: Arc<dyn ObjectStore>,
+}
+
+impl PreloadedMetadataReaderFactory {
+    fn new(metadata: Arc<ParquetMetaData>, store: Arc<dyn ObjectStore>) -> Self {
+        Self { metadata, store }
+    }
+}
+
+impl ParquetFileReaderFactory for PreloadedMetadataReaderFactory {
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        partitioned_file: PartitionedFile,
+        _metadata_size_hint: Option<usize>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> datafusion::common::Result<Box<dyn AsyncFileReader + Send>> {
+        let file_metrics = ParquetFileMetrics::new(
+            partition_index,
+            partitioned_file.object_meta.location.as_ref(),
+            metrics,
+        );
+        let inner = ObjectStoreParquetReader::new(
+            Arc::clone(&self.store),
+            partitioned_file.object_meta.location,
+        );
+        Ok(Box::new(PreloadedMetadataReader {
+            file_metrics,
+            inner,
+            metadata: Arc::clone(&self.metadata),
+        }))
+    }
+}
+
+/// [`AsyncFileReader`] that returns preloaded [`ParquetMetaData`] from
+/// `get_metadata` (no footer fetch) and delegates byte reads to the store.
+struct PreloadedMetadataReader {
+    file_metrics: ParquetFileMetrics,
+    inner: ObjectStoreParquetReader,
+    metadata: Arc<ParquetMetaData>,
+}
+
+impl fmt::Debug for PreloadedMetadataReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreloadedMetadataReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncFileReader for PreloadedMetadataReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        #[allow(clippy::cast_possible_truncation)]
+        self.file_metrics
+            .bytes_scanned
+            .add((range.end - range.start) as usize);
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>>
+    where
+        Self: Send,
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let total: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+        self.file_metrics.bytes_scanned.add(total);
+        self.inner.get_byte_ranges(ranges)
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        _options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+        let metadata = Arc::clone(&self.metadata);
+        async move { Ok(metadata) }.boxed()
+    }
 }
 
 /// Read-only file-scoped bridge preserving the configured Iceberg `FileIO`.

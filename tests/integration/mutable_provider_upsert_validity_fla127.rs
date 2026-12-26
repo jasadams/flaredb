@@ -44,7 +44,6 @@ use rust_olap::bitmap_registry::{new_bitmap_registry, register_bitmap};
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::FlareTable;
 
 const TABLE: &str = "profiles";
@@ -163,14 +162,9 @@ fn build_provider(
     let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
     let provider = Arc::new(
-        LiveTable::new(
-            Arc::clone(schema),
-            initial_immutable,
-            mutable_segments,
-            Arc::new(ParquetMetadataCache::new(0)),
-        )
-        .unwrap()
-        .with_bitmap_registry(Arc::clone(registry)),
+        LiveTable::new(Arc::clone(schema), initial_immutable, mutable_segments)
+            .unwrap()
+            .with_bitmap_registry(Arc::clone(registry)),
     );
     provider
         .refresh_from_catalog(catalog, TABLE)

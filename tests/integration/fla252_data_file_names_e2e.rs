@@ -15,10 +15,9 @@
 //! rows, and queries again through the same session.
 //!
 //! The assertion that catches the bug is the data-file path inequality (it fails
-//! under the old deterministic naming). Today's footer and decoded-column caches
-//! revalidate on the live object identity, so they would notice a same-path
-//! rewrite; Phase 4's manifest-sourced identity (decision 7: manifest size + a
-//! fixed modified time) cannot, which is why the path must never be reused.
+//! under the old deterministic naming). The footer cache identifies a file by
+//! its path, manifest size and a fixed modified time, so it cannot notice a
+//! same-path rewrite, which is why the path must never be reused.
 
 use crate::common;
 
@@ -31,7 +30,6 @@ use datafusion::prelude::SessionContext;
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::storage_drop::{DropRegistries, drop_table};
 use rust_olap::table_settings::TableSettings;
@@ -161,10 +159,7 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         .expect("publish the first segment");
 
     let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
-    // A footer cache that retains entries; the shared builder's default
-    // `new(0)` disables storage, so "warm" would be false.
-    let metadata_cache = Arc::new(ParquetMetadataCache::new(64));
-    let (ctx, _inverted, _providers) = common::create_test_session_with_metadata_cache(
+    let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
         None,
@@ -172,8 +167,6 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         Some(Arc::clone(&config)),
         Arc::clone(&sink),
         Arc::clone(&bitmaps),
-        None,
-        Arc::clone(&metadata_cache),
     );
 
     // Warm the caches over the first table's data file before it is dropped.
@@ -187,7 +180,11 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         vec![2]
     );
     assert!(
-        metadata_cache.entry_count() > 0,
+        ctx.runtime_env()
+            .cache_manager
+            .get_file_metadata_cache()
+            .len()
+            > 0,
         "the footer cache holds the first table's data file"
     );
 
@@ -260,11 +257,9 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     );
 
     // Same session, same process, same caches: only the recreated table's rows
-    // are served. Today's footer and decoded-column caches key on the live
-    // object identity and would notice a same-path rewrite; Phase 4's
-    // manifest-sourced file identity cannot (decision 7: manifest size + a fixed
-    // modified time), so the path uniqueness asserted above is what stops a
-    // running server from serving the dropped table's footer for the new one.
+    // are served. The footer cache cannot notice a same-path rewrite, so the path
+    // uniqueness asserted above is what stops a running server from serving the
+    // dropped table's footer for the new one.
     assert_eq!(
         ids(&ctx, "SELECT id FROM events WHERE country = 'JP'").await,
         vec![1],
