@@ -32,8 +32,9 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   are not recorded per segment and are left out.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
   `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
-- `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators with the joins patched to
-  yield (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
+- `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators, patched so joins yield and the
+  `MIN`/`MAX` scan filter prunes only what no aggregate needs
+  (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
 - Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka`, `roaring`,
   `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
   `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
