@@ -29,6 +29,7 @@ mod fla259_load_schema_e2e;
 mod fla263_index_build_failure_e2e;
 mod fla267_float32_e2e;
 mod fla267_pruning_e2e;
+mod footer_cache_e2e;
 mod foreign_snapshot_e2e;
 mod iceberg_attach_e2e;
 mod iceberg_hybrid_e2e;

@@ -364,6 +364,13 @@ pub fn resolve_upsert_key_memory(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_footer_cache_starts_at_five_percent_of_the_memory_limit_up_to_512_mib() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(super::footer_cache_bytes(256 * MIB), 256 * MIB / 20);
+        assert_eq!(super::footer_cache_bytes(64 * 1024 * MIB), 512 * MIB);
+    }
+
     use super::*;
 
     #[test]
