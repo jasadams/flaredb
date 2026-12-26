@@ -40,8 +40,9 @@ pub const fn file_meta(location: Path, size: u64) -> ObjectMeta {
 ///
 /// # Errors
 /// The footer cannot be read. A `size` that is not the file's is normally such
-/// an error; one that is 1 to 7 bytes too large makes the Parquet reader panic
-/// on the short trailer instead, which fails the query task.
+/// an error; on an object store, one that is 1 to 7 bytes too large makes the
+/// Parquet reader panic on the short trailer instead, which fails the query
+/// task.
 pub async fn load_footer(
     cache: Arc<FileMetadataCache>,
     store: &dyn ObjectStore,
