@@ -394,11 +394,7 @@ async fn bloom_filter_prunes_absent_segment() {
             seg2_path_file,
         )),
     ];
-    let segment_table = FlareTable::new(
-        schema1,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema1, segments);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -476,11 +472,7 @@ async fn bloom_filter_safe_fallback_without_bloom_data() {
         rc,
         seg_path_file,
     ))];
-    let segment_table = FlareTable::new(
-        schema,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -557,11 +549,7 @@ async fn inverted_index_prunes_segments() {
             seg2_path_file,
         )),
     ];
-    let segment_table = FlareTable::new(
-        schema1,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema1, segments);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -647,11 +635,7 @@ async fn inverted_index_row_group_pruning() {
             None,
         ),
     )];
-    let segment_table = FlareTable::new(
-        schema,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -786,11 +770,7 @@ async fn inverted_index_row_group_pruning_s3() {
     // Sanity: the segment must report the s3 URL so build_group_scan_config sees
     // is_local == false. (parquet_path is exercised indirectly via scan below.)
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(segment)];
-    let segment_table = FlareTable::new(
-        schema,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema, segments);
 
     let ctx = SessionContext::new();
     // Register the in-memory store under s3://{bucket}/ so DataFusion can
@@ -917,11 +897,7 @@ async fn correctness_regression_results_identical() {
             seg2_path_file,
         )),
     ];
-    let pruning_table = FlareTable::new(
-        Arc::clone(&schema1),
-        pruning_segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let pruning_table = FlareTable::new(Arc::clone(&schema1), pruning_segments);
     let ctx_pruning = SessionContext::new();
     ctx_pruning
         .register_table("t", Arc::new(pruning_table))
@@ -950,11 +926,7 @@ async fn correctness_regression_results_identical() {
             seg2b_path_file,
         )),
     ];
-    let no_pruning_table = FlareTable::new(
-        schema1b,
-        no_pruning_segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let no_pruning_table = FlareTable::new(schema1b, no_pruning_segments);
     let ctx_no_pruning = SessionContext::new();
     ctx_no_pruning
         .register_table("t", Arc::new(no_pruning_table))
@@ -1092,11 +1064,7 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
@@ -1213,11 +1181,7 @@ async fn remote_bloom_prunes_segments_with_overlapping_stat_ranges() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
@@ -1561,11 +1525,7 @@ async fn selectivity_gate_skips_inverted_when_bloom_available() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
@@ -1661,11 +1621,7 @@ async fn inverted_probe_fires_when_bloom_not_available() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
@@ -2192,11 +2148,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(NUM_SEGMENTS)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
@@ -2337,11 +2289,7 @@ async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
@@ -2415,11 +2363,7 @@ async fn bloom_on_read_disabled_results_correct() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = FlareTable::new(
-        Arc::clone(&schema),
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");

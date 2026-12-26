@@ -511,7 +511,6 @@ mod tests {
     #[tokio::test]
     async fn a_failed_publication_leaves_membership_index_and_rotation_in_step() -> Result<()> {
         use crate::ingestion::live_table::LiveTable;
-        use crate::parquet_metadata_cache::ParquetMetadataCache;
 
         let root = tempfile::tempdir()?;
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
@@ -544,12 +543,10 @@ mod tests {
             ]))],
         )?;
         source.append(batch.clone(), 1)?;
-        let cache = Arc::new(ParquetMetadataCache::new(0));
         let provider = LiveTable::new(
             Arc::clone(&schema),
             Vec::new(),
             Arc::new(std::sync::RwLock::new(vec![Arc::clone(&source)])),
-            cache,
         )?
         .with_bitmap_registry(Arc::clone(&bitmaps));
         provider.refresh_from_catalog(&catalog, "events")?;

@@ -194,7 +194,6 @@ async fn indexed_population_sum_plan(
     Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) {
     use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
-    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
     use rust_olap::query_path::{QueryPath, extract_query_path};
     use rust_olap::schema_provider::OlapSchema;
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
@@ -206,7 +205,6 @@ async fn indexed_population_sum_plan(
         Arc::clone(&inverted),
         Arc::clone(&bloom),
         None,
-        Arc::new(ParquetMetadataCache::new(0)),
     );
     let planner_sink = common::planner_sink(&data_dir);
     let planner = StarTreePlanner::new(Arc::clone(catalog));
@@ -1089,11 +1087,7 @@ async fn inverted_index_prunes_segments_during_query() {
             &meta2,
         )),
     ];
-    let segment_table = FlareTable::new(
-        schema1,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema1, segments);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1175,11 +1169,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
         Arc::clone(&schema),
         &meta,
     ))];
-    let segment_table = FlareTable::new(
-        schema,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1248,11 +1238,7 @@ async fn query_works_without_inverted_index() {
         Arc::clone(&schema),
         &meta,
     ))];
-    let segment_table = FlareTable::new(
-        schema,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1341,11 +1327,7 @@ async fn flush_with_inverted_index_then_query() {
         common::sealed_segment(data_dir, "cities", &meta1, Arc::clone(&schema), None),
         common::sealed_segment(data_dir, "cities", &meta2, Arc::clone(&schema), None),
     ];
-    let segment_table = FlareTable::new(
-        schema,
-        segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    let segment_table = FlareTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");

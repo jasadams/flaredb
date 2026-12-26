@@ -179,10 +179,9 @@ impl Rig {
             Arc::clone(&sink),
             Arc::clone(&bitmaps),
         );
-        let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let empty = Vec::new();
         let provider = Arc::new(
-            LiveTable::new(Arc::clone(&schema), empty, list, cache)
+            LiveTable::new(Arc::clone(&schema), empty, list)
                 .expect("mutable table provider")
                 .with_bitmap_registry(Arc::clone(&bitmaps)),
         );

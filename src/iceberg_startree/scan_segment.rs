@@ -245,7 +245,6 @@ fn storage_hooks(context: &TaskContext) -> Arc<dyn iceberg::arrow::ParquetReadHo
             config: context.session_config().clone(),
             runtime: context.runtime_env(),
         },
-        Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         Arc::new(crate::column_cache::DecodedColumnCache::new(0)),
     ))
 }

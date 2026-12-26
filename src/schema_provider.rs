@@ -14,7 +14,6 @@ use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use crate::ingestion::live_table::LiveTable;
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::table_provider::FlareTable;
 use crate::table_snapshot::SEGMENT_HANDLE_CONSUMER;
 use crate::table_snapshot::SealedHandles;
@@ -51,7 +50,6 @@ pub struct OlapSchema {
     bloom_cache: Arc<BloomFilterCache>,
     /// LRU cache for range indexes.
     range_cache: Option<Arc<RangeIndexCache>>,
-    parquet_metadata_cache: Arc<ParquetMetadataCache>,
     /// S3 object storage config. When set, S3-backed segments built for the
     /// `DataFusion` scan path carry their `parquet_location` + store config so a
     /// remote segment resolves correctly instead of looking for a local
@@ -81,11 +79,7 @@ impl fmt::Debug for OlapSchema {
 
 /// Bind a live table to the snapshot it has published now, so both scans of a
 /// query statement read the same rows. No row is read here.
-fn freeze_live_table(
-    live: &LiveTable,
-    metadata_cache: Arc<ParquetMetadataCache>,
-    upsert: bool,
-) -> Result<FlareTable, DataFusionError> {
+fn freeze_live_table(live: &LiveTable, upsert: bool) -> Result<FlareTable, DataFusionError> {
     let capture = || -> anyhow::Result<FlareTable> {
         let snapshot = live.snapshot()?;
         crate::table_snapshot::ensure_upsert_validity(
@@ -93,7 +87,7 @@ fn freeze_live_table(
             snapshot.sealed_metadata(),
             snapshot.validity(),
         )?;
-        Ok(FlareTable::over(snapshot, metadata_cache))
+        Ok(FlareTable::over(snapshot))
     };
     capture().map_err(|error| DataFusionError::External(error.into()))
 }
@@ -121,7 +115,6 @@ impl OlapSchema {
         inverted_cache: Arc<InvertedIndexCache>,
         bloom_cache: Arc<BloomFilterCache>,
         range_cache: Option<Arc<RangeIndexCache>>,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
         Self {
             catalog,
@@ -133,7 +126,6 @@ impl OlapSchema {
             inverted_cache,
             bloom_cache,
             range_cache,
-            parquet_metadata_cache,
             object_store_config: None,
             recovery_registry: None,
             bitmap_registry: None,
@@ -258,8 +250,7 @@ impl SchemaProvider for OlapSchema {
                     .read_catalog()?
                     .get_table(name)
                     .is_some_and(|table| table.upsert_config().is_some());
-                let captured =
-                    freeze_live_table(live, Arc::clone(&self.parquet_metadata_cache), upsert)?;
+                let captured = freeze_live_table(live, upsert)?;
                 return Ok(Some(Arc::new(captured)));
             }
             return Ok(Some(provider));
@@ -275,7 +266,6 @@ impl SchemaProvider for OlapSchema {
             inverted_cache: Arc::clone(&self.inverted_cache),
             bloom_cache: Arc::clone(&self.bloom_cache),
             range_cache: self.range_cache.as_ref().map(Arc::clone),
-            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
@@ -389,7 +379,6 @@ impl OlapSchema {
                 inverted_cache: Some(&self.inverted_cache),
                 bloom_cache: Some(&self.bloom_cache),
                 range_cache: self.range_cache.as_ref(),
-                metadata_cache: &self.parquet_metadata_cache,
                 column_cache: self.column_cache.as_ref(),
                 handle_account: self.handle_account.as_ref(),
                 object_store: self.object_store_config.as_ref(),
@@ -406,10 +395,7 @@ impl OlapSchema {
         if let Some(handles) = snapshot.sealed_handles() {
             self.keep_handles(name, handles)?;
         }
-        Ok(Some(Arc::new(FlareTable::over(
-            snapshot,
-            Arc::clone(&self.parquet_metadata_cache),
-        ))))
+        Ok(Some(Arc::new(FlareTable::over(snapshot))))
     }
 }
 
@@ -419,7 +405,6 @@ mod tests {
     use crate::catalog::SegmentMetadata;
     use crate::health::RecoveryStatus;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
-    use crate::parquet_metadata_cache::ParquetMetadataCache;
     use crate::table_provider::FlareTable;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::prelude::SessionContext;
@@ -434,10 +419,6 @@ mod tests {
     /// Default bloom filter cache for tests (64 MB budget).
     fn test_bloom_cache() -> Arc<BloomFilterCache> {
         Arc::new(BloomFilterCache::new(64 * 1024 * 1024))
-    }
-
-    fn no_cache() -> Arc<ParquetMetadataCache> {
-        Arc::new(ParquetMetadataCache::new(0))
     }
 
     /// Helper: create a simple Arrow schema for testing.
@@ -515,7 +496,6 @@ mod tests {
                 inverted_cache: None,
                 bloom_cache: None,
                 range_cache: None,
-                metadata_cache: &no_cache(),
                 column_cache: None,
                 handle_account: None,
                 object_store: None,
@@ -527,7 +507,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
         let error = schema
             .table("items")
@@ -567,7 +546,6 @@ mod tests {
             .unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
         let catalog = Arc::new(RwLock::new(catalog));
-        let cache = no_cache();
         // A cold provider over the committed segment with no validity bound:
         // the live provider's seed snapshot carries it into the capture.
         let segment = Arc::new(
@@ -589,7 +567,6 @@ mod tests {
             Arc::clone(&arrow_schema),
             vec![segment],
             Arc::new(RwLock::new(Vec::new())),
-            Arc::clone(&cache),
         )
         .unwrap();
         let schema = OlapSchema::new(
@@ -597,7 +574,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            Arc::clone(&cache),
         );
         schema
             .register_table(
@@ -624,7 +600,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
 
         assert!(
@@ -649,7 +624,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
         let mut names = schema.table_names();
         names.sort();
@@ -669,7 +643,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
         assert!(schema.table_exist("events"), "existing table should exist");
         assert!(
@@ -687,7 +660,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
 
         let result = schema
@@ -713,7 +685,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
 
         let result = schema
@@ -750,7 +721,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         )
         .with_recovery_registry(registry);
 
@@ -786,7 +756,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         )
         .with_recovery_registry(registry);
 
@@ -828,7 +797,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         )
         .with_recovery_registry(registry);
 
@@ -906,7 +874,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
         let ctx = SessionContext::new_with_config(crate::default_session_config());
 
@@ -968,7 +935,6 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
-            no_cache(),
         );
         schema.table("items").await.unwrap().expect("table");
         let handles = schema.sealed_handles().unwrap().remove("items").unwrap();

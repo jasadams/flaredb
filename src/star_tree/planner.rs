@@ -31,7 +31,6 @@ use super::serve::can_serve_star_tree;
 use crate::catalog::Catalog;
 use crate::iceberg_startree::IcebergSegmentSource;
 use crate::iceberg_startree::source::IcebergTableRef;
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::{ParquetSegment, SegmentAnswer};
 use crate::query_exec::QueryStatsSlot;
 use crate::segment_query::{AggregationRequest, Segment as _, is_filtered_count_star};
@@ -51,7 +50,7 @@ pub(crate) struct ForeignPinnedTable {
 pub(crate) enum SegmentCapture {
     /// One of the table's own snapshots, and the footer cache its provider
     /// scans with.
-    Native(Arc<TableSnapshot>, Arc<ParquetMetadataCache>),
+    Native(Arc<TableSnapshot>),
     /// A foreign table pinned by our Iceberg scan provider.
     Foreign(Arc<ForeignPinnedTable>),
 }
@@ -341,7 +340,7 @@ impl StarTreePlanner {
         let partial_schema = partial.schema();
         let request = &node.request;
         let parts = match &node.capture {
-            SegmentCapture::Native(snapshot, _) => {
+            SegmentCapture::Native(snapshot) => {
                 self.native_parts(node.table_ref.table(), request, snapshot)
                     .await?
             }
@@ -362,10 +361,9 @@ impl StarTreePlanner {
         };
 
         let scan = match &node.capture {
-            SegmentCapture::Native(snapshot, cache) => Some(Arc::new(SegmentScan {
+            SegmentCapture::Native(snapshot) => Some(Arc::new(SegmentScan {
                 partial: Arc::clone(aggregate.children()[0]),
                 snapshot: Arc::clone(snapshot),
-                cache: Arc::clone(cache),
             })),
             SegmentCapture::Foreign(_) => None,
         };

@@ -14,7 +14,6 @@ use parquet::file::properties::WriterProperties;
 use rust_olap::cached_parquet_source::CachedParquetSource;
 use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::table_provider::FlareTable;
 
@@ -111,11 +110,7 @@ fn context(
     let ctx = SessionContext::new_with_config(config);
     ctx.register_table(
         "events",
-        Arc::new(FlareTable::new(
-            schema(),
-            segments.to_vec(),
-            Arc::new(ParquetMetadataCache::new(64)),
-        )),
+        Arc::new(FlareTable::new(schema(), segments.to_vec())),
     )
     .unwrap();
     ctx
@@ -306,11 +301,7 @@ async fn segment_scan_reorders_multiple_filters_from_session() {
         );
         ctx.register_table(
             "events",
-            Arc::new(FlareTable::new(
-                schema(),
-                segments.clone(),
-                Arc::new(ParquetMetadataCache::new(64)),
-            )),
+            Arc::new(FlareTable::new(schema(), segments.clone())),
         )
         .unwrap();
         let plan = ctx.sql(

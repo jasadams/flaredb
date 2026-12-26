@@ -39,7 +39,6 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         None,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let planner_sink = common::planner_sink(&data_dir);

@@ -15,6 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::parquet_footer::FooterReaderFactory;
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::config::ConfigOptions;
@@ -28,6 +29,7 @@ use datafusion::datasource::physical_plan::{
     FileGroup, FileOpener, FileScanConfig, FileSource, ParquetSource,
 };
 use datafusion::datasource::table_schema::TableSchema;
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -44,7 +46,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use object_store::{ObjectStore, ObjectStoreExt as _};
+use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
@@ -478,7 +480,7 @@ pub struct CachedParquetSource {
     cache: Arc<DecodedColumnCache>,
     store_authority: String,
     scan_policy: DecodedScanPolicy,
-    metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    footers: Option<Arc<FileMetadataCache>>,
     /// The query runtime's pool, which the Parquet decoder reserves its fetches
     /// from. Independent of the decoded-column cache and its retention budget.
     pool: Option<Arc<DecodePool>>,
@@ -509,7 +511,7 @@ impl CachedParquetSource {
             cache,
             store_authority,
             scan_policy: DecodedScanPolicy::Selective,
-            metadata_cache: None,
+            footers: None,
             pool: None,
             bypass_cache: false,
         }
@@ -541,18 +543,17 @@ impl CachedParquetSource {
         self
     }
 
-    pub(crate) fn with_metadata_cache(
-        mut self,
-        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
-    ) -> Self {
-        self.metadata_cache = Some(cache);
+    /// Read footers through the query runtime's file metadata cache. Without
+    /// it the source keeps its own reader factory.
+    pub(crate) fn with_footer_cache(mut self, cache: Arc<FileMetadataCache>) -> Self {
+        self.footers = Some(cache);
         self
     }
 
     fn wrap(&self, inner: Arc<dyn FileSource>) -> Arc<dyn FileSource> {
         let mut source = Self::new(inner, Arc::clone(&self.cache), self.store_authority.clone())
             .with_scan_policy(self.scan_policy);
-        source.metadata_cache.clone_from(&self.metadata_cache);
+        source.footers.clone_from(&self.footers);
         source.pool.clone_from(&self.pool);
         source.bypass_cache = self.bypass_cache;
         Arc::new(source)
@@ -593,25 +594,19 @@ impl CachedParquetSource {
         config: &FileScanConfig,
         partition: usize,
     ) -> Result<Box<dyn Morselizer>> {
-        // Physical filter pushdown can attach predicates after provider.scan.
-        // Bind metadata coverage to the final source rather than a stale
-        // plan-time predicate. Complete decoded reads keep footer-only coverage.
+        // Physical filter pushdown can attach predicates after provider.scan,
+        // so whether page indexes are wanted is decided by the final source.
         let mut inner = Arc::clone(&self.inner);
         if !self.bypass_cache
-            && !self.store_authority.starts_with("file:")
-            && let Some(cache) = self.metadata_cache.as_ref()
+            && let Some(cache) = self.footers.as_ref()
             && let Some(parquet) = inner.downcast_ref::<ParquetSource>()
         {
-            let factory =
-                crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
-                    Arc::clone(cache),
-                    Arc::clone(&store),
-                    self.store_authority.clone(),
-                )
-                .with_page_index_prefetch(
-                    parquet.filter().is_some()
-                        && parquet.table_parquet_options().global.enable_page_index,
-                );
+            let factory = FooterReaderFactory::new(
+                Arc::clone(&store),
+                Arc::clone(cache),
+                parquet.filter().is_some()
+                    && parquet.table_parquet_options().global.enable_page_index,
+            );
             inner = Arc::new(
                 parquet
                     .clone()
@@ -662,7 +657,7 @@ impl CachedParquetSource {
                 projection,
                 store_authority: self.store_authority.clone(),
                 schema_fingerprint: schema_fingerprint(&schema),
-                metadata_cache: self.metadata_cache.clone(),
+                footers: self.footers.clone(),
                 pool: self.pool.clone(),
             }),
         }))
@@ -737,7 +732,7 @@ impl FileSource for CachedParquetSource {
             // dynamic filter included), as the plain source it replaces did.
             let mut source =
                 Self::new(inner, Arc::clone(&self.cache), self.store_authority.clone());
-            source.metadata_cache.clone_from(&self.metadata_cache);
+            source.footers.clone_from(&self.footers);
             source.pool.clone_from(&self.pool);
             source.bypass_cache = true;
             Arc::new(source) as Arc<dyn FileSource>
@@ -878,7 +873,7 @@ struct CachedScan {
     projection: Vec<usize>,
     store_authority: String,
     schema_fingerprint: String,
-    metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    footers: Option<Arc<FileMetadataCache>>,
     pool: Option<Arc<DecodePool>>,
 }
 
@@ -1015,12 +1010,9 @@ impl Morsel for CachedBatchesMorsel {
 }
 
 impl CachedScan {
-    async fn load_file(
-        self: Arc<Self>,
-        mut file: PartitionedFile,
-    ) -> Result<Option<CachedFileView>> {
+    async fn load_file(self: Arc<Self>, file: PartitionedFile) -> Result<Option<CachedFileView>> {
         let schema = Arc::clone(self.source.table_schema().table_schema());
-        let (key, location) = self.file_identity(&mut file).await?;
+        let (key, location) = self.file_identity(&file).await?;
         let rows = if let Some(rows) = self.cache.cached_row_count(&key, &self.projection)? {
             rows
         } else {
@@ -1058,11 +1050,13 @@ impl CachedScan {
         }))
     }
 
-    async fn file_identity(&self, file: &mut PartitionedFile) -> Result<(String, String)> {
+    /// The decoded-column cache's key and invalidation location of a file. A
+    /// remote file is immutable and uniquely named, so its path and the size
+    /// its manifest records identify it without asking the store.
+    async fn file_identity(&self, file: &PartitionedFile) -> Result<(String, String)> {
         let (key, location) = if self.store_authority.starts_with("file:") {
             let path = std::path::PathBuf::from(format!("/{}", file.object_meta.location));
             let metadata = tokio::fs::metadata(&path).await?;
-            file.object_meta.size = metadata.len();
             // Canonicalization prevents aliases from retaining duplicate data;
             // the canonical path is also the invalidation identity because the
             // committed file is immutable and never replaced in place.
@@ -1077,23 +1071,13 @@ impl CachedScan {
                 canonical.to_string_lossy().into_owned(),
             )
         } else {
-            // Catalog metadata lacks ETags and can retain an outdated size.
-            let meta = self.store.head(&file.object_meta.location).await?;
-            let key = format!(
-                "{}|{}|{}|{}|{:?}|{:?}",
-                self.store_authority,
-                meta.location,
-                meta.size,
-                meta.last_modified,
-                meta.e_tag,
-                meta.version
-            );
+            let meta = &file.object_meta;
+            let key = format!("{}|{}|{}", self.store_authority, meta.location, meta.size);
             let location = format!(
                 "{}/{}",
                 self.store_authority.trim_end_matches('/'),
                 meta.location
             );
-            file.object_meta = meta;
             (key, location)
         };
         Ok((
@@ -1125,7 +1109,7 @@ impl CachedScan {
         let parquet = self.source.downcast_ref::<ParquetSource>().ok_or_else(|| {
             DataFusionError::Execution("decoded cache requires a Parquet source".into())
         })?;
-        let factory = self.reader_factory(parquet, file);
+        let factory = self.reader_factory(parquet);
         let mut reader = factory.create_reader(
             self.partition,
             file.clone(),
@@ -1175,29 +1159,22 @@ impl CachedScan {
         Ok((estimates, row_group_bytes))
     }
 
-    /// The reader factory for `file`. A remote object with a metadata cache
-    /// gets the cache-backed factory bound to the identity `file_identity` has
-    /// just verified, so reading its footer repeats no HEAD; anything else
-    /// uses the source's own factory (an Iceberg preloaded footer, or the
-    /// local metadata cache), and a plain reader only when it has none. The
-    /// returned factory reserves every byte range it reads from the pool.
+    /// The scan's reader factory: the footer cache when the scan has one, else
+    /// the source's own (an Iceberg preloaded footer), and a plain reader only
+    /// when it has none. Only unfiltered reads come here, so no page index is
+    /// asked for. The returned factory reserves every byte range it reads from
+    /// the pool.
     fn reader_factory(
         &self,
         parquet: &ParquetSource,
-        file: &PartitionedFile,
     ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
         let factory: Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> =
-            if !self.store_authority.starts_with("file:")
-                && let Some(cache) = self.metadata_cache.as_ref()
-            {
-                Arc::new(
-                    crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
-                        Arc::clone(cache),
-                        Arc::clone(&self.store),
-                        self.store_authority.clone(),
-                    )
-                    .with_verified_metadata(file.object_meta.clone()),
-                )
+            if let Some(cache) = self.footers.as_ref() {
+                Arc::new(FooterReaderFactory::new(
+                    Arc::clone(&self.store),
+                    Arc::clone(cache),
+                    false,
+                ))
             } else {
                 parquet.parquet_file_reader_factory().map_or_else(
                     || {
@@ -1214,7 +1191,7 @@ impl CachedScan {
         pooled_reader_factory(factory, Arc::clone(pool))
     }
 
-    fn raw_source(&self, missing: &[usize], file: &PartitionedFile) -> Result<Arc<dyn FileSource>> {
+    fn raw_source(&self, missing: &[usize]) -> Result<Arc<dyn FileSource>> {
         let position_by_index: std::collections::HashMap<_, _> = self
             .projection
             .iter()
@@ -1241,8 +1218,7 @@ impl CachedScan {
         let Some(parquet) = raw_source.downcast_ref::<ParquetSource>() else {
             return Ok(raw_source);
         };
-        // Never pair new object identity with URL-only cached footer offsets.
-        let factory = self.reader_factory(parquet, file);
+        let factory = self.reader_factory(parquet);
         Ok(Arc::new(
             parquet.clone().with_parquet_file_reader_factory(factory),
         ))
@@ -1250,18 +1226,18 @@ impl CachedScan {
 
     async fn streaming_file(
         self: Arc<Self>,
-        mut file: PartitionedFile,
+        file: PartitionedFile,
         expected_key: Option<&str>,
     ) -> Result<Box<dyn MorselPlanner>> {
-        // Refresh metadata/factory together for a remote object rewritten at
-        // the same URL, including when its complete decoded file is too large.
-        let (key, _) = self.file_identity(&mut file).await?;
+        // A local file's identity includes its modified time: one that changed
+        // under a cached scan fails rather than mixing its rows.
+        let (key, _) = self.file_identity(&file).await?;
         if expected_key.is_some_and(|expected| expected != key) {
             return Err(DataFusionError::Execution(
                 "immutable physical file changed during cached scan continuation".into(),
             ));
         }
-        let source = self.raw_source(&self.projection, &file)?;
+        let source = self.raw_source(&self.projection)?;
         let mut config = self.config.clone();
         config.file_source = Arc::clone(&source);
         config.preserve_order = true;
@@ -1276,7 +1252,7 @@ impl CachedScan {
         key: String,
         missing: Vec<usize>,
     ) -> Result<Vec<RecordBatch>> {
-        let raw_source = self.raw_source(&missing, &file)?;
+        let raw_source = self.raw_source(&missing)?;
         let mut raw_config = self.config.clone();
         raw_config.file_source = Arc::clone(&raw_source);
         raw_config.limit = None;

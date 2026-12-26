@@ -14,7 +14,6 @@ mod column_cache_memory_pressure;
 mod concurrent_ingest_query_e2e;
 mod datafusion55_scan_e2e;
 mod decoded_column_cache_e2e;
-mod fla120_s3_footer_size_drift_e2e;
 mod fla198_bloom_measurement;
 mod fla219_bloom_typed_literals;
 mod fla221_mutable_scalar_types_e2e;

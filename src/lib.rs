@@ -33,7 +33,7 @@ pub mod inverted_index;
 pub(crate) mod load_source;
 pub mod object_storage;
 pub(crate) mod owned_catalog_read;
-pub mod parquet_metadata_cache;
+mod parquet_footer;
 pub(crate) mod parquet_object_reader;
 pub mod parquet_segment;
 pub mod query_exec;

@@ -26,7 +26,7 @@ use rust_olap::schema_provider::OlapSchema;
 use tokio::net::TcpListener;
 
 use cli::{
-    Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
+    Cli, footer_cache_bytes, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
     resolve_upsert_key_memory,
 };
 use recovery::{recover_indexes, recover_ingestions};
@@ -130,6 +130,7 @@ async fn main() -> Result<()> {
     let memory_budget = resolve_memory_limit(cli.memory_limit.as_deref())?;
     let memory_limit_bytes = memory_budget.bytes;
     let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?;
+    let footer_cache_bytes = footer_cache_bytes(memory_limit_bytes);
     let memory_pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
         memory_limit_bytes,
     ));
@@ -153,19 +154,16 @@ async fn main() -> Result<()> {
         memory_limit_bytes,
         column_cache_bytes,
         upsert_key_bytes,
+        footer_cache_bytes,
         memory_limit_from = memory_budget.source,
-        "Shared memory pool sized; the column cache and upsert key store are used from it"
+        "Shared memory pool sized; the column cache and upsert key store are used from it, the Parquet footer cache is outside it"
     );
-
-    let parquet_metadata_cache =
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(1024));
 
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog_arc),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         Some(Arc::clone(&range_cache)),
-        Arc::clone(&parquet_metadata_cache),
     );
 
     // Build the S3 config early so it can be shared with the indexer
@@ -204,7 +202,6 @@ async fn main() -> Result<()> {
         &data_dir,
         Arc::clone(&health_registry),
         Arc::clone(&task_health),
-        Arc::clone(&parquet_metadata_cache),
         crate::repl::StorageWiring {
             object_store_config: object_store_config.clone(),
             iceberg_sink: Arc::clone(&iceberg_sink),
@@ -276,6 +273,7 @@ async fn main() -> Result<()> {
     // key store above holds: what a killed server left there is removed now.
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
+        .with_metadata_cache_limit(footer_cache_bytes)
         .with_disk_manager_builder(rust_olap::query_tmp::prepare(&data_dir)?)
         .build_arc()
         .context("failed to build DataFusion RuntimeEnv")?;
@@ -287,7 +285,6 @@ async fn main() -> Result<()> {
         data_dir: data_dir.clone(),
         index_cache,
         column_cache: Arc::clone(&column_cache),
-        metadata_cache: Arc::clone(&parquet_metadata_cache),
         sink: Arc::clone(&repl_state.iceberg_sink),
         iceberg_registry,
         object_store: object_store_config.clone(),
@@ -837,7 +834,6 @@ mod tests {
             &data_dir_buf,
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
             crate::repl::StorageWiring {
                 object_store_config: None, // no S3 config in tests
                 iceberg_sink: Arc::new(sink),
@@ -893,7 +889,6 @@ mod tests {
             Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
             Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
             None,
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         )
         .with_bitmap_registry(Arc::clone(&state.bitmap_registry));
         let parts = rust_olap::session::SessionParts::new(
@@ -1530,7 +1525,6 @@ mod tests {
             Arc::clone(&inverted_cache),
             Arc::clone(&bloom_cache),
             None,
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
@@ -2050,7 +2044,6 @@ mod tests {
             Arc::clone(&inverted_cache),
             Arc::clone(&bloom_cache),
             None,
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         )
         .with_recovery_registry(Arc::clone(&recovery));
 
@@ -2971,7 +2964,6 @@ mod tests {
             Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
             Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
             None,
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         )
         .with_object_store_config(Some(Arc::clone(&store_config)));
         let mut parts = rust_olap::session::SessionParts::new(

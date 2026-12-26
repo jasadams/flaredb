@@ -18,7 +18,6 @@ use roaring::RoaringBitmap;
 use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
 use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate,
@@ -105,15 +104,8 @@ fn context_with_partitions(
             SessionContext::new_with_config_rt(config.clone(), runtime)
         },
     );
-    ctx.register_table(
-        "events",
-        Arc::new(FlareTable::new(
-            schema(),
-            segments,
-            Arc::new(ParquetMetadataCache::new(64)),
-        )),
-    )
-    .unwrap();
+    ctx.register_table("events", Arc::new(FlareTable::new(schema(), segments)))
+        .unwrap();
     ctx
 }
 
@@ -518,7 +510,7 @@ async fn scan(
     cache: Option<&Arc<DecodedColumnCache>>,
     request: &AggregationRequest,
 ) -> datafusion::common::Result<RecordBatch> {
-    crate::common::scan_aggregate(segment, None, cache, None, request).await
+    crate::common::scan_aggregate(segment, None, cache, request).await
 }
 
 fn sum_request() -> AggregationRequest {
@@ -1378,15 +1370,8 @@ fn fla202_context_with_partitions(
         .unwrap();
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     for (name, segments) in tables {
-        ctx.register_table(
-            name,
-            Arc::new(FlareTable::new(
-                schema(),
-                segments,
-                Arc::new(ParquetMetadataCache::new(64)),
-            )),
-        )
-        .unwrap();
+        ctx.register_table(name, Arc::new(FlareTable::new(schema(), segments)))
+            .unwrap();
     }
     ctx
 }

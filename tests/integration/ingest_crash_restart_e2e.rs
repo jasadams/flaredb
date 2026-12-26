@@ -201,10 +201,9 @@ impl Rig {
             Arc::clone(&sink),
             Arc::clone(&recovered.bitmaps),
         );
-        let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let empty = Vec::new();
         let provider = Arc::new(
-            LiveTable::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
+            LiveTable::new(Arc::clone(&schema), empty, Arc::clone(&list))
                 .expect("mutable table provider")
                 .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
         );
@@ -1383,7 +1382,6 @@ mod key_store {
                 sink: sink.as_ref(),
                 bitmap_registry: &bitmaps,
                 pk_index_registry: &pk,
-                parquet_metadata_cache: &caches.metadata,
                 star_tree_cache: &caches.star_tree,
                 inverted_cache: &caches.inverted,
                 bloom_cache: &caches.bloom,
@@ -1500,7 +1498,6 @@ mod key_store {
                         sink: rig.sink.as_ref(),
                         bitmap_registry: &rig.bitmaps,
                         pk_index_registry: &rig.pk,
-                        parquet_metadata_cache: &caches.metadata,
                         star_tree_cache: &caches.star_tree,
                         inverted_cache: &caches.inverted,
                         bloom_cache: &caches.bloom,
@@ -1569,7 +1566,6 @@ mod key_store {
                 sink: rig.sink.as_ref(),
                 bitmap_registry: &rig.bitmaps,
                 pk_index_registry: &rig.pk,
-                parquet_metadata_cache: &caches.metadata,
                 star_tree_cache: &caches.star_tree,
                 inverted_cache: &caches.inverted,
                 bloom_cache: &caches.bloom,

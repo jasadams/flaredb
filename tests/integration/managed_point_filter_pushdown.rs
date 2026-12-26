@@ -26,7 +26,6 @@ use rust_olap::index_cache::{
 };
 use rust_olap::ingestion::{live_table::LiveTable, mutable_segment::MutableSegment};
 use rust_olap::object_storage::{self, ObjectStorageConfig};
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
@@ -220,13 +219,11 @@ impl Fixture {
         }
         let bloom = Arc::new(BloomFilterCache::new(8 * 1024 * 1024));
         let inverted = Arc::new(InvertedIndexCache::new(0));
-        let pq = Arc::new(ParquetMetadataCache::new(0));
         let mut olap = OlapSchema::new(
             Arc::clone(&catalog),
             Arc::clone(&inverted),
             Arc::clone(&bloom),
             None,
-            Arc::clone(&pq),
         )
         .with_bitmap_registry(Arc::clone(&bitmaps));
         if config.is_some() {
@@ -258,7 +255,6 @@ impl Fixture {
                 schema(),
                 empty,
                 Arc::new(RwLock::new(vec![Arc::clone(&source)])),
-                pq,
             )
             .unwrap()
             .with_object_store_config(config.clone())

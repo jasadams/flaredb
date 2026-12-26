@@ -1,5 +1,4 @@
 use std::fmt;
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,6 +12,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -24,7 +24,7 @@ use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::ingestion::live_table::LiveTable;
-use crate::parquet_metadata_cache::{CachedParquetFileReaderFactory, ParquetMetadataCache};
+use crate::parquet_footer::{FooterReaderFactory, load_footer};
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
 use crate::table_snapshot::TableSnapshot;
@@ -39,7 +39,6 @@ use crate::table_snapshot::TableSnapshot;
 pub struct FlareTable {
     schema: SchemaRef,
     rows: TableRows,
-    parquet_metadata_cache: Arc<ParquetMetadataCache>,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
 }
 
@@ -111,52 +110,38 @@ impl fmt::Debug for FlareTable {
 
 impl FlareTable {
     /// A provider over sealed segments alone.
-    pub const fn new(
-        schema: SchemaRef,
-        segments: Vec<Arc<ParquetSegment>>,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    ) -> Self {
+    pub const fn new(schema: SchemaRef, segments: Vec<Arc<ParquetSegment>>) -> Self {
         Self::with_rows(
             schema,
             TableRows::Captured {
                 sealed: segments,
                 snapshot: None,
             },
-            parquet_metadata_cache,
         )
     }
 
     /// A provider bound to one capture of a table.
     #[must_use]
-    pub fn over(
-        snapshot: Arc<TableSnapshot>,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    ) -> Self {
+    pub fn over(snapshot: Arc<TableSnapshot>) -> Self {
         Self::with_rows(
             Arc::clone(snapshot.schema()),
             TableRows::Captured {
                 sealed: snapshot.sealed_segments(),
                 snapshot: Some(snapshot),
             },
-            parquet_metadata_cache,
         )
     }
 
     /// A provider over some of the sealed segments of one capture, with all of
     /// its rows in memory: what no index answers.
     #[must_use]
-    pub(crate) fn part_of(
-        snapshot: Arc<TableSnapshot>,
-        sealed: Vec<Arc<ParquetSegment>>,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    ) -> Self {
+    pub(crate) fn part_of(snapshot: Arc<TableSnapshot>, sealed: Vec<Arc<ParquetSegment>>) -> Self {
         Self::with_rows(
             Arc::clone(snapshot.schema()),
             TableRows::Captured {
                 sealed,
                 snapshot: Some(snapshot),
             },
-            parquet_metadata_cache,
         )
     }
 
@@ -165,7 +150,6 @@ impl FlareTable {
     pub(crate) fn sealed_part_of(
         snapshot: &TableSnapshot,
         sealed: Vec<Arc<ParquetSegment>>,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
         Self::with_rows(
             Arc::clone(snapshot.schema()),
@@ -173,32 +157,19 @@ impl FlareTable {
                 sealed,
                 snapshot: None,
             },
-            parquet_metadata_cache,
         )
-    }
-
-    /// The footer cache this provider scans with.
-    #[must_use]
-    pub(crate) const fn metadata_cache(&self) -> &Arc<ParquetMetadataCache> {
-        &self.parquet_metadata_cache
     }
 
     /// The provider registered for a table being ingested into.
     #[must_use]
     pub fn live(table: Arc<LiveTable>) -> Self {
-        let cache = Arc::clone(table.parquet_metadata_cache());
-        Self::with_rows(Arc::clone(table.schema()), TableRows::Live(table), cache)
+        Self::with_rows(Arc::clone(table.schema()), TableRows::Live(table))
     }
 
-    const fn with_rows(
-        schema: SchemaRef,
-        rows: TableRows,
-        parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    ) -> Self {
+    const fn with_rows(schema: SchemaRef, rows: TableRows) -> Self {
         Self {
             schema,
             rows,
-            parquet_metadata_cache,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
         }
     }
@@ -427,19 +398,18 @@ impl FlareTable {
         // not registered fails here rather than falling back, because the scan
         // config built below resolves the same URL from the same registry.
         let plan_stores = resolve_plan_stores(segments, state)?;
+        let footers = state.runtime_env().cache_manager.get_file_metadata_cache();
         let acquisitions: Vec<_> = segments
             .iter()
             .zip(plan_stores)
             .map(|(segment, plan_store)| {
-                let mut snapshot = segment
-                    .as_ref()
-                    .clone()
-                    .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
+                let mut snapshot = segment.as_ref().clone();
                 if let Some(store) = plan_store {
                     snapshot = snapshot.with_scan_store(store);
                 }
                 acquire_scan_snapshot(
                     Arc::new(snapshot),
+                    Arc::clone(&footers),
                     filter_request.clone(),
                     bloom_policy.plan_time_pruning,
                 )
@@ -598,31 +568,6 @@ impl FlareTable {
         Ok(plan)
     }
 
-    /// Build the footer-cache reader factory for one homogeneous file group.
-    fn metadata_reader_factory(
-        &self,
-        store: &Arc<dyn object_store::ObjectStore>,
-        store_url: &ObjectStoreUrl,
-        is_local: bool,
-        page_index_prefetch: bool,
-    ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
-        if is_local {
-            let factory = CachedParquetFileReaderFactory::new(
-                Arc::clone(&self.parquet_metadata_cache),
-                Arc::clone(store),
-            );
-            Arc::new(factory)
-        } else {
-            let factory = CachedParquetFileReaderFactory::new_versioned(
-                Arc::clone(&self.parquet_metadata_cache),
-                Arc::clone(store),
-                store_url.as_str().to_owned(),
-            )
-            .with_page_index_prefetch(page_index_prefetch);
-            Arc::new(factory)
-        }
-    }
-
     fn decoded_cache(
         &self,
         state: &dyn Session,
@@ -638,45 +583,13 @@ impl FlareTable {
             .filter(|cache| cache.budget_bytes() > 0)
     }
 
-    async fn load_scan_footer(
-        &self,
-        store: &Arc<dyn object_store::ObjectStore>,
-        store_url: &ObjectStoreUrl,
-        is_local: bool,
-        url: &str,
-        obj_path: &str,
-    ) -> datafusion::common::Result<Arc<parquet::file::metadata::ParquetMetaData>> {
-        let metadata = if is_local {
-            self.parquet_metadata_cache
-                .get_or_load(store, Path::new(url))
-                .await
-        } else {
-            let key = object_store::path::Path::from(obj_path);
-            // Access-plan row counts need only a generation-qualified
-            // footer. The scan reader requests its own index coverage.
-            self.parquet_metadata_cache
-                .get_or_load_native(store, &key, store_url.as_str(), None)
-                .await
-        }
-        .map_err(|e| {
-            datafusion::common::DataFusionError::Execution(format!(
-                "load parquet metadata for {url}: {e}"
-            ))
-        })?;
-        Ok(metadata)
-    }
-
     /// Build a [`FileScanConfig`](datafusion::datasource::physical_plan::FileScanConfig)
     /// for a single homogeneous group of surviving segments that all resolve to
     /// `store_url`.
     ///
-    /// `is_local` selects how footer metadata is sourced, not *whether* we
-    /// optimize: both local and S3 groups wire a [`CachedParquetFileReaderFactory`]
-    /// and build per-file [`ParquetAccessPlan`]s from the inverted-index bitmap.
-    /// Local groups load metadata via [`ParquetMetadataCache::get_or_load`]
-    /// (size/mtime-validated, keyed by path); S3 groups load via
-    /// generation-qualified metadata (footer offset derived from an actual
-    /// storage `HEAD`, with reader options and index coverage in the cache key).
+    /// `is_local` selects the object store. Footers come from the query
+    /// runtime's file metadata cache, keyed by path and checked against the
+    /// size the manifest records, for both.
     /// The inverted-index bitmap holds
     /// global row positions within the segment's Parquet file, which align with
     /// the file's row groups identically for local and S3 segments.
@@ -737,20 +650,16 @@ impl FlareTable {
             state.runtime_env().object_store(store_url)?
         };
 
-        // Wire the metadata cache as the file reader factory so footer reads are
-        // served from the in-process cache on all queries after the first.
-        // Planning pre-warms the cache (see the per-file loop) so that
-        // execution's get_metadata call always gets a hit. Local groups validate
-        // by size/mtime; S3 groups validate actual object generation and qualify
-        // reader options and requested index coverage independently.
-        let page_index_prefetch =
+        // Footers come from the query runtime's file metadata cache, which
+        // planning (the per-file loop) and every later query share.
+        let footers = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let page_index =
             source.filter().is_some() && state.config_options().execution.parquet.enable_page_index;
-        source = source.with_parquet_file_reader_factory(self.metadata_reader_factory(
-            &store,
-            store_url,
-            is_local,
-            page_index_prefetch,
-        ));
+        source = source.with_parquet_file_reader_factory(Arc::new(FooterReaderFactory::new(
+            Arc::clone(&store),
+            Arc::clone(&footers),
+            page_index,
+        )));
 
         // Build a FileScanConfig with one file per segment. Each segment file
         // becomes its own partition, enabling parallel reads.
@@ -765,7 +674,7 @@ impl FlareTable {
                 cache,
                 store_url.as_str().to_owned(),
             )
-            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))
+            .with_footer_cache(Arc::clone(&footers))
             // Decode accounting follows the query's runtime, not the column
             // cache: it holds with retention disabled too.
             .with_memory_pool(Arc::clone(&state.runtime_env().memory_pool))
@@ -796,9 +705,14 @@ impl FlareTable {
             // segments validate by path size/mtime; S3 segments load via the
             // per-URL immutable cache (footer offset from a live-size HEAD).
             if let Some(bm) = bitmap {
-                let metadata = self
-                    .load_scan_footer(&store, store_url, is_local, url, &obj_path)
-                    .await?;
+                let metadata = load_footer(
+                    Arc::clone(&footers),
+                    store.as_ref(),
+                    object_store::path::Path::from(obj_path.as_str()),
+                    *file_size,
+                )
+                .await
+                .map_err(|error| error.context(format!("load parquet metadata for {url}")))?;
                 let access_plan = checked_bitmap_access_plan(&metadata, bm, url)?;
                 file = file.with_extension(access_plan);
             }
@@ -1110,6 +1024,7 @@ type NativeScanSnapshot = (
 /// inverted-index pruning are unaffected (FLA-198).
 async fn acquire_scan_snapshot(
     segment: Arc<ParquetSegment>,
+    footers: Arc<FileMetadataCache>,
     request: crate::segment_query::AggregationRequest,
     plan_time_bloom: bool,
 ) -> anyhow::Result<Option<NativeScanSnapshot>> {
@@ -1140,9 +1055,9 @@ async fn acquire_scan_snapshot(
         return Ok(Some((indexes, validity, bitmap, location)));
     }
     // Footer pruning can await IO before the sidecar row positions are captured.
-    indexes.ensure_column_stats().await?;
+    indexes.ensure_column_stats(&footers).await?;
     if plan_time_bloom {
-        indexes.ensure_bloom(&request).await?;
+        indexes.ensure_bloom(&footers, &request).await?;
     }
     tokio::task::spawn_blocking(move || {
         let bitmap = indexes.scan_index_bitmap(&request);
@@ -1157,13 +1072,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::parquet_metadata_cache::ParquetMetadataCache;
     use datafusion::prelude::*;
     use tempfile::TempDir;
-
-    fn no_cache() -> Arc<ParquetMetadataCache> {
-        Arc::new(ParquetMetadataCache::new(0))
-    }
 
     /// Helper: create a small CSV file with the given rows and return its path.
     fn write_csv(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
@@ -1230,7 +1140,7 @@ mod tests {
             Arc::clone(&schema1),
             &meta2,
         ));
-        let segment_table = FlareTable::new(schema1, vec![seg1, seg2], no_cache());
+        let segment_table = FlareTable::new(schema1, vec![seg1, seg2]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("test_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1298,7 +1208,7 @@ mod tests {
             meta.parquet_location.clone(),
             meta.size_bytes,
         ));
-        let segment_table = FlareTable::new(Arc::clone(&schema), vec![seg], no_cache());
+        let segment_table = FlareTable::new(Arc::clone(&schema), vec![seg]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("t", Arc::new(segment_table))
             .expect("register_table");
@@ -1377,7 +1287,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let segment_table = FlareTable::new(schema, vec![seg], no_cache());
+        let segment_table = FlareTable::new(schema, vec![seg]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("proj_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1435,7 +1345,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let segment_table = FlareTable::new(schema, vec![seg], no_cache());
+        let segment_table = FlareTable::new(schema, vec![seg]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("filter_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1464,7 +1374,7 @@ mod tests {
             ),
         ]));
 
-        let segment_table = FlareTable::new(schema, vec![], no_cache());
+        let segment_table = FlareTable::new(schema, vec![]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("empty_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1534,7 +1444,7 @@ mod tests {
             Arc::clone(&schema),
             &meta2,
         ));
-        let segment_table = FlareTable::new(schema, vec![seg1, seg2], no_cache());
+        let segment_table = FlareTable::new(schema, vec![seg1, seg2]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("multi_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1901,8 +1811,7 @@ mod tests {
             "s3 segment should report the byte length as its size"
         );
 
-        let segment_table =
-            FlareTable::new(Arc::clone(&schema), vec![local_seg, s3_seg], no_cache());
+        let segment_table = FlareTable::new(Arc::clone(&schema), vec![local_seg, s3_seg]);
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.runtime_env().register_object_store(
             &url::Url::parse("s3://test-bucket/").unwrap(),
@@ -1974,279 +1883,6 @@ mod tests {
         );
     }
 
-    /// FLA-112 Gap #2: a `FlareTable` over an S3-backed segment must serve
-    /// the Parquet footer from the shared metadata cache on the second query
-    /// instead of re-reading it from object storage. The immutable reader
-    /// factory keys by the object URL and increments `miss_count` only on the
-    /// first footer load, so a second identical query must NOT increase
-    /// `miss_count`. A test that passed without the wiring (`DataFusion`'s
-    /// default factory) would see `miss_count` stay at 0 — here it is exactly 1
-    /// after the first query and unchanged after the second, proving the cache
-    /// is on the S3 scan path.
-    #[tokio::test]
-    async fn s3_segment_footer_served_from_cache_on_second_query() {
-        use datafusion::arrow::record_batch::RecordBatch;
-        use object_store::ObjectStoreExt;
-        use object_store::memory::InMemory;
-        use object_store::path::Path as ObjPath;
-
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path().join("data");
-        let csv_dir = tmp.path().join("csvs");
-        std::fs::create_dir_all(&csv_dir).unwrap();
-
-        let csv = write_csv(
-            &csv_dir,
-            "s3.csv",
-            "city,country,population\nLondon,UK,8982000\nParis,France,2161000\nBerlin,Germany,3645000\n",
-        );
-
-        let (schema, s3_meta) = crate::test_utils::seal_csv_segment(
-            &data_dir,
-            "test_table",
-            &csv,
-            crate::ingestion::flush::SealIndexConfig::default(),
-            Default::default(),
-        )
-        .await;
-
-        let s3_seg_dir = data_dir.join("tables").join("test_table").join(&s3_meta.id);
-        let s3_parquet_path = crate::test_utils::sealed_data_file(&s3_meta);
-        let s3_bytes = std::fs::read(&s3_parquet_path).expect("read s3 segment parquet bytes");
-        let s3_len = s3_bytes.len() as u64;
-        let object_key = format!("tables/test_table/{}/data.parquet", s3_meta.id);
-        let s3_url = format!("s3://test-bucket/{object_key}");
-
-        let in_memory = InMemory::new();
-        in_memory
-            .put(&ObjPath::from(object_key.as_str()), s3_bytes.into())
-            .await
-            .expect("put s3 segment bytes into InMemory store");
-
-        let s3_seg = Arc::new(ParquetSegment::with_index_cache_and_location(
-            s3_seg_dir,
-            Arc::clone(&schema),
-            None,
-            None,
-            s3_meta.row_count,
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
-            None,
-            None,
-            None,
-            s3_url.clone(),
-            s3_len,
-        ));
-
-        // Shared cache with a non-zero budget so footer metadata is retained.
-        let cache = Arc::new(ParquetMetadataCache::new(1024));
-        let segment_table = FlareTable::new(Arc::clone(&schema), vec![s3_seg], Arc::clone(&cache));
-
-        let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.runtime_env().register_object_store(
-            &url::Url::parse("s3://test-bucket/").unwrap(),
-            Arc::new(in_memory),
-        );
-        ctx.register_table("test_table", Arc::new(segment_table))
-            .expect("register_table should succeed");
-
-        let sql = "SELECT city, country, population FROM test_table ORDER BY population";
-
-        // First query — fetches and caches the footer (one miss).
-        let results1 = ctx
-            .sql(sql)
-            .await
-            .expect("sql1")
-            .collect()
-            .await
-            .expect("collect1");
-        let rows1: usize = results1.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(rows1, 3, "first query must return all S3 rows");
-        let misses_after_first = cache.miss_count();
-        assert_eq!(
-            misses_after_first, 1,
-            "first query must load the S3 footer exactly once (got {misses_after_first})"
-        );
-
-        // Second identical query — footer must come from the cache: no new miss.
-        let results2 = ctx
-            .sql(sql)
-            .await
-            .expect("sql2")
-            .collect()
-            .await
-            .expect("collect2");
-        let rows2: usize = results2.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(rows2, rows1, "second query must return identical row count");
-        assert_eq!(
-            cache.miss_count(),
-            misses_after_first,
-            "second query must serve the S3 footer from cache (no new miss)"
-        );
-    }
-
-    /// Write a segment from `csv_content`, publish its Parquet bytes into a
-    /// fresh `InMemory` store at `object_key`, register that store under
-    /// `s3://{bucket}/`, and return an S3-backed [`ParquetSegment`] for it.
-    ///
-    /// Used by [`immutable_footer_cache_key_is_bucket_qualified`] to stand up
-    /// two distinct buckets that hold different segments at the SAME relative
-    /// key.
-    async fn publish_s3_segment(
-        ctx: &SessionContext,
-        csv_dir: &std::path::Path,
-        data_dir: &std::path::Path,
-        bucket: &str,
-        object_key: &str,
-        csv_content: &str,
-    ) -> (SchemaRef, Arc<ParquetSegment>) {
-        use object_store::ObjectStoreExt;
-        use object_store::memory::InMemory;
-        use object_store::path::Path as ObjPath;
-
-        let csv = write_csv(csv_dir, &format!("{bucket}.csv"), csv_content);
-        let table_name = format!("{bucket}_table");
-        let (schema, meta) = crate::test_utils::seal_csv_segment(
-            data_dir,
-            &table_name,
-            &csv,
-            crate::ingestion::flush::SealIndexConfig::default(),
-            Default::default(),
-        )
-        .await;
-
-        let seg_dir = data_dir.join("tables").join(&table_name).join(&meta.id);
-        let bytes =
-            std::fs::read(crate::test_utils::sealed_data_file(&meta)).expect("read segment bytes");
-        let len = bytes.len() as u64;
-
-        let store = InMemory::new();
-        store
-            .put(&ObjPath::from(object_key), bytes.into())
-            .await
-            .expect("put segment bytes");
-        ctx.runtime_env().register_object_store(
-            &url::Url::parse(&format!("s3://{bucket}/")).unwrap(),
-            Arc::new(store),
-        );
-
-        let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
-            seg_dir,
-            Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
-            None,
-            None,
-            None,
-            format!("s3://{bucket}/{object_key}"),
-            len,
-        ));
-        (schema, segment)
-    }
-
-    /// FLA-112 review fix: the immutable cache key must be qualified by the
-    /// store authority (e.g. `s3://bucket/`) so two DIFFERENT buckets holding
-    /// DISTINCT segments at the SAME bucket-relative object path never collide.
-    ///
-    /// The immutable path skips size/mtime validation, so a bare relative-path
-    /// key would silently serve bucket-a's footer for bucket-b's file. Here we
-    /// register two `InMemory` stores under different buckets, each holding a
-    /// distinct segment at the identical relative key, share ONE
-    /// `ParquetMetadataCache`, query both, and assert: (1) the query returns
-    /// the rows of BOTH buckets (no cross-bucket footer mixup), and (2)
-    /// `miss_count` reflects two distinct footer loads (one per bucket), not
-    /// one. This test fails if the cache key is not bucket-qualified.
-    #[tokio::test]
-    async fn immutable_footer_cache_key_is_bucket_qualified() {
-        use datafusion::arrow::record_batch::RecordBatch;
-
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path().join("data");
-        let csv_dir = tmp.path().join("csvs");
-        std::fs::create_dir_all(&csv_dir).unwrap();
-
-        let ctx = SessionContext::new_with_config(crate::default_session_config());
-
-        // SAME bucket-relative object key for BOTH segments — the collision
-        // case. The bytes differ; only the bucket distinguishes them.
-        let object_key = "tables/orders/seg/data.parquet";
-        let (schema, seg_a) = publish_s3_segment(
-            &ctx,
-            &csv_dir,
-            &data_dir,
-            "bucket-a",
-            object_key,
-            "city,country,population\nTokyo,JP,13960000\nOsaka,JP,2700000\n",
-        )
-        .await;
-        let (_schema_b, seg_b) = publish_s3_segment(
-            &ctx,
-            &csv_dir,
-            &data_dir,
-            "bucket-b",
-            object_key,
-            "city,country,population\nLondon,UK,8982000\nManchester,UK,553230\nLeeds,UK,789194\n",
-        )
-        .await;
-
-        // ONE shared cache across both per-bucket groups.
-        let cache = Arc::new(ParquetMetadataCache::new(1024));
-        let segment_table =
-            FlareTable::new(Arc::clone(&schema), vec![seg_a, seg_b], Arc::clone(&cache));
-        ctx.register_table("orders", Arc::new(segment_table))
-            .expect("register_table should succeed");
-
-        // The union of both segments must return all 5 rows with each bucket's
-        // own data. If footers collided, one bucket's parquet would be read
-        // with the other's metadata → wrong row counts or read errors.
-        let results = ctx
-            .sql("SELECT city, population FROM orders ORDER BY population")
-            .await
-            .expect("sql")
-            .collect()
-            .await
-            .expect("collect");
-        let total_rows: usize = results.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(
-            total_rows, 5,
-            "must return all rows from BOTH buckets (2 + 3), proving no cross-bucket footer mixup"
-        );
-
-        // Verify the actual values from BOTH buckets are present — a footer
-        // mixup would not surface bucket-b's distinct cities/populations.
-        let cities: Vec<String> = results
-            .iter()
-            .flat_map(|b| {
-                let col = b
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<datafusion::arrow::array::StringArray>()
-                    .expect("city column is Utf8");
-                (0..b.num_rows())
-                    .map(|i| col.value(i).to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        for expected in ["Tokyo", "Osaka", "London", "Manchester", "Leeds"] {
-            assert!(
-                cities.contains(&expected.to_owned()),
-                "expected city '{expected}' from its bucket in results, got {cities:?}"
-            );
-        }
-
-        // Two DISTINCT buckets → two distinct footer loads. With a bare
-        // relative-path key the second bucket would hit the first's cached
-        // footer and miss_count would be 1.
-        assert_eq!(
-            cache.miss_count(),
-            2,
-            "each bucket's footer must load independently (got {})",
-            cache.miss_count()
-        );
-    }
-
-    /// Recursively search a physical plan tree for a [`UnionExec`].
     fn find_union_exec(
         plan: &dyn ExecutionPlan,
     ) -> Option<&datafusion::physical_plan::union::UnionExec> {

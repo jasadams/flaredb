@@ -20,7 +20,6 @@ use rust_olap::bitmap_registry::{
 };
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
@@ -99,7 +98,6 @@ impl TableProvider for InvalidateAfterScan {
             vec![Arc::new(self.sealed.publication_snapshot().with_validity(
                 get_bitmap(&self.registry, "events", &self.segment),
             ))],
-            Arc::new(ParquetMetadataCache::new(16)),
         );
         let captured = admitted.scan(state, projection, filters, limit).await?;
         if self.scans.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -367,13 +365,11 @@ async fn mixed_index_fixture() -> (
     // Resolve through OlapSchema, as production does: every statement takes
     // one captured catalog view, and a later validity publication cannot
     // change a plan that already took its own.
-    let metadata = Arc::new(ParquetMetadataCache::new(16));
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog),
         Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
         Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
         None,
-        Arc::clone(&metadata),
     )
     .with_bitmap_registry(Arc::clone(&registry));
     ctx.catalog("datafusion")
@@ -729,15 +725,8 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
             Some(&star_tree_hash),
         ),
     );
-    ctx.register_table(
-        "events",
-        Arc::new(FlareTable::new(
-            schema,
-            vec![segment],
-            Arc::new(ParquetMetadataCache::new(16)),
-        )),
-    )
-    .unwrap();
+    ctx.register_table("events", Arc::new(FlareTable::new(schema, vec![segment])))
+        .unwrap();
     RemoteIndexedFixture {
         _temporary: temporary,
         ctx,
@@ -969,15 +958,9 @@ async fn mutable_sealed_upsert_fixture() -> (
         Some(Arc::clone(&bitmap)),
         Arc::new(StarTreeIndexCache::new(0)),
     ));
-    let metadata = Arc::new(ParquetMetadataCache::new(16));
-    let provider = LiveTable::new(
-        Arc::clone(&schema),
-        vec![immutable],
-        list,
-        Arc::clone(&metadata),
-    )
-    .unwrap()
-    .with_bitmap_registry(Arc::clone(&registry));
+    let provider = LiveTable::new(Arc::clone(&schema), vec![immutable], list)
+        .unwrap()
+        .with_bitmap_registry(Arc::clone(&registry));
     // Production publishes a snapshot after every write; the provider rebuilds
     // it from the catalog and its live mutable list.
     provider.refresh_from_catalog(&catalog, "events").unwrap();
@@ -987,7 +970,6 @@ async fn mutable_sealed_upsert_fixture() -> (
         Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
         Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
         None,
-        metadata,
     )
     .with_bitmap_registry(Arc::clone(&registry));
     olap_schema

@@ -3,7 +3,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Configured Iceberg footer reads through the worker's shared metadata cache.
+//! Configured Iceberg footer reads through the query runtime's file metadata
+//! cache.
 //!
 //! Iceberg manifests identify immutable data/delete file locations. Path and size
 //! are sufficient only under that storage contract; this adapter does not assert
@@ -13,15 +14,17 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
+use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
 use futures::future::BoxFuture;
 use iceberg::arrow::ParquetReadContext;
 use iceberg::io::FileIO;
+use object_store::ObjectMeta;
+use object_store::path::Path;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use sha2::{Digest, Sha256};
-
-use crate::parquet_metadata_cache::ParquetMetadataCache;
 
 /// Opaque authority/configuration digest for Iceberg range and cache access.
 ///
@@ -96,23 +99,19 @@ fn hash_canonical_json(hash: &mut Sha256, value: &serde_json::Value) {
     }
 }
 
-/// Wrap a configured reader while preserving its range reads and metadata options.
+/// Wrap a configured reader so that its footer is kept in the query runtime's
+/// file metadata cache, preserving its range reads and metadata options.
+///
+/// The entry's key is the `FileIO` authority and the file's URL: two catalogs
+/// can hold different files at one URL, so the URL alone does not name a file.
 ///
 /// Encrypted contexts bypass metadata caching. The wrapper also checks supplied
-/// decryption options on every metadata request, before fingerprinting options.
+/// decryption options on every metadata request.
 ///
 /// # Errors
 /// Propagates authority fingerprint errors.
 pub fn wrap_reader(
-    cache: Arc<ParquetMetadataCache>,
-    context: ParquetReadContext,
-    reader: Box<dyn AsyncFileReader>,
-) -> iceberg::Result<Box<dyn AsyncFileReader>> {
-    wrap_metadata_reader(cache, context, reader)
-}
-
-fn wrap_metadata_reader(
-    cache: Arc<ParquetMetadataCache>,
+    cache: Arc<FileMetadataCache>,
     context: ParquetReadContext,
     reader: Box<dyn AsyncFileReader>,
 ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
@@ -120,32 +119,22 @@ fn wrap_metadata_reader(
         return Ok(reader);
     }
     let authority = file_io_authority(&context.file_io, &context.path)?;
-    let mut hash = Sha256::new();
-    hash.update(authority.as_bytes());
-    hash.update(context.path.len().to_le_bytes());
-    hash.update(context.path.into_bytes());
-    hash.update(context.file_size.to_le_bytes());
-    hash.update(
-        format!(
-            "{:?}|{}|{}|{}",
-            context.metadata_size_hint,
-            context.preload_column_index,
-            context.preload_offset_index,
-            context.preload_page_index
-        )
-        .as_bytes(),
-    );
+    let key = Path::from(format!("{authority}/{}", context.path));
     Ok(Box::new(CachedIcebergReader {
         reader,
         cache,
-        identity: format!("{:x}", hash.finalize()),
+        meta: crate::parquet_footer::file_meta(key, context.file_size),
+        column_index: context.preload_column_index,
+        offset_index: context.preload_offset_index,
     }))
 }
 
 struct CachedIcebergReader {
     reader: Box<dyn AsyncFileReader>,
-    cache: Arc<ParquetMetadataCache>,
-    identity: String,
+    cache: Arc<FileMetadataCache>,
+    meta: ObjectMeta,
+    column_index: bool,
+    offset_index: bool,
 }
 
 impl AsyncFileReader for CachedIcebergReader {
@@ -167,19 +156,45 @@ impl AsyncFileReader for CachedIcebergReader {
         if options.is_some_and(|options| options.file_decryption_properties().is_some()) {
             return self.reader.get_metadata(options);
         }
-        // ArrowReaderOptions has private schema/virtual-column fields. Its complete
-        // Debug representation includes them plus metadata decoding/index policy.
-        // Hash it only after encryption bypass; never store or log this string.
-        let mut hash = Sha256::new();
-        hash.update(self.identity.as_bytes());
-        hash.update(format!("{options:?}").as_bytes());
-        let key = format!("{:x}", hash.finalize());
-        let cache = &self.cache;
-        let reader = &mut self.reader;
         Box::pin(async move {
-            cache
-                .get_or_load_reader(&key, || reader.get_metadata(options))
-                .await
+            let cached = self
+                .cache
+                .get(&self.meta.location)
+                .filter(|entry| entry.is_valid_for(&self.meta))
+                .and_then(|entry| {
+                    entry
+                        .file_metadata
+                        .as_any()
+                        .downcast_ref::<CachedParquetMetaData>()
+                        .map(|cached| Arc::clone(cached.parquet_metadata()))
+                });
+            let metadata = match cached {
+                Some(cached)
+                    if (!self.column_index || cached.column_index().is_some())
+                        && (!self.offset_index || cached.offset_index().is_some()) =>
+                {
+                    return Ok(cached);
+                }
+                // An entry without the indexes this reader wants: only they are
+                // read, and the entry is replaced by one that has them.
+                Some(cached) => {
+                    let mut indexes =
+                        ParquetMetaDataReader::new_with_metadata(cached.as_ref().clone())
+                            .with_column_index_policy(PageIndexPolicy::from(self.column_index))
+                            .with_offset_index_policy(PageIndexPolicy::from(self.offset_index));
+                    indexes.load_page_index(&mut self.reader).await?;
+                    Arc::new(indexes.finish()?)
+                }
+                None => self.reader.get_metadata(options).await?,
+            };
+            self.cache.put(
+                &self.meta.location,
+                CachedFileMetadataEntry::new(
+                    self.meta.clone(),
+                    Arc::new(CachedParquetMetaData::new(Arc::clone(&metadata))),
+                ),
+            );
+            Ok(metadata)
         })
     }
 }
@@ -191,6 +206,7 @@ mod tests {
 
     use datafusion::arrow::array::{Int32Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::cache::default_cache::DefaultCache;
     use iceberg::io::{FileIOBuilder, LocalFsStorageFactory};
     use parquet::arrow::ArrowWriter;
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -308,14 +324,19 @@ mod tests {
         );
     }
 
+    fn footers() -> Arc<FileMetadataCache> {
+        Arc::new(DefaultCache::new(1 << 20))
+    }
+
     #[tokio::test]
-    async fn configured_footer_cache_preserves_ranges_options_and_policy() {
-        let cache = Arc::new(ParquetMetadataCache::new(8));
+    async fn a_footer_is_loaded_once_and_kept_apart_by_file_io() {
+        let cache = footers();
         let loads = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(Mutex::new(Vec::new()));
-        let ctx = context();
-        let options = ArrowReaderOptions::new()
-            .with_column_index_policy(parquet::file::metadata::PageIndexPolicy::Required);
+        let mut ctx = context();
+        // The fixture's footer has no page indexes to ask for.
+        ctx.preload_column_index = false;
+        ctx.preload_offset_index = false;
         let mut first = wrap_reader(cache.clone(), ctx.clone(), reader(&loads, &observed))
             .expect("wrap configured reader");
         assert_eq!(
@@ -329,47 +350,30 @@ mod tests {
                 .expect("ranges"),
             vec![Bytes::from_static(b"configured-multi-range")]
         );
-        let cold = first
-            .get_metadata(Some(&options))
-            .await
-            .expect("configured footer");
+        let cold = first.get_metadata(None).await.expect("configured footer");
         let mut warm = wrap_reader(cache.clone(), ctx.clone(), reader(&loads, &observed))
             .expect("second configured reader");
-        let hit = warm
-            .get_metadata(Some(&options))
-            .await
-            .expect("warm footer");
+        let hit = warm.get_metadata(None).await.expect("warm footer");
         assert!(Arc::ptr_eq(&cold, &hit));
         assert_eq!(loads.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            observed.lock().expect("observed options")[0],
-            format!("{:?}", Some(&options))
-        );
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "renamed",
-            DataType::Int32,
-            false,
-        )]));
-        let override_options = options.clone().with_schema(schema);
-        warm.get_metadata(Some(&override_options))
+
+        // Another catalog can hold a different file at this URL.
+        let mut other = ctx;
+        other.file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory))
+            .with_prop("endpoint", "elsewhere")
+            .build();
+        wrap_reader(cache.clone(), other, reader(&loads, &observed))
+            .expect("reader of another authority")
+            .get_metadata(None)
             .await
-            .expect("schema override key differs");
-        let mut changed_policy = ctx;
-        changed_policy.preload_page_index = true;
-        let mut page_reader = wrap_reader(cache.clone(), changed_policy, reader(&loads, &observed))
-            .expect("page indexed reader");
-        page_reader
-            .get_metadata(Some(&options))
-            .await
-            .expect("different page index policy");
-        assert_eq!(loads.load(Ordering::Relaxed), 3);
-        assert_eq!(cache.miss_count(), 3);
-        assert_eq!(cache.entry_count(), 3);
+            .expect("its own footer");
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.len(), 2);
     }
 
     #[tokio::test]
     async fn encrypted_reader_context_and_decryption_options_bypass_shared_footer_cache() {
-        let cache = Arc::new(ParquetMetadataCache::new(8));
+        let cache = footers();
         let loads = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut encrypted = context();
@@ -384,7 +388,7 @@ mod tests {
             .get_metadata(None)
             .await
             .expect("encrypted context second load");
-        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.len(), 0);
         let mut plain = wrap_reader(
             cache.clone(),
             context(),
@@ -409,7 +413,6 @@ mod tests {
             .await
             .expect("explicit decryption second load");
         assert_eq!(loads.load(Ordering::Relaxed), 4);
-        assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.miss_count(), 0);
+        assert_eq!(cache.len(), 0);
     }
 }

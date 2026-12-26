@@ -19,7 +19,6 @@ use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::table_provider::FlareTable;
@@ -69,7 +68,6 @@ async fn start(data_dir: &Path) -> Server {
     let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
-    let metadata = rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16);
     let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
@@ -83,7 +81,6 @@ async fn start(data_dir: &Path) -> Server {
             sink: &sink,
             bitmap_registry: &bitmaps,
             pk_index_registry: &pk,
-            parquet_metadata_cache: &metadata,
             star_tree_cache: &star_tree,
             inverted_cache: &inverted,
             bloom_cache: &bloom,
@@ -193,9 +190,8 @@ fn live_session(
         Arc::clone(&server.sink),
         Arc::clone(&server.bitmaps),
     );
-    let cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = Arc::new(
-        LiveTable::new(schema(), Vec::new(), list, cache)
+        LiveTable::new(schema(), Vec::new(), list)
             .unwrap()
             .with_bitmap_registry(Arc::clone(&server.bitmaps)),
     );

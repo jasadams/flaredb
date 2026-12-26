@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::MemoryReservation;
 use parquet::file::metadata::ParquetMetaData;
 use roaring::{MultiOps as _, RoaringBitmap};
@@ -121,7 +122,6 @@ pub struct ParquetSegment {
     /// last copy of it is dropped. `None` for a handle built outside a table's
     /// capture.
     held: Option<Arc<MemoryReservation>>,
-    metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     native_scan_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -225,9 +225,6 @@ impl ParquetSegment {
             object_store_config: None,
             scan_store: None,
             column_cache: None,
-            metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
-                1024,
-            )),
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
             statement_blooms: std::collections::HashMap::new(),
@@ -307,9 +304,6 @@ impl ParquetSegment {
             object_store_config: None,
             scan_store: None,
             column_cache: None,
-            metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
-                1024,
-            )),
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
             statement_blooms: std::collections::HashMap::new(),
@@ -501,6 +495,7 @@ impl ParquetSegment {
     /// is read at its real size (FLA-120).
     async fn segment_footer_metadata(
         &self,
+        footers: &Arc<FileMetadataCache>,
         url: &str,
         config: &crate::object_storage::ObjectStorageConfig,
     ) -> Result<Arc<ParquetMetaData>> {
@@ -509,12 +504,16 @@ impl ParquetSegment {
         } else {
             crate::object_storage::build_object_store(config)?
         };
-        let authority = crate::table_provider::object_store_url_for_url(url)?;
-        let key = crate::table_provider::object_path_for_url(url);
-        Ok(self
-            .metadata_cache
-            .get_or_load_native(&store, &key, authority.as_str(), None)
-            .await?)
+        crate::parquet_footer::load_footer(
+            Arc::clone(footers),
+            store.as_ref(),
+            crate::table_provider::object_path_for_url(url),
+            self.parquet_size_bytes_cached,
+        )
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!("load parquet metadata for {url}"))
+        })
     }
 
     /// The native storage contract used by SQL and aggregation consumers.
@@ -523,7 +522,6 @@ impl ParquetSegment {
         Arc::new(crate::table_provider::FlareTable::new(
             Arc::clone(&self.schema),
             vec![Arc::new(self.clone())],
-            Arc::clone(&self.metadata_cache),
         ))
     }
 
@@ -548,16 +546,6 @@ impl ParquetSegment {
     pub(crate) fn record_native_scan(&self) {
         self.native_scan_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Use the worker's common footer cache on both SQL and raw fallback scans.
-    #[must_use]
-    pub fn with_metadata_cache(
-        mut self,
-        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
-    ) -> Self {
-        self.metadata_cache = cache;
-        self
     }
 }
 
@@ -860,7 +848,7 @@ impl ParquetSegment {
     /// The footer comes from the shared footer cache
     /// ([`Self::segment_footer_metadata`]). The extracted statistics (including
     /// a legitimate `None`) are kept on the handle, so this runs once.
-    pub(crate) async fn ensure_column_stats(&self) -> Result<()> {
+    pub(crate) async fn ensure_column_stats(&self, footers: &Arc<FileMetadataCache>) -> Result<()> {
         if self.indexes.column_stats().is_some() || self.lazy_column_stats.get().is_some() {
             return Ok(());
         }
@@ -876,7 +864,7 @@ impl ParquetSegment {
             _ => return Ok(()),
         };
 
-        let metadata = self.segment_footer_metadata(s3.0, s3.1).await?;
+        let metadata = self.segment_footer_metadata(footers, s3.0, s3.1).await?;
         let stats = crate::segment_indexes::SegmentIndexes::column_stats_for_declared(
             &metadata,
             self.schema.as_ref(),
@@ -893,7 +881,11 @@ impl ParquetSegment {
     /// Load the bloom filters of the columns `request` names values for from the
     /// committed remote file, unless the statistics already rule the segment out.
     /// A filter the cache holds is not read again.
-    pub(crate) async fn ensure_bloom(&mut self, request: &AggregationRequest) -> Result<()> {
+    pub(crate) async fn ensure_bloom(
+        &mut self,
+        footers: &Arc<FileMetadataCache>,
+        request: &AggregationRequest,
+    ) -> Result<()> {
         let (url, Some(cfg)) = (
             self.parquet_location.clone(),
             self.object_store_config.clone(),
@@ -914,7 +906,7 @@ impl ParquetSegment {
             let bloom = if let Some(bloom) = self.remote_bloom(&column) {
                 bloom
             } else {
-                let metadata = self.segment_footer_metadata(&url, &cfg).await?;
+                let metadata = self.segment_footer_metadata(footers, &url, &cfg).await?;
                 let bloom = Arc::new(
                     crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_bounded(
                         self.scan_store.as_ref(),

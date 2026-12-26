@@ -701,7 +701,6 @@ mod tests {
             let targets = (
                 rust_olap::bitmap_registry::new_bitmap_registry(),
                 rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
-                rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
                 rust_olap::index_cache::StarTreeIndexCache::new(0),
                 rust_olap::index_cache::InvertedIndexCache::new(0),
                 rust_olap::index_cache::BloomFilterCache::new(0),
@@ -713,10 +712,9 @@ mod tests {
                     sink: &sink,
                     bitmap_registry: &targets.0,
                     pk_index_registry: &targets.1,
-                    parquet_metadata_cache: &targets.2,
-                    star_tree_cache: &targets.3,
-                    inverted_cache: &targets.4,
-                    bloom_cache: &targets.5,
+                    star_tree_cache: &targets.2,
+                    inverted_cache: &targets.3,
+                    bloom_cache: &targets.4,
                     range_cache: None,
                 },
             )

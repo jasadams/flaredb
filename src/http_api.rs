@@ -1015,7 +1015,6 @@ mod tests {
             Arc::clone(&inverted_cache),
             Arc::clone(&bloom_cache),
             None,
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));

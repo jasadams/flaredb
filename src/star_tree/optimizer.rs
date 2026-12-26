@@ -895,18 +895,10 @@ fn try_translate_range_predicate(
 
 /// The table view [`crate::schema_provider::OlapSchema::table`] captured when
 /// it resolved this scan.
-fn table_capture(
-    table_scan: &TableScan,
-) -> Option<(
-    Arc<crate::table_snapshot::TableSnapshot>,
-    Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
-)> {
+fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::TableSnapshot>> {
     let provider = datafusion::datasource::source_as_provider(&table_scan.source).ok()?;
     let table = provider.downcast_ref::<crate::table_provider::FlareTable>()?;
-    Some((
-        Arc::clone(table.snapshot()?),
-        Arc::clone(table.metadata_cache()),
-    ))
+    table.snapshot().map(Arc::clone)
 }
 
 /// Walk through the plan below an `Aggregate` node to find the underlying
@@ -1307,7 +1299,7 @@ impl StarTreeOptimizer {
         // The view resolution captured for this statement, shared by the
         // provider scan and this node's physical planning. A scan without a
         // captured provider keeps DataFusion's own plan.
-        let Some((snapshot, footer_cache)) = table_capture(table_scan) else {
+        let Some(snapshot) = table_capture(table_scan) else {
             return Ok(None);
         };
         let catalog = self.catalog.read().map_err(|_| {
@@ -1335,7 +1327,7 @@ impl StarTreeOptimizer {
             table_ref: datafusion::common::TableReference::bare(
                 table_scan.table_name.table().to_owned(),
             ),
-            capture: SegmentCapture::Native(snapshot, footer_cache),
+            capture: SegmentCapture::Native(snapshot),
         };
         drop(catalog);
         Ok(Some(resolved))
@@ -2178,11 +2170,7 @@ mod tests {
             .collect();
         drop(cat);
 
-        let table = crate::table_provider::FlareTable::new(
-            schema,
-            segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        let table = crate::table_provider::FlareTable::new(schema, segments);
         ctx.register_table("cities", Arc::new(table))
             .expect("register table");
 
@@ -2667,11 +2655,7 @@ mod tests {
             })
             .collect();
         drop(cat);
-        let table = crate::table_provider::FlareTable::new(
-            schema,
-            segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        let table = crate::table_provider::FlareTable::new(schema, segments);
         ctx.register_table(table_name, Arc::new(table))
             .expect("register table");
 

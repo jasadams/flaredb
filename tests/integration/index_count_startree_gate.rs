@@ -254,7 +254,6 @@ fn build_session(
         Arc::clone(&caches.inverted),
         Arc::clone(&caches.bloom),
         Some(Arc::clone(&caches.range)),
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     )
     .with_star_tree_cache(Arc::clone(&caches.star_tree));
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));

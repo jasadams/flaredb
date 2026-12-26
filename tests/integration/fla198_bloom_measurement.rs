@@ -39,7 +39,7 @@
 //! # Which footer cache this measures
 //!
 //! Both arms read footers through `FlareDB`'s own
-//! `CachedParquetFileReaderFactory` / `ParquetMetadataCache`, because both are the
+//! reader factory and `DataFusion`'s file metadata cache, because both are the
 //! real provider. This ticket's design line proposed `DataFusion`'s
 //! `RuntimeEnv` `FileMetadataCache` for the native arm; that is not what runs
 //! here, and the bloom answer does not depend on it. A bloom bitset lives outside
@@ -72,7 +72,6 @@ use tempfile::TempDir;
 
 use common::{ClassifiedRead, CountingObjectStore, ObjectLayout, ReadKind};
 use rust_olap::index_cache::BloomFilterCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::scan_bloom_policy::ScanBloomPolicy;
 use rust_olap::table_provider::FlareTable;
@@ -384,7 +383,6 @@ fn provider_table(
     dir: &Path,
     config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
     bloom_cache: &Arc<BloomFilterCache>,
-    metadata_cache: &Arc<ParquetMetadataCache>,
     files: &[(String, u64)],
 ) -> Arc<FlareTable> {
     use rust_olap::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
@@ -419,11 +417,7 @@ fn provider_table(
         segments.push(Arc::new(segment));
     }
 
-    Arc::new(FlareTable::new(
-        schema,
-        segments,
-        Arc::clone(metadata_cache),
-    ))
+    Arc::new(FlareTable::new(schema, segments))
 }
 
 // ---------------------------------------------------------------------------
@@ -474,18 +468,7 @@ async fn measure_provider_arm(
     policy: ScanBloomPolicy,
 ) -> (Measurement, Measurement) {
     let bloom_cache = Arc::new(BloomFilterCache::new(256 * 1024 * 1024));
-    // Two entries per segment: `get_or_load_versioned` stores a footer-only
-    // entry under one policy key and a page-index entry under another. Sized for
-    // both so a warm query is genuinely warm instead of thrashing an undersized
-    // LRU — an artifact that inflated this arm's I/O before it was fixed.
-    let metadata_cache = Arc::new(ParquetMetadataCache::new(SEGMENTS * 2));
-    let table = provider_table(
-        sidecar_root,
-        config,
-        &bloom_cache,
-        &metadata_cache,
-        &fixture.files,
-    );
+    let table = provider_table(sidecar_root, config, &bloom_cache, &fixture.files);
 
     // The policy is the only difference between the two provider arms. Target
     // partitions are pinned so a recorded figure is reproducible run to run:

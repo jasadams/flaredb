@@ -9,7 +9,6 @@ use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
 use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::query_exec::ScanExecutionContext;
 use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate};
@@ -140,12 +139,10 @@ async fn finalized(
     // The segment's own cache, when it has one, is passed by the caller through
     // the session config's extensions.
     let cache = execution.config.get_extension::<DecodedColumnCache>();
-    let metadata = execution.config.get_extension::<ParquetMetadataCache>();
     crate::common::scan_aggregate(
         segment,
         Some((execution.config.clone(), Arc::clone(&execution.runtime))),
         cache.as_ref(),
-        metadata.as_ref(),
         request,
     )
     .await
@@ -155,17 +152,12 @@ async fn finalized(
 async fn verify_selective_cache(remote: bool, partial: bool) {
     let (_temporary, source, store) = fixture(remote, partial).await;
     let cache = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
-    let metadata = Arc::new(ParquetMetadataCache::new(16));
-    let cached = source
-        .clone()
-        .with_column_cache(Arc::clone(&cache))
-        .with_metadata_cache(Arc::clone(&metadata));
+    let cached = source.clone().with_column_cache(Arc::clone(&cache));
     let ctx = SessionContext::new_with_config(
         rust_olap::default_session_config()
             .with_batch_size(1)
             .with_target_partitions(1)
-            .with_extension(Arc::clone(&cache))
-            .with_extension(Arc::clone(&metadata)),
+            .with_extension(Arc::clone(&cache)),
     );
     if let Some(store) = &store {
         rust_olap::register_s3_object_store(&ctx, store).unwrap();
@@ -189,9 +181,10 @@ async fn verify_selective_cache(remote: bool, partial: bool) {
     assert_eq!(integer(&cold, 1), integer(&expected, 1));
     assert!(cached.native_scan_count() > scans_before);
     let before = cache.stats();
-    let footer_misses = metadata.miss_count();
+    let footers = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    let footer_entries = footers.len();
     let warm = finalized(&cached, &execution, &request).await;
-    assert_eq!(metadata.miss_count(), footer_misses);
+    assert_eq!(footers.len(), footer_entries);
     assert_eq!(integer(&warm, 0), integer(&cold, 0));
     assert_eq!(integer(&warm, 1), integer(&cold, 1));
     if partial {

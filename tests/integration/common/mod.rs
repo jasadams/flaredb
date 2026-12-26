@@ -57,7 +57,6 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{AggFunction, AggregationRequest};
 use rust_olap::table_provider::FlareTable;
@@ -802,11 +801,9 @@ impl HarnessBuilder {
                         .schema(),
                 )
             };
-            let pq_cache =
-                Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
             let empty_immutable = Vec::new();
             let provider = Arc::new(
-                LiveTable::new(full_schema, empty_immutable, list, pq_cache)
+                LiveTable::new(full_schema, empty_immutable, list)
                     .unwrap()
                     .with_bitmap_registry(Arc::clone(&bitmaps))
                     .with_live_index_caches(&inverted_cache),
@@ -1150,19 +1147,57 @@ pub fn create_test_session_with_bitmaps_and_runtime(
     Arc<rust_olap::index_cache::InvertedIndexCache>,
     rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
-    create_test_session_with_metadata_cache(
-        catalog,
-        data_dir,
-        range_cache,
-        mutable_registry,
-        s3_config,
-        sink,
-        bitmap_registry,
-        runtime_env,
-        // `0` disables storage; callers that need a warm footer cache use this
-        // variant directly.
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    // `main.rs` always wires a range cache; create one when the caller (the
+    // harness builder) did not supply one.
+    let range_cache = range_cache.unwrap_or_else(|| {
+        Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+            256 * 1024 * 1024,
+        ))
+    });
+    let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
+        256 * 1024 * 1024,
+    ));
+    let table_providers = rust_olap::ingestion::live_table::new_live_table_registry();
+
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+        Some(Arc::clone(&range_cache)),
     )
+    .with_bitmap_registry(Arc::clone(&bitmap_registry))
+    // main.rs applies this unconditionally with the Option from
+    // `build_object_store_config(&cli)?`.
+    .with_object_store_config(s3_config.clone());
+
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    // The statement capture comes from OlapSchema's live provider override, so
+    // the planner no longer holds a mutable/provider registry of its own.
+    let _ = mutable_registry;
+    let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {
+        // Pinned for cross-machine plan determinism (FLA-194 finding 1);
+        // `main.rs` leaves the machine default.
+        config: rust_olap::default_session_config().with_target_partitions(TEST_TARGET_PARTITIONS),
+        runtime_env,
+        schema: olap_schema,
+        catalog: Arc::clone(catalog),
+        data_dir: data_dir.to_path_buf(),
+        index_cache,
+        column_cache,
+        sink,
+        iceberg_registry: Arc::new(rust_olap::iceberg_startree::IcebergStarTreeRegistry::new()),
+        object_store: s3_config,
+    })
+    .expect("build FlareDB session");
+    (ctx, inverted_cache, table_providers)
 }
 
 /// Attach index caches to a live provider, as `recovery.rs` does.
@@ -1191,77 +1226,6 @@ impl WithLiveIndexCaches for rust_olap::ingestion::live_table::LiveTable {
     }
 }
 
-/// [`create_test_session_with_bitmaps`] over a caller-supplied footer cache.
-pub fn create_test_session_with_metadata_cache(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
-    mutable_registry: Option<MutableSegmentsRegistry>,
-    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
-    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
-    runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
-    metadata_cache: Arc<rust_olap::parquet_metadata_cache::ParquetMetadataCache>,
-) -> (
-    SessionContext,
-    Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::live_table::LiveTableRegistry,
-) {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
-        256 * 1024 * 1024,
-    ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
-        64 * 1024 * 1024,
-    ));
-    // `main.rs` always wires a range cache; create one when the caller (the
-    // harness builder) did not supply one.
-    let range_cache = range_cache.unwrap_or_else(|| {
-        Arc::new(rust_olap::index_cache::RangeIndexCache::new(
-            256 * 1024 * 1024,
-        ))
-    });
-    let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
-        256 * 1024 * 1024,
-    ));
-    let table_providers = rust_olap::ingestion::live_table::new_live_table_registry();
-
-    let olap_schema = OlapSchema::new(
-        Arc::clone(catalog),
-        Arc::clone(&inverted_cache),
-        Arc::clone(&bloom_cache),
-        Some(Arc::clone(&range_cache)),
-        Arc::clone(&metadata_cache),
-    )
-    .with_bitmap_registry(Arc::clone(&bitmap_registry))
-    // main.rs applies this unconditionally with the Option from
-    // `build_object_store_config(&cli)?`.
-    .with_object_store_config(s3_config.clone());
-
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-        256 * 1024 * 1024,
-    ));
-    // The statement capture comes from OlapSchema's live provider override, so
-    // the planner no longer holds a mutable/provider registry of its own.
-    let _ = mutable_registry;
-    let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {
-        // Pinned for cross-machine plan determinism (FLA-194 finding 1);
-        // `main.rs` leaves the machine default.
-        config: rust_olap::default_session_config().with_target_partitions(TEST_TARGET_PARTITIONS),
-        runtime_env,
-        schema: olap_schema,
-        catalog: Arc::clone(catalog),
-        data_dir: data_dir.to_path_buf(),
-        index_cache,
-        column_cache,
-        metadata_cache,
-        sink,
-        iceberg_registry: Arc::new(rust_olap::iceberg_startree::IcebergStarTreeRegistry::new()),
-        object_store: s3_config,
-    })
-    .expect("build FlareDB session");
-    (ctx, inverted_cache, table_providers)
-}
-
 // ---------------------------------------------------------------------------
 // Sealing: every fixture seals through the production `seal_segment`.
 // ---------------------------------------------------------------------------
@@ -1273,7 +1237,6 @@ pub fn new_harness_catalog(data_dir: &Path) -> Arc<RwLock<Catalog>> {
 
 /// The caches a restarted server's startup step invalidates.
 pub struct RecoveryCaches {
-    pub metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache,
     pub star_tree: rust_olap::index_cache::StarTreeIndexCache,
     pub inverted: rust_olap::index_cache::InvertedIndexCache,
     pub bloom: rust_olap::index_cache::BloomFilterCache,
@@ -1283,7 +1246,6 @@ impl RecoveryCaches {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
             star_tree: rust_olap::index_cache::StarTreeIndexCache::new(1 << 20),
             inverted: rust_olap::index_cache::InvertedIndexCache::new(1 << 20),
             bloom: rust_olap::index_cache::BloomFilterCache::new(1 << 20),
@@ -1344,7 +1306,6 @@ pub async fn recover_from_iceberg_in(
             sink: sink.as_ref(),
             bitmap_registry: &bitmaps,
             pk_index_registry: &pk,
-            parquet_metadata_cache: &caches.metadata,
             star_tree_cache: &caches.star_tree,
             inverted_cache: &caches.inverted,
             bloom_cache: &caches.bloom,
@@ -1729,10 +1690,9 @@ pub async fn build_sealed_fixture(
     if let Some(list) = mutable_list {
         use rust_olap::ingestion::live_table::LiveTable;
         use rust_olap::table_provider::FlareTable;
-        let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let empty = Vec::new();
         let provider = Arc::new(
-            LiveTable::new(Arc::clone(&schema), empty, list, cache)
+            LiveTable::new(Arc::clone(&schema), empty, list)
                 .unwrap()
                 .with_bitmap_registry(Arc::clone(&bitmaps))
                 .with_live_index_caches(&inverted_cache),
@@ -3656,7 +3616,6 @@ pub async fn scan_aggregate(
     segment: &ParquetSegment,
     execution: Option<(SessionConfig, Arc<RuntimeEnv>)>,
     cache: Option<&Arc<DecodedColumnCache>>,
-    metadata: Option<&Arc<ParquetMetadataCache>>,
     request: &AggregationRequest,
 ) -> datafusion::common::Result<RecordBatch> {
     let (mut config, runtime) = match execution {
@@ -3677,10 +3636,9 @@ pub async fn scan_aggregate(
         None => SessionContext::new_with_config(config),
     };
     ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
-    let metadata = metadata.map_or_else(|| Arc::new(ParquetMetadataCache::new(64)), Arc::clone);
     let schema = segment.scan_provider().schema();
-    let table = FlareTable::new(schema, vec![Arc::new(segment.clone())], metadata)
-        .with_complete_column_scans();
+    let table =
+        FlareTable::new(schema, vec![Arc::new(segment.clone())]).with_complete_column_scans();
     ctx.register_table("segment_data", Arc::new(table))?;
     let frame = ctx.sql(&aggregation_sql("segment_data", request)).await?;
     let schema = Arc::new(frame.schema().as_arrow().clone());

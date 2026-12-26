@@ -26,7 +26,6 @@ use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
 use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
 /// 64 MB budget — large enough that nothing is evicted during the test.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -127,7 +126,6 @@ fn build_provider(
         Arc::clone(schema),
         immutable,
         Arc::new(RwLock::new(vec![mutable_seg])),
-        Arc::new(ParquetMetadataCache::new(0)),
     )
     .unwrap()
     .with_index_caches(
