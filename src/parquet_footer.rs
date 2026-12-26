@@ -25,7 +25,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 /// one [`PartitionedFile::new`] gives a scan's files, so a plan-time load and
 /// the scan share one entry.
 #[must_use]
-pub(crate) fn file_meta(location: Path, size: u64) -> ObjectMeta {
+pub const fn file_meta(location: Path, size: u64) -> ObjectMeta {
     ObjectMeta {
         location,
         size,
@@ -40,7 +40,7 @@ pub(crate) fn file_meta(location: Path, size: u64) -> ObjectMeta {
 ///
 /// # Errors
 /// The footer cannot be read, which includes a file that is not `size` bytes.
-pub(crate) async fn load_footer(
+pub async fn load_footer(
     cache: Arc<FileMetadataCache>,
     store: &dyn ObjectStore,
     location: Path,
@@ -59,13 +59,13 @@ pub(crate) async fn load_footer(
 /// them itself past the cache, so a filtered scan has to ask here for them to
 /// be kept.
 #[derive(Debug)]
-pub(crate) struct FooterReaderFactory {
+pub struct FooterReaderFactory {
     inner: CachedParquetFileReaderFactory,
     page_index: bool,
 }
 
 impl FooterReaderFactory {
-    pub(crate) fn new(
+    pub fn new(
         store: Arc<dyn ObjectStore>,
         cache: Arc<FileMetadataCache>,
         page_index: bool,

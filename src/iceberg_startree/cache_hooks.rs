@@ -78,9 +78,9 @@ impl WorkerIcebergReadHooks {
         ))
     }
 
-    async fn raw_stream(
+    fn raw_stream(
         &self,
-        scan: RawParquetScan,
+        scan: &RawParquetScan,
     ) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream> {
         let physical_path = scan.task.data_file_path().to_owned();
         // Iceberg data files are immutable and uniquely named: the path and the
@@ -177,7 +177,7 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
             .runtime
             .cache_manager
             .get_file_metadata_cache();
-        let reader = super::metadata_hooks::wrap_reader(footers, context, reader)?;
+        let reader = super::metadata_hooks::wrap_reader(footers, &context, reader)?;
         Ok(crate::cached_parquet_source::pooled_reader(
             reader,
             Arc::clone(&self.partition),
@@ -199,7 +199,7 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
             if !scan.cache_eligible || hooks.decoded.budget_bytes() == 0 {
                 return Ok(None);
             }
-            hooks.raw_stream(scan).await.map(Some)
+            hooks.raw_stream(&scan).map(Some)
         })
     }
 }

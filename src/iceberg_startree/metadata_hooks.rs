@@ -112,7 +112,7 @@ fn hash_canonical_json(hash: &mut Sha256, value: &serde_json::Value) {
 /// Propagates authority fingerprint errors.
 pub fn wrap_reader(
     cache: Arc<FileMetadataCache>,
-    context: ParquetReadContext,
+    context: &ParquetReadContext,
     reader: Box<dyn AsyncFileReader>,
 ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
     if context.encrypted {
@@ -337,7 +337,7 @@ mod tests {
         // The fixture's footer has no page indexes to ask for.
         ctx.preload_column_index = false;
         ctx.preload_offset_index = false;
-        let mut first = wrap_reader(cache.clone(), ctx.clone(), reader(&loads, &observed))
+        let mut first = wrap_reader(cache.clone(), &ctx, reader(&loads, &observed))
             .expect("wrap configured reader");
         assert_eq!(
             first.get_bytes(3..7).await.expect("range"),
@@ -351,7 +351,7 @@ mod tests {
             vec![Bytes::from_static(b"configured-multi-range")]
         );
         let cold = first.get_metadata(None).await.expect("configured footer");
-        let mut warm = wrap_reader(cache.clone(), ctx.clone(), reader(&loads, &observed))
+        let mut warm = wrap_reader(cache.clone(), &ctx, reader(&loads, &observed))
             .expect("second configured reader");
         let hit = warm.get_metadata(None).await.expect("warm footer");
         assert!(Arc::ptr_eq(&cold, &hit));
@@ -362,7 +362,7 @@ mod tests {
         other.file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory))
             .with_prop("endpoint", "elsewhere")
             .build();
-        wrap_reader(cache.clone(), other, reader(&loads, &observed))
+        wrap_reader(cache.clone(), &other, reader(&loads, &observed))
             .expect("reader of another authority")
             .get_metadata(None)
             .await
@@ -378,7 +378,7 @@ mod tests {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut encrypted = context();
         encrypted.encrypted = true;
-        let mut reader = wrap_reader(cache.clone(), encrypted, reader(&loads, &observed))
+        let mut reader = wrap_reader(cache.clone(), &encrypted, reader(&loads, &observed))
             .expect("encrypted reader bypass");
         reader
             .get_metadata(None)
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(cache.len(), 0);
         let mut plain = wrap_reader(
             cache.clone(),
-            context(),
+            &context(),
             Box::new(ConfiguredReader {
                 metadata: metadata(),
                 loads: loads.clone(),
