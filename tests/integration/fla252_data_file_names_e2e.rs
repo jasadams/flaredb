@@ -15,10 +15,9 @@
 //! rows, and queries again through the same session.
 //!
 //! The assertion that catches the bug is the data-file path inequality (it fails
-//! under the old deterministic naming). Today's footer and decoded-column caches
-//! revalidate on the live object identity, so they would notice a same-path
-//! rewrite; Phase 4's manifest-sourced identity (decision 7: manifest size + a
-//! fixed modified time) cannot, which is why the path must never be reused.
+//! under the old deterministic naming). The footer cache identifies a file by
+//! its path, manifest size and a fixed modified time, so it cannot notice a
+//! same-path rewrite, which is why the path must never be reused.
 
 use crate::common;
 
@@ -258,11 +257,9 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     );
 
     // Same session, same process, same caches: only the recreated table's rows
-    // are served. Today's footer and decoded-column caches key on the live
-    // object identity and would notice a same-path rewrite; Phase 4's
-    // manifest-sourced file identity cannot (decision 7: manifest size + a fixed
-    // modified time), so the path uniqueness asserted above is what stops a
-    // running server from serving the dropped table's footer for the new one.
+    // are served. The footer cache cannot notice a same-path rewrite, so the path
+    // uniqueness asserted above is what stops a running server from serving the
+    // dropped table's footer for the new one.
     assert_eq!(
         ids(&ctx, "SELECT id FROM events WHERE country = 'JP'").await,
         vec![1],

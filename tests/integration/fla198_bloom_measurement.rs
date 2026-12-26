@@ -38,15 +38,10 @@
 //!
 //! # Which footer cache this measures
 //!
-//! Both arms read footers through `FlareDB`'s own
-//! reader factory and `DataFusion`'s file metadata cache, because both are the
-//! real provider. This ticket's design line proposed `DataFusion`'s
-//! `RuntimeEnv` `FileMetadataCache` for the native arm; that is not what runs
-//! here, and the bloom answer does not depend on it. A bloom bitset lives outside
-//! `ParquetMetaData`, addressed by `bloom_filter_offset`/`bloom_filter_length`,
-//! and the opener fetches it with a plain ranged read — so no footer cache of
-//! either kind can serve it. FLA-196 measured `DataFusion`'s cache giving the
-//! same 0 warm footer reads, so the warm footer column would be unchanged.
+//! Both arms read footers through `DataFusion`'s file metadata cache, because
+//! both are the real provider. A bloom bitset lives outside `ParquetMetaData`,
+//! addressed by `bloom_filter_offset`/`bloom_filter_length`, and the opener
+//! fetches it with a plain ranged read, so no footer cache can serve it.
 //!
 //! # The fixture
 //!
