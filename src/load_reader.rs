@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{Array, ArrayData, RecordBatch};
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
@@ -21,7 +22,7 @@ use datafusion::execution::memory_pool::{
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt as _;
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{ParquetMetaDataReader, RowGroupMetaData};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -51,7 +52,7 @@ fn largest_row_group(path: &Path) -> Result<usize> {
         let largest = metadata
             .row_groups()
             .iter()
-            .map(|group| group.compressed_size())
+            .map(RowGroupMetaData::compressed_size)
             .max()
             .unwrap_or(0);
         Ok(usize::try_from(largest)?)
@@ -104,7 +105,7 @@ struct Charged {
 }
 
 fn buffers_of(data: &ArrayData, out: &mut Vec<(usize, usize)>) {
-    let nulls = data.nulls().map(|nulls| nulls.buffer());
+    let nulls = data.nulls().map(NullBuffer::buffer);
     for buffer in data.buffers().iter().chain(nulls) {
         out.push((buffer.data_ptr().as_ptr() as usize, buffer.capacity()));
     }
@@ -245,6 +246,7 @@ impl std::fmt::Debug for Piece {
         formatter
             .debug_struct("Piece")
             .field("batches", &self.rows.len())
+            .field("last", &self.last)
             .finish()
     }
 }

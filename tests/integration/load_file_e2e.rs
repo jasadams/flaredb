@@ -282,7 +282,7 @@ async fn a_null_late_in_a_split_file_keeps_the_earlier_pieces_and_says_which_row
         error.contains(&format!("rows 1 to {} of", saved.len())),
         "{error}"
     );
-    assert_eq!(saved, (0..saved.len() as i64).collect::<Vec<_>>());
+    assert!(saved.iter().copied().eq((0..).take(saved.len())));
     assert_eq!(small.pool.reserved(), 0, "released by a failed load");
 
     // A file that fits saves nothing.
