@@ -64,3 +64,26 @@ pq.write_table(
     use_dictionary=False,
     write_page_index=True,
 )
+
+# The rows of casts_and_ors_skip_data_no_nan_of_which_passes, one row group per pair.
+mixed = [1.5, NAN, 10.0, -NAN, 20.0, 30.0]
+pq.write_table(
+    pa.table(
+        [
+            pa.array(range(6), pa.int64()),
+            pa.array(mixed, pa.float64()),
+            pa.array(mixed, pa.float32()),
+            pa.array([0, 1, 0, 2, 0, 0], pa.int64()),
+        ],
+        schema=pa.schema(
+            [
+                field("id", pa.int64(), 1, nullable=False),
+                field("d", pa.float64(), 2, nullable=False),
+                field("f", pa.float32(), 3, nullable=False),
+                field("other", pa.int64(), 4, nullable=False),
+            ]
+        ),
+    ),
+    directory / "mixed.parquet",
+    row_group_size=2,
+)

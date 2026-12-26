@@ -868,3 +868,93 @@ async fn a_filter_no_nan_passes_skips_data_holding_nan() {
     let shown = displayable(plan.as_ref()).indent(true).to_string();
     assert!(!shown.contains("DataSourceExec"), "{shown}");
 }
+
+/// Row groups and pages a filter skips in data that holds `NaN`, -NaN or records
+/// no count.
+#[tokio::test]
+async fn casts_and_ors_skip_data_no_nan_of_which_passes() {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("d", DataType::Float64, false),
+        Field::new("f", DataType::Float32, false),
+        Field::new("other", DataType::Int64, false),
+    ]));
+    // Row groups of two: (1.5, NaN), (10, -NaN), (20, 30).
+    let values = [1.5, f32::NAN, 10.0, -f32::NAN, 20.0, 30.0];
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..6)),
+            Arc::new(Float64Array::from_iter_values(values.map(f64::from))),
+            Arc::new(Float32Array::from(values.to_vec())),
+            Arc::new(Int64Array::from(vec![0, 1, 0, 2, 0, 0])),
+        ],
+    )
+    .expect("batch");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let row_groups = directory.path().join("row_groups");
+    write_parquet(&row_groups, &batch, row_groups_of_two());
+    let pages = directory.path().join("pages");
+    write_parquet(&pages, &batch, pages_of_two());
+    // pyarrow records no count, and these rows are the same ones.
+    let uncounted = fixture("mixed.parquet");
+
+    // The filter, its rows, and how many row groups of two it skips. `None`:
+    // it skips no data that may hold NaN, so only the rows are asserted.
+    let cases: [(&str, &[i64], Option<usize>); 11] = [
+        ("f BETWEEN 1.5 AND 2.5", &[0], Some(2)),
+        ("f = 1.5", &[0], Some(2)),
+        ("f IN (1.5, 2.5)", &[0], Some(2)),
+        ("(f > 1.25 AND f < 2.5) OR f = 40.5", &[0], Some(2)),
+        ("f > 1.5", &[1, 2, 4, 5], None),
+        ("(d BETWEEN 1 AND 2) OR (d BETWEEN 5 AND 6)", &[0], Some(2)),
+        ("(d BETWEEN 1 AND 2) OR d > 5", &[0, 1, 2, 4, 5], None),
+        ("(d BETWEEN 1 AND 2) OR other = 1", &[0, 1], None),
+        (
+            "(d > 1 AND other = 1) OR (d < 5 AND other = 2)",
+            &[1, 3],
+            None,
+        ),
+        ("(d > 1 OR other = 1) AND d < 2", &[0], None),
+        ("d < 2 AND (d > 1 OR d = 0)", &[0], Some(2)),
+    ];
+    for (predicate, expected, skipped) in cases {
+        let sql = format!("SELECT id FROM t WHERE {predicate}");
+        for (file, metric, per_group) in [
+            (&row_groups, "row_groups_pruned_statistics", 1),
+            (&uncounted, "row_groups_pruned_statistics", 1),
+            (&pages, "page_index_rows_pruned", 2),
+        ] {
+            let ctx = saved_session(
+                directory.path(),
+                &schema,
+                std::slice::from_ref(file),
+                rust_olap::default_session_config(),
+            );
+            assert_eq!(ids(&ctx, &sql).await, expected, "{predicate} {file:?}");
+            let Some(skipped) = skipped else {
+                continue;
+            };
+            let (plan, _) = run(&ctx, &sql).await;
+            assert_eq!(
+                pruned(plan.as_ref(), metric),
+                skipped * per_group,
+                "{predicate} {file:?}: {}",
+                displayable(plan.as_ref()).indent(true)
+            );
+        }
+    }
+
+    // A file `.load` saved records field ids, which puts one more cast on the
+    // column. The whole-file check does not see through casts, so the row group
+    // is what is skipped.
+    let source = directory.path().join("source.parquet");
+    write_parquet(&source, &batch.slice(2, 2), WriterProperties::default());
+    let h = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(source)
+        .build()
+        .await;
+    let (plan, _) = run(&h.ctx, "SELECT id FROM t WHERE f BETWEEN 1.5 AND 2.5").await;
+    assert_eq!(pruned(plan.as_ref(), "row_groups_pruned_statistics"), 1);
+}

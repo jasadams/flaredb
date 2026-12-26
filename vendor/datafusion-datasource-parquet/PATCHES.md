@@ -37,13 +37,13 @@ zero, as the Parquet specification asks of a reader. It follows upstream draft
 apache/datafusion#27290 (the alternative, #24804, was not followed). Drop this
 part when a release with that change, or another that reads `nan_count`, is in.
 
-**Except when the filter lets no NaN of the column through.** Its AND terms
-exclude a NaN (`c < v`, `c <= v`), a -NaN (`c > v`, `c >= v`) or both (`c = v`,
-`c IN (..)`, and the OR of equalities a short `IN` list is rewritten to), for
-non-NaN, non-NULL literals `v`. When both signs are excluded the column's bounds
-are used whatever the NaN counts, so `BETWEEN`, `=` and `IN` on the bare column still skip. A column under a cast
-does not count, the cast the planner adds to compare a `REAL` column with a
-decimal literal (`f BETWEEN 1.5 AND 2.5`) included. A
+**Except when the filter lets no NaN of the column through.** `c < v` and
+`c <= v` reject a NaN, `c > v` and `c >= v` a -NaN, and `c = v` and `c IN (..)`
+both, for non-NaN, non-NULL literals `v`. An AND rejects what either side does
+and an OR what both do. When both signs are rejected the column's bounds are used
+whatever the NaN counts, so `BETWEEN`, `=`, `IN` and an OR of them still skip.
+The column may be under casts to float types (the planner's, for a `REAL` column
+compared with a decimal literal, and the reader's, for a file with field ids). A
 dynamic filter is judged on the snapshot its pruning predicate was built from,
 and page pruning on all the terms before it splits them. Upstream's draft has no
 such exception; carry it over if the upstream change that replaces this patch
