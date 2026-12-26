@@ -131,8 +131,9 @@ pub struct ColumnStats {
     /// statistics ignore them, so eliding a predicate over a column with
     /// NULLs (or unknown null counts) would silently include those rows.
     pub null_count: Option<u64>,
-    /// A float column of a saved file whose NaN count is not zero in every row
-    /// group. Parquet bounds leave NaN out, and a NaN of either sign sorts
+    /// A float column of a saved file, unless every row group records a NaN
+    /// count of zero (or is all NULL). Parquet bounds leave NaN out, and a NaN
+    /// of either sign sorts
     /// outside them, so `min`/`max` then rule out a range only when the other
     /// conditions on the column let no NaN through. They still rule out `=` and
     /// `IN` of numbers, which a NaN never matches.
@@ -1908,6 +1909,19 @@ mod tests {
                  be included by the star-tree"
             );
         }
+    }
+
+    /// NaN rows fail the bound, but the bounds leave them out.
+    #[test]
+    fn vacuity_refused_when_the_column_may_hold_nan() {
+        let mut stats = int_stats(100, 200);
+        for column in stats.values_mut() {
+            column.may_hold_nan = true;
+        }
+        assert!(!stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("0", true)), None)
+        ));
     }
 
     #[test]

@@ -111,8 +111,8 @@ values inside the segment's `[min, max]` (the list is sorted once per query), bl
 stop at the first value that may be present, and the inverted index unions the values' rows.
 The range index answers range conditions only, not `=` or `IN`. A scan's predicates are taken from
 each conjunct of the `WHERE` clause separately, so one that no index understands does not
-stop the others. A float column of a saved file whose `NaN` count is not zero in every row
-group (or is not recorded) rules out a range condition only when the column's conditions let no
+stop the others. Unless every row group records a `NaN` count of zero (or is all NULL), a float
+column of a saved file rules out a range condition only when the column's conditions let no
 `NaN` through, as two-sided bounds do: a `NaN` of either sign sorts outside the bounds, so one
 bound alone rejects only one of them. `=` and `IN` of numbers still use them. A NULL in an `IN` list is ignored; `NOT IN` prunes nothing. A timestamp bound
 between two milliseconds is rounded away from the range for pruning, and refused for counts.

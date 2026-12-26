@@ -41,7 +41,9 @@ part when a release with that change, or another that reads `nan_count`, is in.
 exclude a NaN (`c < v`, `c <= v`), a -NaN (`c > v`, `c >= v`) or both (`c = v`,
 `c IN (..)`, and the OR of equalities a short `IN` list is rewritten to), for
 non-NaN, non-NULL literals `v`. When both signs are excluded the column's bounds
-are used whatever the NaN counts, so `BETWEEN`, `=` and `IN` still skip. A
+are used whatever the NaN counts, so `BETWEEN`, `=` and `IN` on the bare column still skip. A column under a cast
+does not count, the cast the planner adds to compare a `REAL` column with a
+decimal literal (`f BETWEEN 1.5 AND 2.5`) included. A
 dynamic filter is judged on the snapshot its pruning predicate was built from,
 and page pruning on all the terms before it splits them. Upstream's draft has no
 such exception; carry it over if the upstream change that replaces this patch
