@@ -75,6 +75,7 @@
 //! dates and timestamps as epoch counts in their type's unit, strings as UTF-8.
 //! Rows are sorted on the `id` key.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -88,6 +89,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
@@ -1257,6 +1259,15 @@ impl UpsertWriter {
     /// `.load` of `path`, a file or a folder of CSV files, into the live table.
     /// Returns the rows stored and the rows left out for a repeated key.
     async fn load(&self, path: &Path) -> (usize, usize) {
+        let (stored, left_out, _) = self
+            .load_within(path, Arc::clone(common::unbounded_pool()))
+            .await;
+        (stored, left_out)
+    }
+
+    /// [`Self::load`] with the load's memory counted in `pool`; also returns how
+    /// many pieces of a split file were reported.
+    async fn load_within(&self, path: &Path, pool: Arc<dyn MemoryPool>) -> (usize, usize, usize) {
         let providers = rust_olap::ingestion::live_table::new_live_table_registry();
         rust_olap::ingestion::live_table::register_live_table(
             &providers,
@@ -1264,7 +1275,7 @@ impl UpsertWriter {
             Arc::clone(&self.provider),
         )
         .expect("register the live provider");
-        let mut left_out = 0;
+        let (mut left_out, mut pieces) = (0, 0);
         let stored = load_files(
             &self.catalog,
             &self.data_dir,
@@ -1275,19 +1286,18 @@ impl UpsertWriter {
                 pk_index: Arc::clone(&self.pk),
                 bitmaps: Arc::clone(&self.bitmaps),
                 providers,
-                memory_pool: Arc::clone(common::unbounded_pool()),
+                memory_pool: pool,
                 index_queue: rust_olap::indexer::IndexQueue::default(),
                 streams: Vec::new(),
             },
-            |progress| {
-                if let LoadProgress::File(file) = progress {
-                    left_out += file.repeated_keys_left_out;
-                }
+            |progress| match progress {
+                LoadProgress::Piece { .. } => pieces += 1,
+                LoadProgress::File(file) => left_out += file.repeated_keys_left_out,
             },
         )
         .await
         .expect("load");
-        (stored, left_out)
+        (stored, left_out, pieces)
     }
 
     /// The table's rows as `FlareDB` answers them.
@@ -1618,4 +1628,53 @@ async fn loads_leave_one_row_per_key(
     drop(writer);
     let writer = UpsertWriter::open(sink, data_dir, offset).await;
     assert_eq!(writer.rows(stack).await, expected);
+
+    a_key_repeated_in_two_pieces_is_one_row(writer, python, stack, data_dir, &latest).await;
+}
+
+/// FLA-273: a file over the load's share of memory is saved in pieces, each with
+/// its own commit. A key in the first and again in the last is one row, in
+/// `FlareDB` and in the other engine, before and after a restart.
+async fn a_key_repeated_in_two_pieces_is_one_row(
+    writer: UpsertWriter,
+    python: &Path,
+    stack: &IcebergRestStack,
+    data_dir: &Path,
+    before: &[(i64, &str)],
+) {
+    let mut text = String::from("id,v\n");
+    for id in 100..60_100 {
+        writeln!(text, "{id},row-{id}").expect("write a row");
+    }
+    // Key 100 is in the first piece, key 1 was saved before this load.
+    text.push_str("100,hundred-again\n1,one-split\n");
+    let path = data_dir.join("split.csv");
+    std::fs::write(&path, text).expect("write the file");
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let (stored, _, pieces) = writer.load_within(&path, pool).await;
+    assert!(pieces > 1, "{pieces} pieces");
+    assert_eq!(stored, 60_002, "each piece stores its row of key 100");
+
+    let rows: Vec<String> = (101..60_100).map(|id| format!("row-{id}")).collect();
+    let mut latest: Vec<(i64, &str)> = before.to_vec();
+    latest[0] = (1, "one-split");
+    latest.push((100, "hundred-again"));
+    latest.extend((101..60_100).zip(rows.iter().map(String::as_str)));
+    assert_pyiceberg_upsert_rows(python, stack, &latest).await;
+    let mut expected: Vec<Vec<String>> = latest
+        .iter()
+        .map(|(id, v)| vec![format!("int:{id}"), format!("string:{v}")])
+        .collect();
+    let mut answered = writer.rows(stack).await;
+    answered.sort();
+    expected.sort();
+    assert_eq!(answered, expected);
+
+    let (sink, offset) = (Arc::clone(&writer.sink), writer.offset + 1);
+    drop(writer);
+    let writer = UpsertWriter::open(sink, data_dir, offset).await;
+    let mut answered = writer.rows(stack).await;
+    answered.sort();
+    assert_eq!(answered, expected);
+    assert_pyiceberg_upsert_rows(python, stack, &latest).await;
 }
