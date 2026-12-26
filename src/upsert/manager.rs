@@ -613,13 +613,13 @@ impl PartitionUpsertManager {
     /// FLA-250 measured new-key inserts 4.7x slower until a compaction).
     ///
     /// # Errors
-    /// The keyspace is not empty or fjall fails.
+    /// The keyspace is not empty, an entry is an error or fjall fails.
     ///
     /// # Panics
     /// `entries` is not in strictly ascending key order (fjall asserts it).
     pub(crate) fn bulk_load(
         &mut self,
-        entries: impl Iterator<Item = (u64, StoredLocation)>,
+        entries: impl Iterator<Item = Result<(u64, StoredLocation)>>,
     ) -> Result<()> {
         anyhow::ensure!(self.entries == 0, "bulk load needs an empty key index");
         let keyspace = self.keyspace()?.clone();
@@ -627,7 +627,8 @@ impl PartitionUpsertManager {
             .start_ingestion()
             .context("start the key index bulk load")?;
         let mut count = 0_u64;
-        for (hash, location) in entries {
+        for entry in entries {
+            let (hash, location) = entry?;
             ingestion
                 .write(encode_key(hash), location.encode())
                 .context("bulk load the key index")?;

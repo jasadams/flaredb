@@ -197,30 +197,28 @@ impl CommittedSnapshot {
     /// Rebuild winners from committed physical rows, ignoring unbound local or
     /// shared bitmap caches, into a new keyspace of `store`.
     ///
-    /// Every committed row's `(key hash, segment, row)` is collected in commit
-    /// order and sorted; the last row of each key is its winner. The winners
-    /// load the keyspace with fjall's sorted bulk ingestion and give each
-    /// segment's validity directly. The collected rows (16 bytes each) are
-    /// reserved from the shared pool for the rebuild only; only one file's PK
-    /// batches are read at a time.
+    /// Committed rows are collected as `(key hash, segment, row)` and sorted;
+    /// the last row of each key is its winner. The winners load the keyspace
+    /// with fjall's sorted bulk ingestion and give each segment's validity
+    /// directly. The collected rows (16 bytes each) are reserved from the
+    /// shared pool for the rebuild only; only one file's PK batches are read at
+    /// a time.
+    ///
+    /// When the pool covers every committed row, the files are read once. When
+    /// it does not, the reservation is halved until the pool grants it and the
+    /// files are read once for each range of key hashes that fits, in
+    /// ascending order: a key's rows are all in one range, so its winner is the
+    /// same.
     ///
     /// # Errors
     /// A committed file cannot be read or contains invalid primary keys, the pool
-    /// cannot cover the rebuild's memory, or fjall fails.
+    /// cannot cover even [`MIN_REBUILD_BYTES`], or fjall fails.
     pub async fn rebuild_upsert(
         &self,
         pk_columns: &[String],
         store: &Arc<crate::upsert::key_store::UpsertKeyStore>,
     ) -> Result<CommittedUpsertState> {
         use crate::upsert::key_store::StoredLocation;
-
-        /// One committed row, ordered by key then commit order.
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        struct KeyRow {
-            hash: u64,
-            segment: u32,
-            doc_id: u32,
-        }
 
         let started = std::time::Instant::now();
         let manager =
@@ -232,76 +230,69 @@ impl CommittedSnapshot {
                 .sum::<u64>(),
         )
         .context("committed row count exceeds usize")?;
-        let working = store.reserve_working_memory(
-            total_rows.saturating_mul(std::mem::size_of::<KeyRow>()),
-            "the startup rebuild of the upsert key index",
-        )?;
-        let mut rows: Vec<KeyRow> = Vec::with_capacity(total_rows);
-        for (segment, file) in self.data_files.iter().enumerate() {
-            let segment = u32::try_from(segment).context("more than u32::MAX committed files")?;
-            let batches = read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await?;
-            let mut doc_id = 0_u32;
-            for batch in &batches {
-                for row in 0..batch.num_rows() {
-                    anyhow::ensure!(
-                        rows.len() < total_rows,
-                        "committed file '{}' holds more rows than the table's files record",
-                        file.url
-                    );
-                    rows.push(KeyRow {
-                        hash: crate::upsert::manager::hash_primary_key(pk_columns, batch, row)?,
-                        segment,
-                        doc_id,
-                    });
-                    doc_id = doc_id
-                        .checked_add(1)
-                        .context("committed segment row count exceeds u32::MAX")?;
-                }
+        let mut bytes = total_rows.saturating_mul(std::mem::size_of::<KeyRow>());
+        let working = loop {
+            match store.reserve_working_memory(bytes, "the startup rebuild of the upsert key index")
+            {
+                Ok(working) => break working,
+                Err(error) if bytes / 2 < MIN_REBUILD_BYTES => return Err(error),
+                Err(_) => bytes /= 2,
             }
-        }
-        let segment_ids: Vec<String> = self
-            .data_files
-            .iter()
-            .map(|file| file.segment_id.clone())
-            .collect();
-        // Sorting, the bulk load and the compaction are blocking work: off the
-        // async threads.
-        let (manager, validity) = tokio::task::spawn_blocking(move || -> Result<_> {
+        };
+        let mut scan = KeyScan {
+            table: self.table.clone(),
+            files: self.data_files.clone(),
+            pk_columns: pk_columns.to_vec(),
+            total_rows,
+            capacity: bytes / std::mem::size_of::<KeyRow>(),
+            rows: Vec::new(),
+            passes: 0,
+        };
+        let runtime = tokio::runtime::Handle::current();
+        // Reading, sorting, the bulk load and the compaction are blocking work:
+        // off the async threads.
+        let (manager, validity, passes) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut manager = manager;
-            rows.sort_unstable();
-            // The last row of each key wins: keep it, in place, so the rows
-            // vector the reservation covers is the only one. Ascending keys are
-            // what bulk ingestion needs.
-            let mut winners = 0;
-            for index in 0..rows.len() {
-                if rows
-                    .get(index + 1)
-                    .is_none_or(|next| next.hash != rows[index].hash)
-                {
-                    rows[winners] = rows[index];
-                    winners += 1;
-                }
-            }
-            rows.truncate(winners);
+            scan.rows.reserve_exact(scan.capacity);
+            let segment_ids: Vec<String> = scan
+                .files
+                .iter()
+                .map(|file| file.segment_id.clone())
+                .collect();
             let mut validity: Vec<roaring::RoaringBitmap> =
                 vec![roaring::RoaringBitmap::new(); segment_ids.len()];
-            for row in &rows {
+            // The first hash of the next range, until the last one is read.
+            let mut next_range = Some(0_u64);
+            let mut position = 0;
+            manager.bulk_load(std::iter::from_fn(|| {
+                while position == scan.rows.len() {
+                    let first = next_range?;
+                    match runtime.block_on(scan.winners_from(first)) {
+                        Ok(last) => next_range = last.checked_add(1),
+                        Err(error) => {
+                            next_range = None;
+                            return Some(Err(error));
+                        }
+                    }
+                    position = 0;
+                }
+                let row = scan.rows[position];
+                position += 1;
                 validity[row.segment as usize].insert(row.doc_id);
-            }
-            manager.bulk_load(rows.iter().map(|row| {
-                (
+                Some(Ok((
                     row.hash,
                     StoredLocation::Immutable {
                         segment_id: segment_ids[row.segment as usize].clone(),
                         doc_id: row.doc_id,
                     },
-                )
+                )))
             }))?;
-            drop(rows);
+            let passes = scan.passes;
+            drop(scan);
             drop(working);
             let validity: Vec<(String, roaring::RoaringBitmap)> =
                 segment_ids.into_iter().zip(validity).collect();
-            Ok((manager, validity))
+            Ok((manager, validity, passes))
         })
         .await
         .context("the upsert key index rebuild task failed")??;
@@ -309,6 +300,7 @@ impl CommittedSnapshot {
             keys = manager.len(),
             rows = total_rows,
             segments = self.data_files.len(),
+            passes,
             seconds = started.elapsed().as_secs_f64(),
             "rebuilt an upsert key index from Iceberg"
         );
@@ -316,6 +308,102 @@ impl CommittedSnapshot {
         // physical row was superseded, not all-valid.
         Ok(CommittedUpsertState { manager, validity })
     }
+}
+
+/// The smallest reservation a rebuild reads the files with, when the pool cannot
+/// cover every committed row.
+const MIN_REBUILD_BYTES: usize = 1 << 20;
+
+/// One committed row, ordered by key then commit order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct KeyRow {
+    hash: u64,
+    segment: u32,
+    doc_id: u32,
+}
+
+/// The committed key columns of an upsert table, read a range of hashes at a
+/// time.
+struct KeyScan {
+    table: Table,
+    /// In commit order.
+    files: Vec<CommittedDataFile>,
+    pk_columns: Vec<String>,
+    total_rows: usize,
+    /// The most rows held, as reserved from the pool.
+    capacity: usize,
+    rows: Vec<KeyRow>,
+    passes: usize,
+}
+
+impl KeyScan {
+    /// Read the files and leave in `rows`, in ascending hash order, the winning
+    /// row of each key whose hash is from `first` to the returned hash. The
+    /// range ends at `u64::MAX` unless its keys do not fit.
+    async fn winners_from(&mut self, first: u64) -> Result<u64> {
+        let mut last = u64::MAX;
+        let mut read = 0_usize;
+        self.rows.clear();
+        self.passes += 1;
+        for (segment, file) in self.files.iter().enumerate() {
+            let segment = u32::try_from(segment).context("more than u32::MAX committed files")?;
+            let batches =
+                read_pk_columns_via_file_io(&self.table, &file.url, &self.pk_columns).await?;
+            let mut doc_id = 0_u32;
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    read += 1;
+                    anyhow::ensure!(
+                        read <= self.total_rows,
+                        "committed file '{}' holds more rows than the table's files record",
+                        file.url
+                    );
+                    let hash =
+                        crate::upsert::manager::hash_primary_key(&self.pk_columns, batch, row)?;
+                    if (first..=last).contains(&hash) {
+                        if self.rows.len() == self.capacity {
+                            keep_winners(&mut self.rows);
+                            // Too many keys for one range: give the upper half
+                            // to a later one.
+                            let half = self.rows.len() / 2;
+                            if half > self.capacity / 4 {
+                                last = self.rows[half].hash - 1;
+                                self.rows.truncate(half);
+                            }
+                        }
+                        if hash <= last {
+                            self.rows.push(KeyRow {
+                                hash,
+                                segment,
+                                doc_id,
+                            });
+                        }
+                    }
+                    doc_id = doc_id
+                        .checked_add(1)
+                        .context("committed segment row count exceeds u32::MAX")?;
+                }
+            }
+        }
+        keep_winners(&mut self.rows);
+        Ok(last)
+    }
+}
+
+/// Sort `rows` and keep the last row of each key, in place.
+fn keep_winners(rows: &mut Vec<KeyRow>) {
+    rows.sort_unstable();
+    let mut winners = 0;
+    for index in 0..rows.len() {
+        if rows
+            .get(index + 1)
+            .is_none_or(|next| next.hash != rows[index].hash)
+        {
+            rows[winners] = rows[index];
+            winners += 1;
+        }
+    }
+    rows.truncate(winners);
 }
 
 /// A table's Parquet write-tuning config (single-copy sealed storage, step 1).
@@ -2962,6 +3050,62 @@ mod tests {
                 .is_err(),
             "missing committed data must fail recovery, never become all-valid"
         );
+    }
+
+    /// FLA-273: a rebuild that cannot hold every committed row reads the files
+    /// once per range of key hashes, and gives the same winners.
+    #[tokio::test]
+    async fn a_rebuild_over_the_pool_reads_in_ranges_and_finds_the_same_winners() {
+        use crate::upsert::key_store::{MIN_BUDGET_BYTES, UpsertKeyStore};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let (directory, sink, schema) = recovery_sink().await;
+        let config = recovery_upsert_config();
+        create_upsert_events(&sink, &schema, &config).await;
+        // 450,000 keys in 600,000 rows: the middle third is in both commits,
+        // and the second commit's row of each is the winner.
+        commit_recovery_rows(&sink, &schema, 0, 10, (0..300_000).collect()).await;
+        commit_recovery_rows(&sink, &schema, 0, 20, (150_000..450_000).collect()).await;
+        let captured = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let whole = captured
+            .rebuild_upsert(
+                &config.primary_key_columns,
+                &UpsertKeyStore::open_temporary(MIN_BUDGET_BYTES).unwrap(),
+            )
+            .await
+            .unwrap();
+        // 600,000 rows of 16 bytes do not fit in 8 MiB; half of them do, which
+        // is fewer than the keys.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let store = UpsertKeyStore::open(
+            &directory.path().join("upsert-keys"),
+            MIN_BUDGET_BYTES,
+            &pool,
+        )
+        .unwrap();
+        assert!(
+            store
+                .reserve_working_memory(600_000 * 16, "all rows")
+                .is_err()
+        );
+        let ranged = captured
+            .rebuild_upsert(&config.primary_key_columns, &store)
+            .await
+            .unwrap();
+
+        assert_eq!(ranged.validity, whole.validity);
+        // The second commit keeps all its rows; the first loses the shared ones.
+        assert_eq!(ranged.validity[0].1.len(), 150_000);
+        assert!(ranged.validity[0].1.contains(149_999));
+        assert!(!ranged.validity[0].1.contains(150_000));
+        assert_eq!(ranged.validity[1].1.len(), 300_000);
+        assert_eq!(ranged.manager.len(), 450_000);
+        assert_eq!(whole.manager.len(), 450_000);
     }
 
     #[test]
