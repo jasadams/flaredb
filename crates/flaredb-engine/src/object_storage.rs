@@ -50,8 +50,8 @@ pub struct ObjectStorageConfig {
 }
 
 /// Hand-written `Debug` so the `secret_access_key` is never printed in
-/// cleartext. This config is threaded through
-/// `IngestionTask`, and `ReplState`, so a derived `Debug` would leak the
+/// cleartext. This config is held by
+/// `EngineState` and `ReplState`, so a derived `Debug` would leak the
 /// secret into any `{:?}` log line. All other fields render normally; the
 /// secret renders as the literal string `[REDACTED]`.
 impl std::fmt::Debug for ObjectStorageConfig {
