@@ -4,7 +4,8 @@
 pub const HELP: &str = r#"Commands:
   .table <config.json>                         — create table from config (schema + ingestion + indexes)
   .load <path> <table_name>                    — load a CSV or Parquet file, a directory of them or a glob (a/*.parquet) into a table
-                                                 one segment per file in byte-wise name order (hits_10 before hits_2); every file must match the table's schema;
+                                                 files in byte-wise name order (hits_10 before hits_2), one segment each; every file must match the table's schema;
+                                                 a file too large for 30% of --memory-limit is saved in pieces, a segment each, and a failure keeps the pieces saved;
                                                  ~ is your home directory; hidden files and subdirectories are skipped, and key=value/ partition directories are not read as columns;
                                                  an upsert table keeps the last row of a file for a repeated key, and a later file wins over an earlier one
   .create <table> '<schema_json>' [--upsert '<upsert_json>'] — create an empty table from a schema

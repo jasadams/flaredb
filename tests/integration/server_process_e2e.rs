@@ -2151,10 +2151,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
     assert_eq!(field("column_cache_bytes"), limit / 5);
     assert_eq!(
         field("upsert_key_bytes"),
-        rust_olap::upsert::key_store::default_budget_bytes(
-            limit,
-            rust_olap::upsert::key_store::available_cpus()
-        )
+        rust_olap::upsert::key_store::default_budget_bytes(limit)
     );
 
     terminal.send_line("SELECT 41 + 1 AS answer;").unwrap();
@@ -2346,6 +2343,28 @@ async fn server_with_unsealed_updates_of(
     (tmp, dir, server)
 }
 
+/// FLA-273: a load replaces streamed rows that are not saved, and the server is
+/// killed. The stream is read again from the last saved position, which the load
+/// moved past the replaced rows, so the loaded rows stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loaded_row_survives_a_restart_that_reads_the_stream_again() {
+    let broker = redpanda::Broker::start().await;
+    let (_tmp, dir, mut server) = server_with_unsealed_updates(&broker).await;
+    let csv = dir.join("more.csv");
+    std::fs::write(&csv, "id,v\n1,100\n2,200\n4,400\n").unwrap();
+    let output = server.repl(&format!(".load {} events", csv.display()));
+    assert!(output.contains("Loaded 3 rows"), "{output}");
+    server.kill();
+
+    let server = Server::start_repl(&dir, &[]).await;
+    // A later record: once it shows, the partition has read past the others.
+    produce_valued(&broker.producer(), (5, 5)).await;
+    wait_for_rows(&server, &["1=100", "2=200", "3=3", "4=400", "5=5"]).await;
+    server.stop();
+    // The broker outlives the server that reads it.
+    drop(broker);
+}
+
 const COMMITTED_ROWS: &[&str] = &["1=1", "2=2", "3=3"];
 const UPDATED_ROWS: &[&str] = &["1=10", "2=20", "3=3", "4=4"];
 
@@ -2497,9 +2516,9 @@ async fn a_table_pending_its_rebuild_refuses_load_and_can_be_dropped() {
 }
 
 /// The rebuild's working memory does not fit beside the stopping table's
-/// ingestion reservation; once that is released, `.stop` rebuilds the table.
+/// ingestion reservation, so `.stop` reads the committed files in passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rebuild_the_pool_refuses_at_stop_names_the_numbers_and_is_retried_by_stop() {
+async fn a_rebuild_that_does_not_fit_at_stop_reads_the_files_in_passes() {
     const KEYS: i64 = 1_500_000;
     let broker = redpanda::Broker::start().await;
     broker.create_topic("large", 1).await;
@@ -2527,19 +2546,23 @@ async fn a_rebuild_the_pool_refuses_at_stop_names_the_numbers_and_is_retried_by_
 
     chmod(&["-R", "a-w"], &dir.join("warehouse"));
     let output = server.repl(".stop events");
-    let needed = (KEYS * 16).to_string();
-    assert!(
-        output.contains("rebuilding 'events' from Iceberg failed")
-            && output.contains(&needed)
-            && output.contains("--memory-limit"),
-        "{output}"
-    );
-    let (status, body) = server.sql("SELECT COUNT(*) FROM events").await;
-    assert_ne!(status, 200, "{body}");
-    assert!(body.to_string().contains("unavailable"), "{body}");
-
-    let output = server.repl(".stop events");
-    assert!(output.contains("available again"), "{output}");
+    // The log's colour codes sit between a field's name and its value.
+    let plain: String = output
+        .split('\u{1b}')
+        .enumerate()
+        .map(|(i, part)| match i {
+            0 => part,
+            _ => part
+                .split_once(char::is_alphabetic)
+                .map_or("", |split| split.1),
+        })
+        .collect();
+    let passes: u32 = plain
+        .split_once("passes=")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|passes| passes.parse().ok())
+        .unwrap_or_else(|| panic!("no rebuild was logged: {plain}"));
+    assert!(passes > 1, "{plain}");
     assert_eq!(count(&server).await, [KEYS.to_string()]);
     assert_eq!(
         server

@@ -63,6 +63,21 @@ pub struct LiveSource {
     partitions: AtomicI32,
 }
 
+impl rust_olap::file_load::TableStreams for LiveSource {
+    fn tasks(&self) -> Vec<Arc<IngestionTask>> {
+        Self::tasks(self)
+    }
+}
+
+impl std::fmt::Debug for LiveSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LiveSource")
+            .field("table", &self.spec.config.table_name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LiveSource {
     #[must_use]
     pub fn new(spec: TableSource, reservation: IngestMemoryReservation) -> Arc<Self> {

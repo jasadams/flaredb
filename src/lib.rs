@@ -30,6 +30,7 @@ pub mod index_state;
 pub mod indexer;
 pub mod ingestion;
 pub mod inverted_index;
+pub mod load_reader;
 pub(crate) mod load_source;
 pub mod object_storage;
 pub(crate) mod owned_catalog_read;

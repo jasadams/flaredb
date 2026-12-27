@@ -153,7 +153,7 @@ pub(crate) fn resolve_sorting_columns(
 
 /// Read a source file (CSV or Parquet) into a `DataFrame`. A CSV file is read
 /// with the column types of `table`, when it is given.
-async fn read_source_file(
+pub(crate) async fn read_source_file(
     ctx: &SessionContext,
     source_path: &Path,
     table: Option<&Schema>,
@@ -191,19 +191,6 @@ pub async fn read_source_batches(
     source_path: &Path,
     transforms: Option<&[TransformConfig]>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    read_source_batches_as(source_path, None, transforms).await
-}
-
-/// [`read_source_batches`] for loading into an existing table: a CSV file's
-/// columns are read with the types `table` declares for them.
-///
-/// # Errors
-/// As [`read_source_batches`], and a value cannot be read as its declared type.
-pub async fn read_source_batches_as(
-    source_path: &Path,
-    table: Option<&Schema>,
-    transforms: Option<&[TransformConfig]>,
-) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     // A large file is scanned in parts, each a fixed range of it. Without work
     // stealing each part keeps its own range, so joining the parts in order is
     // the file's row order.
@@ -211,24 +198,17 @@ pub async fn read_source_batches_as(
         "datafusion.execution.enable_file_stream_work_stealing",
         false,
     ));
-    let df = read_source_file(&ctx, source_path, table).await?;
+    let df = read_source_file(&ctx, source_path, None).await?;
     let base_schema: SchemaRef = Arc::clone(df.schema().inner());
     // `collect` would interleave the parts, and an upsert load resolves a
     // repeated key by row order.
-    let batches: Vec<RecordBatch> = match df.collect_partitioned().await {
-        Ok(parts) => parts.into_iter().flatten().collect(),
-        Err(error) => {
-            let error = anyhow::Error::from(error)
-                .context(format!("failed to read {}", source_path.display()));
-            let is_csv = source_path.extension().is_some_and(|ext| ext == "csv");
-            return Err(match table {
-                Some(table) if is_csv => {
-                    crate::load_source::explain_csv_error(source_path, table, error).await
-                }
-                _ => error,
-            });
-        }
-    };
+    let batches: Vec<RecordBatch> = df
+        .collect_partitioned()
+        .await
+        .with_context(|| format!("failed to read {}", source_path.display()))?
+        .into_iter()
+        .flatten()
+        .collect();
     match transforms.filter(|t| !t.is_empty()) {
         Some(transforms) => {
             let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));

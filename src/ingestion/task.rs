@@ -1522,26 +1522,10 @@ impl IngestionTask {
                 continue;
             }
             let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
-            if crate::segment_query::Segment::row_count(segment.as_ref()) != Some(0)
-                && segment.num_rows() > 0
-            {
+            if segment.num_rows() > 0 {
                 Self::flush_segment(ctx)
                     .await
                     .map_err(|error| (index, error))?;
-            }
-        }
-        for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.config.table_name != table
-                || ctx.stats.flush_failed()
-                || ctx.abort.load(Ordering::Acquire)
-            {
-                continue;
-            }
-            let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
-            if segment.num_rows() > 0
-                && crate::segment_query::Segment::row_count(segment.as_ref()) == Some(0)
-            {
-                Self::complete_flush(ctx, segment.latest_offset());
             }
         }
         Ok(())
@@ -1716,6 +1700,16 @@ impl IngestionTask {
             .finish()
             .context("failed to capture mutable segment for flush")?;
 
+        if frozen.is_empty() && segment.num_rows() > 0 {
+            // Every admitted row was replaced, so there is nothing to commit
+            // but the position: without it a restart reads these records again,
+            // as newer than the rows that replaced them.
+            if latest_offset > ctx.stats.durable_offset() {
+                Self::commit_position(ctx, latest_offset).await?;
+            }
+            return Ok(());
+        }
+
         if frozen.is_empty() {
             // A previous attempt may have committed and published this offset
             // before a later bookkeeping step failed. The catalog's committed
@@ -1852,6 +1846,28 @@ impl IngestionTask {
         Ok(())
     }
 
+    /// Commit the partition's position without rows.
+    async fn commit_position(ctx: &LoopContext, latest_offset: i64) -> Result<()> {
+        let position = crate::iceberg_sink::OffsetWatermark::new(
+            ctx.config.topic.clone(),
+            vec![(ctx.partition, latest_offset)],
+        );
+        let committed = Self::save_with_retry(ctx, || {
+            ctx.iceberg_sink.commit_position(
+                &ctx.config.table_name,
+                &ctx.native_uuid,
+                position.clone(),
+            )
+        })
+        .await;
+        if let Err(error) = committed {
+            ctx.stats.flush_failed.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
+        Self::complete_flush(ctx, latest_offset);
+        Ok(())
+    }
+
     /// Advance the durable offset for an empty mutable buffer when the catalog
     /// already holds the segment a previous flush committed for this offset.
     fn complete_published_empty(ctx: &LoopContext) -> Result<()> {
@@ -1957,13 +1973,11 @@ impl IngestionTask {
         abort.load(Ordering::Acquire)
     }
 
-    /// Seal the frozen batches with exponential backoff.
-    ///
-    /// Retries up to [`MAX_FLUSH_RETRIES`] times. On transient failures the
-    /// frozen data is retained (it is passed by reference), so each retry
-    /// operates on the same batches; a retry after a successful commit finds the
-    /// segment already committed and commits nothing again. Returns the last
-    /// error wrapped with context if all attempts fail.
+    /// Seal the frozen batches with exponential backoff (see
+    /// [`Self::save_with_retry`]). The frozen data is retained (it is passed by
+    /// reference), so each retry operates on the same batches; a retry after a
+    /// successful commit finds the segment already committed and commits
+    /// nothing again.
     async fn seal_with_retry(
         ctx: &LoopContext,
         request: SealRequest<'_>,
@@ -1977,13 +1991,8 @@ impl IngestionTask {
             deletes,
         } = request;
         let table_name = ctx.config.table_name.as_str();
-        let mut last_error = None;
-
-        for attempt in 0..MAX_FLUSH_RETRIES {
-            if ctx.abort.load(Ordering::Acquire) {
-                return Err(Self::aborted_seal_error(last_error.as_ref()));
-            }
-            match super::flush::seal_segment(
+        Self::save_with_retry(ctx, || {
+            super::flush::seal_segment(
                 &ctx.iceberg_sink,
                 super::flush::SealInput {
                     batches: frozen.to_vec(),
@@ -2004,8 +2013,25 @@ impl IngestionTask {
                     key_columns: None,
                 },
             )
-            .await
-            {
+        })
+        .await
+    }
+
+    /// Run a save with exponential backoff: up to [`MAX_FLUSH_RETRIES`]
+    /// attempts, none after an abort. Returns the last error wrapped with
+    /// context if all attempts fail.
+    async fn save_with_retry<T, F>(ctx: &LoopContext, mut save: impl FnMut() -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let table_name = ctx.config.table_name.as_str();
+        let mut last_error = None;
+
+        for attempt in 0..MAX_FLUSH_RETRIES {
+            if ctx.abort.load(Ordering::Acquire) {
+                return Err(Self::aborted_seal_error(last_error.as_ref()));
+            }
+            match save().await {
                 Ok(meta) => return Ok(meta),
                 Err(e) => {
                     last_error = Some(e);

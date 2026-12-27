@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadRegistries, load_files};
+use rust_olap::file_load::{LoadProgress, LoadRegistries, load_files};
 use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::index_state::SidecarKind;
 use rust_olap::ingestion::flush::IndexFailure;
@@ -27,7 +27,17 @@ pub async fn handle_load(
         table_name,
         sink,
         registries,
-        |loaded| {
+        |progress| {
+            let loaded = match progress {
+                LoadProgress::Piece {
+                    path,
+                    saved_through,
+                } => {
+                    println!("{}: rows 1 to {saved_through} saved", path.display());
+                    return;
+                }
+                LoadProgress::File(loaded) => loaded,
+            };
             files = loaded.number;
             println!(
                 "[{}/{}] {}: {}",

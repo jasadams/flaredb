@@ -43,7 +43,8 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 - Dependencies that matter: `datafusion` 56.0, `parquet`/`arrow`, `rdkafka`, `roaring`,
   `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
   `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
-  through jemalloc with its default options, C code included. macOS uses the system allocator.
+  through jemalloc, C code included, with two arenas (`narenas:2`, built in by
+  `.cargo/config.toml`) and otherwise its default options. macOS uses the system allocator.
 
 ## 3. The query session
 
@@ -360,11 +361,26 @@ files are removed. The segment is then published without the star-tree and retri
   the seal took of exactly the rows it committed, in file order; it does not read the file back
   (a streaming seal does, because a replayed segment id returns a file committed earlier). `.load <path> <table>` takes a file, a directory
   (every `.parquet` and `.csv` file directly in it, hidden files skipped, a leading `~` expanded) or a glob; `load_files` loads the files one
-  at a time in byte-wise name order (`hits_10` before `hits_2`), each its own segment and Iceberg commit, so memory is one file's. A
+  at a time in byte-wise name order (`hits_10` before `hits_2`). A
   file that fails stops the load with its name and the count already loaded. On an upsert table
   each file publishes through the same seal lock and key/validity path as a single `.load`, so a
   later file wins for a repeated key. The REPL splits a multi-line paste into one command per
   `.` line and one statement per `;` (`split_pasted_input`, `src/repl/mod.rs`).
+- **A file and memory** (`src/load_reader.rs`). A load holds at most 30% of `--memory-limit`,
+  less when the pool is busy. The file is scanned in byte ranges, up to one a CPU at a time, and
+  their rows are taken in file order; each batch is charged (twice its Arrow buffers, shared ones
+  once, plus 32 B a row for an upsert table) before it is kept. A file that fits is one segment
+  and one commit, and saves nothing if it fails. A file that does not is saved in **pieces**, in
+  file order, each a segment with its own commit and publication: queries see finished pieces
+  while the load runs, a later piece replaces an earlier one's rows for the same upsert key as a
+  later file would, and a failure leaves the saved pieces and names the rows they hold. FlareDB
+  does not merge segments, so nothing is split that memory does not require. A Parquet range holds
+  a row group while it reads, so each range started is also charged the file's largest compressed
+  row group. Until the file has been split, what is read ahead is given up before a piece is
+  closed, so reading ahead splits no file that fits. A row group whose compressed size is over the
+  share is refused before anything is saved, as is a batch that does not fit (beside its row group)
+  when it is the first one. Not charged: a batch waiting for room, the page and dictionaries being
+  decoded, the footer, what the encoder holds beyond one copy, and index builds.
 
 ## 8. Sealed storage: the in-memory catalog and Iceberg
 
@@ -468,10 +484,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   older one. The index lives in one [fjall](https://docs.rs/fjall) store per process
   (`src/upsert/key_store.rs`, `<data>/upsert-keys/`), one keyspace per upsert table: hot keys stay
   in fjall's memtable and block cache within `--upsert-key-memory`, the rest on local disk behind
-  fjall's bloom filters. The store is a disposable cache: fjall's default write-ahead log (no
-  fsync), no recovery logic, the directory deleted at every start and each table's keyspace
-  rebuilt from Iceberg (rows sorted by key, last row wins, fjall bulk ingest, then a compaction).
-  A table's DROP deletes its keyspace. Only the live mutable segments' `Arc`s stay in memory.
+  fjall's bloom filters, split into partitions at every level. The store is a disposable cache:
+  fjall's default write-ahead log (no fsync), no recovery logic, the directory deleted at every
+  start and each table's keyspace rebuilt from Iceberg (rows sorted by key, last row wins, fjall
+  bulk ingest, then a compaction). A table's DROP deletes its keyspace. Only the live mutable
+  segments' `Arc`s stay in memory.
 - Validity is a `RoaringBitmap` per immutable segment, held in `BitmapRegistry`
   (`src/bitmap_registry.rs`). That in-memory registry is the **one validity store**: nothing
   is written to disk or to the index store. Validity is copy-on-write: a segment's bitmap is
@@ -499,11 +516,18 @@ primary-key columns, optional comparison column). It is merge-on-write:
   the committed row of every loaded key (a sealed entry, or the one an unsaved entry remembers)
   and commits those position deletes with its data file. A loaded row wins over a streamed row
   admitted before the load publishes, and loses to one admitted after.
+- **A load over unsaved streamed rows.** A load's commit records no stream position, so when a
+  load replaces rows no seal has saved, it then saves the table's stream (every partition) before
+  it reports success. A partition whose unsaved rows were all replaced has nothing to seal, and
+  its position alone is committed, as the table property `flaredb.kafka.offsets`, which is merged
+  with the positions the seal commits record. If the save fails, the load reports an error that
+  says the rows are saved and the replaced values can come back after a restart.
 - Limits: rows replaced before delete files were written are not backfilled. After a failure, a
   re-read can leave duplicates (at-least-once). If publishing fails after a load's commit, the
-  rows are saved and appear after a restart; the error says not to load the file again. A
-  streamed row that a load replaced comes back if the server restarts before a later save records
-  the stream's position past it, because the stream is read again from the last saved position.
+  rows are saved and appear after a restart; the error says not to load the file again,
+  unless the load replaced unsaved streamed rows. A
+  server that dies during a load, before that save, can bring a replaced streamed row back after
+  the restart; the load had not reported success.
 
 ## 10. Caches and memory
 
@@ -565,20 +589,18 @@ primary-key columns, optional comparison column). It is merge-on-write:
   reservation. A star-tree build counts its own memory in the pool as it runs (section 6).
 - **Upsert key store** (`--upsert-key-memory`): one limit shared by all upsert tables, charged to
   the pool as it is used. Nothing is reserved at startup or per table. The default is 10% of
-  `--memory-limit`, or the cache need plus 32 MiB if larger (about 402 MiB on 10 CPUs, 78 MiB on 2),
-  at least 64 MiB and never more than 60% of `--memory-limit`; an explicit value above
-  `--memory-limit` is refused. The store's one pool consumer grows and shrinks with what it holds
-  and is never refused: it first reclaims idle decoded columns, so under query load the pool can be
-  over-committed by at most this limit and queries spill or fail until it fits.
-  - **Split.** fjall's one block cache, shared by all tables, has half the limit, or its need if
-    larger (80% of one of `next_power_of_two(CPUs x 4)` shards must hold a 64 MiB table's filter)
-    when the limit is at least the need plus 32 MiB. The rest is the memtables' share. A limit below
-    the need logs one warning: results are correct but lookups of keys on disk are much slower.
+  `--memory-limit`, at least 64 MiB and never more than 60% of `--memory-limit`; an explicit value
+  above `--memory-limit` is refused. The store's one pool consumer grows and shrinks with what it
+  holds and is never refused: it first reclaims idle decoded columns, so under query load the pool
+  can be over-committed by at most this limit and queries spill or fail until it fits.
+  - **Split.** fjall's one block cache, shared by all tables, has half the limit. The rest is the
+    memtables' share.
   - **What is charged.** Every live memtable at 136/112 of fjall's accounted bytes (a flushed
-    memtable is counted while fjall keeps it alive), the filled part of
-    the cache, and the filter and index blocks fjall keeps pinned (re-read only for a table whose
-    disk version changed). Pinned blocks are **on top of** the limit, because flushing cannot free
-    them: up to about 2.5 bytes per key in freshly flushed (L0) tables, much less once compacted.
+    memtable is counted while fjall keeps it alive), the filled part of the cache, and the index
+    blocks fjall keeps pinned (re-read only for a table whose disk version changed). Pinned blocks
+    are **on top of** the limit, because flushing cannot free them, and grow with the number of keys.
+    Filters are split into partitions that are read through the cache; the small top-level index of
+    each table's filter stays in memory and is not counted.
     fjall's flush and compaction working memory and what the allocator keeps after freeing are not
     counted.
   - **Early flush.** A table's memtable flushes at fjall's default 64 MiB. Before each write batch,
@@ -603,8 +625,10 @@ primary-key columns, optional comparison column). It is merge-on-write:
     waits, no table ingests.
   - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks
     from a flush that finishes after the last write are charged at the next one.
-  - The startup rebuild reserves 16 B per committed row from the pool while it runs, and startup
-    refuses, naming the numbers, if the pool cannot cover it.
+  - The startup rebuild reserves 16 B per committed row from the pool while it runs. When the
+    pool cannot cover that, the reservation is halved until it can and the key columns are read
+    once for each range of key hashes that fits, in ascending order, so a restart is slower but a
+    key's winner is the same. Startup refuses only if the pool cannot cover 1 MiB.
   Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered
   and is never refused.
 
