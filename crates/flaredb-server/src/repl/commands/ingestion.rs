@@ -5,9 +5,8 @@ use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
 use flaredb_engine::catalog::Catalog;
-use flaredb_engine::engine::streaming::{ReadAheadArg, start_ingestion};
-
 use flaredb_engine::engine::EngineState;
+use flaredb_engine::engine::streaming::{IngestionRequest, ReadAheadArg, start_ingestion};
 
 pub async fn handle_ingest(
     ctx: &SessionContext,
@@ -16,16 +15,7 @@ pub async fn handle_ingest(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut EngineState,
 ) -> Result<()> {
-    let IngestArgs {
-        topic,
-        table_name,
-        brokers,
-        read_ahead,
-    } = parse_ingest_args(args)?;
-    start_ingestion(
-        ctx, data_dir, catalog, repl_state, topic, table_name, brokers, read_ahead,
-    )
-    .await
+    start_ingestion(ctx, data_dir, catalog, repl_state, parse_ingest_args(args)?).await
 }
 
 pub fn handle_status(repl_state: &EngineState) {
@@ -120,15 +110,7 @@ fn offsets_line(read: i64, saved: i64) -> String {
     )
 }
 
-#[derive(Debug)]
-struct IngestArgs<'a> {
-    topic: &'a str,
-    table_name: &'a str,
-    brokers: Option<String>,
-    read_ahead: ReadAheadArg,
-}
-
-fn parse_ingest_args(args: &str) -> Result<IngestArgs<'_>> {
+fn parse_ingest_args(args: &str) -> Result<IngestionRequest<'_>> {
     let parts: Vec<&str> = args.split_whitespace().collect();
 
     if parts.len() < 2 {
@@ -136,7 +118,7 @@ fn parse_ingest_args(args: &str) -> Result<IngestArgs<'_>> {
             "Usage: .ingest <topic> <table_name> [--brokers host:port] [--read-ahead 4M|default]"
         );
     }
-    let mut parsed = IngestArgs {
+    let mut parsed = IngestionRequest {
         topic: parts[0],
         table_name: parts[1],
         brokers: None,

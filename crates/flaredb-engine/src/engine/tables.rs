@@ -12,7 +12,9 @@ use crate::table_settings::TableSettings;
 use crate::table_snapshot::{MutableSegmentView, RowCounts};
 use crate::upsert::PkIndexRegistry;
 
-/// Create a table with its settings, in Iceberg and in memory. Every way of
+/// Create a table with its settings, in Iceberg and in memory.
+///
+/// Every way of
 /// creating a table with settings goes through here, so an upsert table has a key
 /// index as soon as it exists. The index (its keyspace) is created first, so a
 /// store that cannot create it refuses the table before anything else is created;
@@ -56,7 +58,9 @@ pub struct Rows {
 }
 
 /// A table's saved segments and rows at one moment, for `.tables` and
-/// `.describe`. A table with a live provider is read from one published
+/// `.describe`.
+///
+/// A table with a live provider is read from one published
 /// snapshot, so a seal cannot show its rows twice or not at all. Any other table
 /// is changed only by commands typed at this prompt: its segments are the
 /// catalog's (`catalog_segments`).

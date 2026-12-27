@@ -357,7 +357,7 @@ impl std::fmt::Debug for SnapshotCatalog<'_> {
 ///
 /// This is a query gate, not a publication gate. Writers may legitimately pass
 /// through states this refuses; only serving them is unsafe.
-pub(crate) fn ensure_upsert_validity(
+pub fn ensure_upsert_validity(
     upsert: bool,
     sealed: &[crate::catalog::SegmentMetadata],
     validity: Option<&crate::bitmap_registry::TableValidity>,
@@ -581,7 +581,7 @@ impl TableSnapshot {
 ///
 /// The sealed generation is unchanged, so its shared `Arc`s carry over.
 #[must_use]
-pub(crate) fn next_mutable_snapshot(
+pub fn next_mutable_snapshot(
     current: &TableSnapshot,
     mutable: Arc<[MutableSegmentView]>,
     validity: Option<Arc<TableValidity>>,

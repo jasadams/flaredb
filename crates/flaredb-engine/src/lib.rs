@@ -3,11 +3,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! FlareDB's storage and queries as a library (FLA-275).
+//! `FlareDB`'s storage and queries as a library (FLA-275).
 //!
 //! # Supported interface
 //!
-//! [`engine::Engine`] is what a program embedding FlareDB uses, together with
+//! [`engine::Engine`] is what a program embedding `FlareDB` uses, together with
 //! what its methods take and return: [`engine::EngineOptions`] and the types in
 //! it, [`engine::notice`], `catalog`, `table_settings`, `table_config`,
 //! `star_tree`'s config types, `ingestion`'s config types, `file_load`'s

@@ -151,11 +151,7 @@ pub struct ColumnStats {
 ///
 /// `nan_excluded`: no NaN passes all the conditions on the column that
 /// `predicate` is one of.
-pub(crate) fn stats_rule_out(
-    stats: &ColumnStats,
-    predicate: &Predicate<'_>,
-    nan_excluded: bool,
-) -> bool {
+pub fn stats_rule_out(stats: &ColumnStats, predicate: &Predicate<'_>, nan_excluded: bool) -> bool {
     match predicate {
         // Equality: value outside [min, max].
         Predicate::Equals(pred) => {

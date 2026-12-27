@@ -13,6 +13,16 @@ use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
 
+/// What to ingest: a topic into a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestionRequest<'a> {
+    pub topic: &'a str,
+    pub table_name: &'a str,
+    /// The brokers, when they are to change.
+    pub brokers: Option<String>,
+    pub read_ahead: ReadAheadArg,
+}
+
 /// Start streaming `topic` into `table_name`: `.ingest`.
 ///
 /// # Errors
@@ -23,11 +33,14 @@ pub async fn start_ingestion(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     state: &mut EngineState,
-    topic: &str,
-    table_name: &str,
-    brokers: Option<String>,
-    read_ahead: ReadAheadArg,
+    request: IngestionRequest<'_>,
 ) -> Result<()> {
+    let IngestionRequest {
+        topic,
+        table_name,
+        brokers,
+        read_ahead,
+    } = request;
     if state.active_ingestions.contains_key(table_name) {
         bail!("ingestion is already active for table '{table_name}'");
     }

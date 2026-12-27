@@ -158,13 +158,13 @@ async fn register_table_config(
 /// # Errors
 /// The directory cannot be read, or one or more files cannot be read, parsed or
 /// applied. Every other file is still applied, and the error names each failure.
-pub async fn load_table_configs(
+pub async fn load_table_configs<S: std::hash::BuildHasher + Sync>(
     tables_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     broker_override: Option<&str>,
     sink: &IcebergSink,
     pk_index: &PkIndexRegistry,
-    unreadable: &std::collections::HashSet<String>,
+    unreadable: &std::collections::HashSet<String, S>,
     notices: &Notices,
 ) -> Result<()> {
     let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
@@ -239,13 +239,13 @@ enum FileOutcome {
 
 /// Create the table one config file describes, or sync an existing table's index
 /// settings.
-async fn load_table_config_file(
+async fn load_table_config_file<S: std::hash::BuildHasher + Sync>(
     config_path: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     broker_override: Option<&str>,
     sink: &IcebergSink,
     pk_index: &PkIndexRegistry,
-    unreadable: &std::collections::HashSet<String>,
+    unreadable: &std::collections::HashSet<String, S>,
     notices: &Notices,
 ) -> Result<FileOutcome> {
     let contents = std::fs::read_to_string(config_path).context("failed to read")?;
@@ -751,7 +751,10 @@ mod tests {
             .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "a");
-        let unreadable = failures.iter().map(|f| f.table.clone()).collect();
+        let unreadable = failures
+            .iter()
+            .map(|f| f.table.clone())
+            .collect::<std::collections::HashSet<_>>();
         load_table_configs(
             configs.path(),
             &catalog,
@@ -802,7 +805,7 @@ mod tests {
             None,
             &sink,
             &test_pk_index(),
-            &std::collections::HashSet::new(),
+            &std::collections::HashSet::<String>::new(),
             &Notices::default(),
         )
         .await

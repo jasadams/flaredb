@@ -13,7 +13,7 @@ use datafusion::prelude::SessionContext;
 
 use super::indexes::{self, StarTreeSet};
 use super::notice::Notices;
-use super::streaming::{self, ReadAheadArg};
+use super::streaming::{self, IngestionRequest};
 use super::{
     DEFAULT_INGESTION_METADATA_REFRESH_SECS, EngineState, IndexCaches, StorageWiring, config_files,
     drop, recovery, spawn_task_monitor, startup, tables,
@@ -737,22 +737,13 @@ impl Engine {
     ///
     /// # Errors
     /// The table is missing or already ingesting, or ingestion cannot start.
-    pub async fn start_ingestion(
-        &mut self,
-        topic: &str,
-        table: &str,
-        brokers: Option<String>,
-        read_ahead: ReadAheadArg,
-    ) -> Result<()> {
+    pub async fn start_ingestion(&mut self, request: IngestionRequest<'_>) -> Result<()> {
         streaming::start_ingestion(
             &self.ctx.0,
             &self.data_dir,
             &self.catalog,
             &mut self.state,
-            topic,
-            table,
-            brokers,
-            read_ahead,
+            request,
         )
         .await
     }

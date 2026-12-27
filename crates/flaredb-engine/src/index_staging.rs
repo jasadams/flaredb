@@ -49,7 +49,7 @@ impl Drop for IndexStaging {
 
 /// Remove what builds interrupted by a killed server left behind. Only startup
 /// may call this, before any build can be running.
-pub(crate) fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
+pub fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(data_dir.join(INDEX_BUILD_DIR)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

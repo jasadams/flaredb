@@ -81,7 +81,9 @@ pub fn recover_indexes(
     Ok(())
 }
 
-/// The startup order. The in-memory catalog is first made to hold the tables
+/// The startup order.
+///
+/// The in-memory catalog is first made to hold the tables
 /// Iceberg holds, with the settings their Iceberg tables declare. The tables the
 /// config files describe then exist (created, or their settings synced). Then
 /// every table's sealed state is rebuilt from Iceberg. Only after that may a
@@ -110,7 +112,7 @@ pub async fn prepare_committed_state(
             &definition_failures
                 .iter()
                 .map(|failure| failure.table.clone())
-                .collect(),
+                .collect::<std::collections::HashSet<_>>(),
             &state.notices,
         )
         .await
@@ -249,7 +251,9 @@ fn remove_local_tables_absent_from_iceberg(
 }
 
 /// Rebuild every table's committed state from Iceberg before any query is served
-/// (see [`crate::committed_recovery`]). A table that cannot be rebuilt is
+/// (see [`crate::committed_recovery`]).
+///
+/// A table that cannot be rebuilt is
 /// marked `Unavailable` with the cause: queries against it are refused with that
 /// cause and its ingestion is not started.
 ///
