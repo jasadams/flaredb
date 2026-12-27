@@ -73,18 +73,11 @@
 
 use anyhow::{Context, Result};
 
+use super::config::check_kafka_read_ahead;
+
 /// Default read-ahead per partition: a few MiB, enough to keep one ingest lane
 /// fed at the FLA-214 measured rate without holding a topic's backlog.
 pub const DEFAULT_KAFKA_READ_AHEAD_BYTES: usize = 4 * 1024 * 1024;
-
-/// Smallest accepted read-ahead. FLA-236 admitted 256 KiB per partition before
-/// this setting existed; below it the derived fetch response and message count
-/// are too small to keep an ingest lane fed.
-pub const MIN_KAFKA_READ_AHEAD_BYTES: usize = 256 * 1024;
-
-/// Largest accepted read-ahead. Larger values multiply the client's buffers and
-/// the headroom they need, and nothing measured needs more.
-pub const MAX_KAFKA_READ_AHEAD_BYTES: usize = 1024 * 1024 * 1024;
 
 /// The fetch response is a quarter of the read-ahead: FLA-214's 24 KiB response
 /// against its 47 KiB queue was about half, and a smaller response keeps the
@@ -107,13 +100,9 @@ impl KafkaReadAhead {
     /// Derive one partition's librdkafka limits from `bytes`.
     ///
     /// # Errors
-    /// `bytes` is outside [`MIN_KAFKA_READ_AHEAD_BYTES`]..
-    /// [`MAX_KAFKA_READ_AHEAD_BYTES`].
+    /// `bytes` is outside the range [`check_kafka_read_ahead`] accepts.
     pub fn new(bytes: usize) -> Result<Self> {
-        anyhow::ensure!(
-            (MIN_KAFKA_READ_AHEAD_BYTES..=MAX_KAFKA_READ_AHEAD_BYTES).contains(&bytes),
-            "kafka read-ahead {bytes} bytes is outside {MIN_KAFKA_READ_AHEAD_BYTES}..={MAX_KAFKA_READ_AHEAD_BYTES} bytes"
-        );
+        check_kafka_read_ahead(bytes)?;
         Ok(Self {
             bytes,
             queued_min_messages: (bytes / READ_AHEAD_RECORD_BYTES).max(1),
@@ -166,6 +155,7 @@ impl KafkaReadAhead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingestion::config::{MAX_KAFKA_READ_AHEAD_BYTES, MIN_KAFKA_READ_AHEAD_BYTES};
 
     #[test]
     fn the_default_maps_onto_librdkafka_limits() {

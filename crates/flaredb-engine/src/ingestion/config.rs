@@ -108,6 +108,29 @@ fn validate_environment_values(rows: Option<&str>, bytes: Option<&str>) -> Resul
     })
 }
 
+/// Smallest accepted per-partition Kafka read-ahead.
+///
+/// FLA-236 admitted 256 KiB per partition before the setting existed; below it the derived fetch response
+/// and message count are too small to keep an ingest lane fed.
+pub const MIN_KAFKA_READ_AHEAD_BYTES: usize = 256 * 1024;
+
+/// Largest accepted read-ahead. Larger values multiply the client's buffers and
+/// the headroom they need, and nothing measured needs more.
+pub const MAX_KAFKA_READ_AHEAD_BYTES: usize = 1024 * 1024 * 1024;
+
+/// The range a Kafka read-ahead must be in, for a table's stored setting and for
+/// the node's.
+///
+/// # Errors
+/// `bytes` is outside [`MIN_KAFKA_READ_AHEAD_BYTES`]..=[`MAX_KAFKA_READ_AHEAD_BYTES`].
+pub fn check_kafka_read_ahead(bytes: usize) -> Result<()> {
+    anyhow::ensure!(
+        (MIN_KAFKA_READ_AHEAD_BYTES..=MAX_KAFKA_READ_AHEAD_BYTES).contains(&bytes),
+        "kafka read-ahead {bytes} bytes is outside {MIN_KAFKA_READ_AHEAD_BYTES}..={MAX_KAFKA_READ_AHEAD_BYTES} bytes"
+    );
+    Ok(())
+}
+
 /// The bounds a segment's limits must be within, for a table's ingestion
 /// settings and for a program's own writer.
 ///
@@ -261,7 +284,7 @@ impl IngestionConfig {
         // A table's read-ahead override must be a size the derivation accepts;
         // an invalid setting is a table error, never a silent default.
         if let Some(bytes) = self.kafka_read_ahead_bytes {
-            super::read_ahead::KafkaReadAhead::new(
+            check_kafka_read_ahead(
                 usize::try_from(bytes).context("kafka read-ahead exceeds usize")?,
             )
             .context("invalid kafka_read_ahead_bytes")?;
@@ -517,13 +540,11 @@ mod tests {
         config.kafka_read_ahead_bytes = Some(1024);
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("kafka_read_ahead_bytes"), "{err}");
-        config.kafka_read_ahead_bytes = Some(
-            u64::try_from(crate::ingestion::read_ahead::MAX_KAFKA_READ_AHEAD_BYTES).unwrap() + 1,
-        );
+        config.kafka_read_ahead_bytes =
+            Some(u64::try_from(super::MAX_KAFKA_READ_AHEAD_BYTES).unwrap() + 1);
         assert!(config.validate().is_err());
-        config.kafka_read_ahead_bytes = Some(
-            u64::try_from(crate::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES).unwrap(),
-        );
+        config.kafka_read_ahead_bytes =
+            Some(u64::try_from(super::MIN_KAFKA_READ_AHEAD_BYTES).unwrap());
         assert!(config.validate().is_ok());
     }
 
