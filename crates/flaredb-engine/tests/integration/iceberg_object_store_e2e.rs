@@ -1,6 +1,6 @@
 //! FLA-226: Iceberg writes through `FlareDB`'s own object store.
 //!
-//! A sink over a [`FileCatalog`](rust_olap::iceberg_file_catalog::FileCatalog)
+//! A sink over a [`FileCatalog`](flaredb_engine::iceberg_file_catalog::FileCatalog)
 //! whose warehouse is `s3://bucket/prefix` and whose `FileIO` is built from
 //! [`ObjectStoreStorageFactory`] commits segments into the in-memory object
 //! store. Data files and every Iceberg metadata file land there; only the
@@ -14,15 +14,17 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
+use flaredb_engine::iceberg_object_store::ObjectStoreStorageFactory;
+use flaredb_engine::iceberg_sink::{
+    IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
+};
+use flaredb_engine::index_cache::StarTreeIndexCache;
+use flaredb_engine::object_storage::{ObjectStorageConfig, build_object_store};
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::table_provider::FlareTable;
 use futures::StreamExt;
 use iceberg::io::{FileIO, FileIOBuilder};
 use object_store::{ObjectStore, ObjectStoreExt as _};
-use rust_olap::iceberg_object_store::ObjectStoreStorageFactory;
-use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
-use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::object_storage::{ObjectStorageConfig, build_object_store};
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
 
 use crate::common;
@@ -111,7 +113,7 @@ fn local_files(dir: &Path) -> Vec<String> {
 async fn scan_ids(
     bucket: &str,
     store: &Arc<dyn ObjectStore>,
-    files: &[rust_olap::iceberg_sink::CommittedDataFile],
+    files: &[flaredb_engine::iceberg_sink::CommittedDataFile],
 ) -> Vec<i64> {
     let segments = files
         .iter()
@@ -132,7 +134,7 @@ async fn scan_ids(
         })
         .collect();
     let table = FlareTable::new(schema(), segments);
-    let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
+    let ctx = SessionContext::new_with_config(flaredb_engine::default_session_config());
     ctx.runtime_env().register_object_store(
         &url::Url::parse(&format!("s3://{bucket}/")).expect("url"),
         Arc::clone(store),

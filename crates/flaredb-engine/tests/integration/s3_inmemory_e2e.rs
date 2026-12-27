@@ -1,5 +1,5 @@
 //! FLA-110 acceptance tests: S3-backed segments against an in-process shared
-//! in-memory object store ([`rust_olap::object_storage::IN_MEMORY_ENDPOINT`]).
+//! in-memory object store ([`flaredb_engine::object_storage::IN_MEMORY_ENDPOINT`]).
 //!
 //! Includes the restart test: remote segments are rebuilt from the Iceberg tables
 //! in the S3 warehouse and queried through the SQL path.
@@ -12,13 +12,13 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-use rust_olap::bitmap_registry::{self, BitmapRegistry};
-use rust_olap::catalog::Catalog;
-use rust_olap::object_storage::ObjectStorageConfig;
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::bitmap_registry::{self, BitmapRegistry};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::object_storage::ObjectStorageConfig;
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 
 use crate::common;
 use common::{in_memory_s3_config, s3_country_for, s3_events_batch, s3_events_schema};
@@ -121,10 +121,10 @@ fn build_session(
     bitmaps: &BitmapRegistry,
     config: &Arc<ObjectStorageConfig>,
 ) -> SessionContext {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         64 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         32 * 1024 * 1024,
     ));
 
@@ -138,7 +138,7 @@ fn build_session(
     .with_bitmap_registry(Arc::clone(bitmaps));
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
         64 * 1024 * 1024,
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
@@ -149,10 +149,13 @@ fn build_session(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let mut parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
+    let mut parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
     parts.object_store = Some(config.clone());
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -183,7 +186,7 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
         &catalog1,
         "events",
         &s3_events_schema(),
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create events");
@@ -191,7 +194,7 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
         &catalog1,
         "profiles",
         &profiles_schema(),
-        rust_olap::table_settings::TableSettings {
+        flaredb_engine::table_settings::TableSettings {
             upsert: Some(upsert_config()),
             ..Default::default()
         },
@@ -277,19 +280,20 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
     let sink2 = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
     let catalog2 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps2 = bitmap_registry::new_bitmap_registry();
-    let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
-    let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
-    let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
-    let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
-    let definitions = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog2, &sink2)
-        .await
-        .expect("load the tables Iceberg holds")
-        .failures;
+    let pk = flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap();
+    let star_tree = flaredb_engine::index_cache::StarTreeIndexCache::new(1 << 20);
+    let inverted = flaredb_engine::index_cache::InvertedIndexCache::new(1 << 20);
+    let bloom = flaredb_engine::index_cache::BloomFilterCache::new(1 << 20);
+    let definitions =
+        flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog2, &sink2)
+            .await
+            .expect("load the tables Iceberg holds")
+            .failures;
     assert!(definitions.is_empty(), "{definitions:?}");
-    let failures = rust_olap::committed_recovery::recover_committed_tables(
+    let failures = flaredb_engine::committed_recovery::recover_committed_tables(
         &data_dir,
         &catalog2,
-        rust_olap::committed_recovery::RecoveryTargets {
+        flaredb_engine::committed_recovery::RecoveryTargets {
             sink: &sink2,
             bitmap_registry: &bitmaps2,
             pk_index_registry: &pk,
@@ -372,13 +376,13 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
 /// The `events` table's sealed segments plus the hot rows of `source`.
 fn provider_over_hot_rows(
     schema: &SchemaRef,
-    source: &Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
+    source: &Arc<flaredb_engine::ingestion::mutable_segment::MutableSegment>,
     catalog: &Arc<RwLock<Catalog>>,
     config: &Arc<ObjectStorageConfig>,
-) -> Arc<rust_olap::ingestion::live_table::LiveTable> {
+) -> Arc<flaredb_engine::ingestion::live_table::LiveTable> {
     let empty = Vec::new();
     let provider = Arc::new(
-        rust_olap::ingestion::live_table::LiveTable::new(
+        flaredb_engine::ingestion::live_table::LiveTable::new(
             Arc::clone(schema),
             empty,
             Arc::new(RwLock::new(vec![Arc::clone(source)])),
@@ -392,9 +396,11 @@ fn provider_over_hot_rows(
 
 #[tokio::test]
 async fn managed_remote_count_of_a_column_uses_the_index_and_skips_nulls() {
-    use rust_olap::ingestion::mutable_segment::MutableSegment;
-    use rust_olap::query_path::{QueryPath, extract_query_path};
-    use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+    use flaredb_engine::query_path::{QueryPath, extract_query_path};
+    use flaredb_engine::star_tree::config::{
+        AggregationFunction, MetricAggregation, StarTreeConfig,
+    };
     let tmp = TempDir::new().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
     let schema = Arc::new(Schema::new(vec![
@@ -443,7 +449,7 @@ async fn managed_remote_count_of_a_column_uses_the_index_and_skips_nulls() {
             0,
             1,
         )
-        .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+        .indexes(flaredb_engine::ingestion::flush::SealIndexConfig {
             star_tree: Some(&index),
             ..Default::default()
         }),
@@ -461,7 +467,7 @@ async fn managed_remote_count_of_a_column_uses_the_index_and_skips_nulls() {
     let provider = provider_over_hot_rows(&schema, &source, &catalog, &config);
     ctx.register_table(
         "public.events",
-        Arc::new(rust_olap::table_provider::FlareTable::live(provider)),
+        Arc::new(flaredb_engine::table_provider::FlareTable::live(provider)),
     )
     .unwrap();
     let plan = ctx
@@ -492,9 +498,11 @@ async fn managed_remote_count_of_a_column_uses_the_index_and_skips_nulls() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
-    use rust_olap::ingestion::mutable_segment::MutableSegment;
-    use rust_olap::query_path::{QueryPath, extract_query_path};
-    use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+    use flaredb_engine::query_path::{QueryPath, extract_query_path};
+    use flaredb_engine::star_tree::config::{
+        AggregationFunction, MetricAggregation, StarTreeConfig,
+    };
     let tmp = TempDir::new().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
     let schema = s3_events_schema();
@@ -524,7 +532,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
             0,
             7,
         )
-        .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+        .indexes(flaredb_engine::ingestion::flush::SealIndexConfig {
             star_tree: Some(&index),
             ..Default::default()
         }),
@@ -550,9 +558,9 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     let provider = provider_over_hot_rows(&schema, &source, &catalog, &config);
     ctx.register_table(
         "public.events",
-        Arc::new(rust_olap::table_provider::FlareTable::live(Arc::clone(
-            &provider,
-        ))) as Arc<dyn datafusion::catalog::TableProvider>,
+        Arc::new(flaredb_engine::table_provider::FlareTable::live(
+            Arc::clone(&provider),
+        )) as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .unwrap();
     let sql = "SELECT country,COUNT(*) FROM events GROUP BY country ORDER BY country";

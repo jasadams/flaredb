@@ -12,14 +12,14 @@ use std::sync::{Arc, RwLock};
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::*;
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
 use tempfile::TempDir;
 
 use crate::common;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::schema_provider::OlapSchema;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::schema_provider::OlapSchema;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -28,10 +28,10 @@ use rust_olap::schema_provider::OlapSchema;
 /// Create a `SessionContext` with `information_schema` enabled and the
 /// `OlapSchema` registered under the `public` schema.
 fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
     let olap_schema = OlapSchema::new(
@@ -46,7 +46,7 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],
     };
-    let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
+    let ctx = flaredb_engine::session::build_session(flaredb_engine::session::SessionParts::new(
         optimizer,
         query_planner,
         Arc::clone(&planner_sink),

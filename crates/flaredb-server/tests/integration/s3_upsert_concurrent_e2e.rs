@@ -5,7 +5,7 @@
 //! manifest when ingestion (flush → S3 upload, upsert invalidation)
 //! runs at the same time as a mix of analytics scans. It runs
 //! against an in-process shared in-memory object store
-//! ([`rust_olap::object_storage::IN_MEMORY_ENDPOINT`]) so the full
+//! ([`flaredb_engine::object_storage::IN_MEMORY_ENDPOINT`]) so the full
 //! upload/download/delete code paths execute without a network service.
 //!
 //! It asserts:
@@ -34,14 +34,14 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-use rust_olap::bitmap_registry::{self, BitmapRegistry};
-use rust_olap::catalog::Catalog;
-use rust_olap::object_storage::{self, ObjectStorageConfig};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
-use rust_olap::upsert::manager::PartitionUpsertManager;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::bitmap_registry::{self, BitmapRegistry};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::object_storage::{self, ObjectStorageConfig};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
+use flaredb_engine::upsert::manager::PartitionUpsertManager;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 
 use crate::common;
 
@@ -174,7 +174,7 @@ async fn flush_segment_to_s3(
         .expect("table exists")
         .table_uuid()
         .to_owned();
-    rust_olap::bitmap_registry::publish_segment(
+    flaredb_engine::bitmap_registry::publish_segment(
         catalog,
         bitmaps,
         table,
@@ -216,10 +216,10 @@ fn build_session(
     bitmaps: &BitmapRegistry,
     config: &Arc<ObjectStorageConfig>,
 ) -> SessionContext {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         64 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         32 * 1024 * 1024,
     ));
 
@@ -233,7 +233,7 @@ fn build_session(
     .with_bitmap_registry(Arc::clone(bitmaps));
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
         64 * 1024 * 1024,
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
@@ -244,10 +244,13 @@ fn build_session(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let mut parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
+    let mut parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
     parts.object_store = Some(config.clone());
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -313,7 +316,7 @@ fn health_state(ctx: SessionContext, catalog: Arc<RwLock<Catalog>>) -> http_api:
         start_time: Instant::now(),
         ingestion_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
         task_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
-        recovery: rust_olap::health::new_recovery_registry(),
+        recovery: flaredb_engine::health::new_recovery_registry(),
         query_timeout: Duration::from_secs(30),
         metrics_handle: None,
     }
@@ -387,7 +390,7 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
         cat.create_table_with_settings(
             "profiles",
             &profiles_schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
                     mode: UpsertMode::Full,
@@ -744,7 +747,7 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
         cat.create_table_with_settings(
             &table,
             &profiles_schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
                     mode: UpsertMode::Full,
@@ -832,7 +835,7 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
         cat.create_table_with_settings(
             &single_table,
             &profiles_schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
                     mode: UpsertMode::Full,
@@ -891,7 +894,7 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
     //    left by an earlier interrupted run). Test tables are all named
     //    fla108_*, so their segment keys live under tables/fla108_. ──
     let _ = (&segment_ids, &single_id); // keys are covered by the prefix sweep
-    match rust_olap::object_storage::delete_fixture_prefix(&config, "tables/fla108_").await {
+    match flaredb_engine::object_storage::delete_fixture_prefix(&config, "tables/fla108_").await {
         Ok(n) => println!("real-MinIO cleanup: deleted {n} test object(s)"),
         Err(e) => eprintln!("cleanup warning: prefix delete failed: {e:#}"),
     }

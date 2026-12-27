@@ -10,10 +10,10 @@ use anyhow::{Context as _, Result};
 use datafusion::prelude::SessionContext;
 use rustyline::DefaultEditor;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
-use rust_olap::indexer::BackgroundIndexer;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
+use flaredb_engine::indexer::BackgroundIndexer;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 
 use crate::table_config_loader::apply_table_config;
 use commands::bloom::handle_bloom;
@@ -120,7 +120,7 @@ impl ActiveIngestion {
     async fn release_source(
         &mut self,
     ) -> (
-        Vec<Arc<rust_olap::ingestion::task::IngestionTask>>,
+        Vec<Arc<flaredb_engine::ingestion::task::IngestionTask>>,
         Option<anyhow::Error>,
     ) {
         self.source.request_shutdown();
@@ -156,24 +156,24 @@ impl ActiveIngestion {
 pub struct IndexCaches {
     /// Star-tree LRU cache of a live table's segment handles, which serve both
     /// its scans and its index-answered queries.
-    pub star_tree: Arc<rust_olap::index_cache::StarTreeIndexCache>,
-    pub inverted: Arc<rust_olap::index_cache::InvertedIndexCache>,
-    pub bloom: Arc<rust_olap::index_cache::BloomFilterCache>,
+    pub star_tree: Arc<flaredb_engine::index_cache::StarTreeIndexCache>,
+    pub inverted: Arc<flaredb_engine::index_cache::InvertedIndexCache>,
+    pub bloom: Arc<flaredb_engine::index_cache::BloomFilterCache>,
     /// Optional because the range index is optional / being phased in — match
     /// `OlapSchema`, where `range_cache` is `Option` for the same reason.
-    pub range: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    pub range: Option<Arc<flaredb_engine::index_cache::RangeIndexCache>>,
 }
 
 /// Where sealed data goes: the optional S3 object store and the Iceberg sink
 /// every writer seals through.
 pub struct StorageWiring {
     /// S3 object storage configuration, when S3 is configured.
-    pub object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    pub object_store_config: Option<Arc<flaredb_engine::object_storage::ObjectStorageConfig>>,
     /// The sink every seal commits through.
-    pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    pub iceberg_sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
     /// The upsert primary-key store, which charges what it holds to the shared
     /// pool.
-    pub upsert_key_store: Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
+    pub upsert_key_store: Arc<flaredb_engine::upsert::key_store::UpsertKeyStore>,
     /// The shared memory pool the upsert validity bitmaps are counted in.
     pub memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 }
@@ -185,7 +185,7 @@ pub struct ReplState {
     pub ingestion_memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     /// The shared pool index builds are counted in.
     memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    pub ingestion_runtime: Option<Arc<rust_olap::ingestion::task::IngestionRuntime>>,
+    pub ingestion_runtime: Option<Arc<flaredb_engine::ingestion::task::IngestionRuntime>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     /// How often each ingestion source asks the brokers whether its topic or
     /// partition count changed.
@@ -196,11 +196,11 @@ pub struct ReplState {
     /// setting, from `--kafka-read-ahead`.
     pub kafka_read_ahead_bytes: usize,
     pub indexer: BackgroundIndexer,
-    pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
+    pub mutable_segments_registry: flaredb_engine::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
     /// Per-table recovery status. A server replaces it with the registry its
     /// query path reads; an `Unavailable` table starts no ingestion.
-    pub recovery: rust_olap::health::RecoveryRegistry,
+    pub recovery: flaredb_engine::health::RecoveryRegistry,
     /// Tables whose rebuild after a failed stop did not finish: `.stop` or
     /// `.ingest` retries it.
     pub stop_recovery_pending: HashSet<String>,
@@ -208,66 +208,67 @@ pub struct ReplState {
     pub task_health: TaskHealthRegistry,
     /// Shared PK index registry for upsert tables. Ingestion tasks register
     /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
-    pub pk_index_registry: rust_olap::upsert::PkIndexRegistry,
+    pub pk_index_registry: flaredb_engine::upsert::PkIndexRegistry,
     /// Shared in-memory bitmap registry for upsert tables: the one validity
     /// store. In memory only; rebuilt from Iceberg at startup by
     /// `committed_recovery`.
-    pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    pub bitmap_registry: flaredb_engine::bitmap_registry::BitmapRegistry,
     /// Shared registry of live table providers. Ingestion registers each
     /// table's `LiveTable` here so background tasks (index builds)
     /// can refresh the immutable segment snapshot.
-    pub table_provider_registry: rust_olap::ingestion::live_table::LiveTableRegistry,
+    pub table_provider_registry: flaredb_engine::ingestion::live_table::LiveTableRegistry,
     /// Process-wide LRU cache for Parquet footer metadata. Shared with
     /// background tasks so file replacements and deletions can invalidate
     /// stale entries.
     /// Shared storage cache, invalidated by DROP.
-    pub decoded_column_cache: Option<Arc<rust_olap::column_cache::DecodedColumnCache>>,
+    pub decoded_column_cache: Option<Arc<flaredb_engine::column_cache::DecodedColumnCache>>,
     /// Process-wide star-tree LRU cache, shared with live tables so all four
     /// index caches are threaded from the single construction point in
     /// `main.rs` (FLA-113).
-    pub star_tree_cache: Arc<rust_olap::index_cache::StarTreeIndexCache>,
+    pub star_tree_cache: Arc<flaredb_engine::index_cache::StarTreeIndexCache>,
     /// Process-wide LRU cache for inverted indexes. The same `Arc` is shared
     /// with `OlapSchema` and the `SegmentQuery` path so the live
     /// `LiveTable` native-scan path reuses one cache instance
     /// (FLA-113).
-    pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    pub inverted_cache: Arc<flaredb_engine::index_cache::InvertedIndexCache>,
     /// Process-wide LRU cache for bloom filters (see `inverted_cache`).
-    pub bloom_cache: Arc<rust_olap::index_cache::BloomFilterCache>,
+    pub bloom_cache: Arc<flaredb_engine::index_cache::BloomFilterCache>,
     /// Process-wide LRU cache for range indexes (see `inverted_cache`).
-    pub range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    pub range_cache: Option<Arc<flaredb_engine::index_cache::RangeIndexCache>>,
     /// S3 object storage configuration. When set, newly flushed segments from
     /// Kafka ingestion are uploaded to S3 so the catalog remains in a
     /// consistent all-local or all-remote state.
-    pub object_store_config: Option<std::sync::Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    pub object_store_config:
+        Option<std::sync::Arc<flaredb_engine::object_storage::ObjectStorageConfig>>,
     /// Shared foreign-Iceberg star-tree registry (Phase 2a). Threaded into the
     /// `StarTreeOptimizer` (SEAM 1), the `IcebergSegmentSource` (SEAM 2), the
     /// `ATTACH ICEBERG CATALOG` handler (catalog registration), and the
     /// `CREATE/DROP STARTREE INDEX` DDL handler from this single construction
     /// point so they all see the same state.
-    pub iceberg_startree_registry: Arc<rust_olap::iceberg_startree::IcebergStarTreeRegistry>,
+    pub iceberg_startree_registry: Arc<flaredb_engine::iceberg_startree::IcebergStarTreeRegistry>,
     /// The Iceberg sink every writer seals through: the file catalog by default,
     /// the REST catalog when configured. Built from startup config in `main.rs`.
-    pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    pub iceberg_sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
 }
 
 impl ReplState {
     /// The in-memory state `.load` updates for upsert tables.
-    pub fn load_registries(&self, table_name: &str) -> rust_olap::file_load::LoadRegistries {
-        rust_olap::file_load::LoadRegistries {
+    pub fn load_registries(&self, table_name: &str) -> flaredb_engine::file_load::LoadRegistries {
+        flaredb_engine::file_load::LoadRegistries {
             pk_index: Arc::clone(&self.pk_index_registry),
             bitmaps: Arc::clone(&self.bitmap_registry),
             providers: Arc::clone(&self.table_provider_registry),
             memory_pool: Arc::clone(&self.memory_pool),
             index_queue: self.indexer.queue(),
             streams: self.active_ingestions.get(table_name).map(|active| {
-                Arc::clone(&active.source) as Arc<dyn rust_olap::file_load::TableStreams>
+                Arc::clone(&active.source) as Arc<dyn flaredb_engine::file_load::TableStreams>
             }),
         }
     }
 
     pub(crate) fn set_decoded_column_cache(
         &mut self,
-        cache: Arc<rust_olap::column_cache::DecodedColumnCache>,
+        cache: Arc<flaredb_engine::column_cache::DecodedColumnCache>,
     ) {
         self.decoded_column_cache = Some(cache);
     }
@@ -293,9 +294,10 @@ impl ReplState {
             range: range_cache,
         } = index_caches;
         let bitmap_registry =
-            rust_olap::bitmap_registry::new_accounted_bitmap_registry(&memory_pool);
-        let pk_index_registry = rust_olap::upsert::new_pk_index_registry(&upsert_key_store);
-        let table_provider_registry = rust_olap::ingestion::live_table::new_live_table_registry();
+            flaredb_engine::bitmap_registry::new_accounted_bitmap_registry(&memory_pool);
+        let pk_index_registry = flaredb_engine::upsert::new_pk_index_registry(&upsert_key_store);
+        let table_provider_registry =
+            flaredb_engine::ingestion::live_table::new_live_table_registry();
 
         Self {
             ingestion_memory_pool: None,
@@ -305,9 +307,10 @@ impl ReplState {
             source_refresh_interval: std::time::Duration::from_secs(
                 crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
             ),
-            source_metadata_timeout: rust_olap::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
+            source_metadata_timeout:
+                flaredb_engine::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
             kafka_read_ahead_bytes:
-                rust_olap::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
+                flaredb_engine::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone())
@@ -315,7 +318,7 @@ impl ReplState {
             memory_pool,
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
-            recovery: rust_olap::health::new_recovery_registry(),
+            recovery: flaredb_engine::health::new_recovery_registry(),
             task_health,
             pk_index_registry,
             bitmap_registry,
@@ -327,7 +330,7 @@ impl ReplState {
             bloom_cache,
             range_cache,
             iceberg_startree_registry: Arc::new(
-                rust_olap::iceberg_startree::IcebergStarTreeRegistry::new(),
+                flaredb_engine::iceberg_startree::IcebergStarTreeRegistry::new(),
             ),
             iceberg_sink,
         }
@@ -606,7 +609,7 @@ pub async fn drop_table_command(
     let had_ingestion = repl_state.active_ingestions.contains_key(table_name);
     // What a refused DROP puts back: the published provider (session and
     // registry) and the partition mutable-segment list.
-    let provider_handle = rust_olap::ingestion::live_table::get_live_table(
+    let provider_handle = flaredb_engine::ingestion::live_table::get_live_table(
         &repl_state.table_provider_registry,
         table_name,
     );
@@ -630,7 +633,7 @@ pub async fn drop_table_command(
         repl_state.decoded_column_cache.as_deref(),
         &repl_state.iceberg_sink,
         &repl_state.recovery,
-        rust_olap::storage_drop::DropRegistries {
+        flaredb_engine::storage_drop::DropRegistries {
             bitmaps: &repl_state.bitmap_registry,
             pk_index: &repl_state.pk_index_registry,
             table_providers: &repl_state.table_provider_registry,
@@ -641,7 +644,7 @@ pub async fn drop_table_command(
     .await;
     let refusal = dropped.as_ref().err().and_then(|error| {
         error
-            .downcast_ref::<rust_olap::storage_drop::DropNotPublished>()
+            .downcast_ref::<flaredb_engine::storage_drop::DropNotPublished>()
             .map(ToString::to_string)
     });
     if let Some(refusal) = refusal {
@@ -680,9 +683,9 @@ struct RefusedDropRestore<'a> {
     data_dir: &'a Path,
     table_name: &'a str,
     session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
-    provider_handle: Option<Arc<rust_olap::ingestion::live_table::LiveTable>>,
+    provider_handle: Option<Arc<flaredb_engine::ingestion::live_table::LiveTable>>,
     mutable_segments:
-        Option<Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>>,
+        Option<Arc<RwLock<Vec<Arc<flaredb_engine::ingestion::mutable_segment::MutableSegment>>>>>,
     had_ingestion: bool,
     /// The refusal, so a restart failure reports both causes.
     refusal: &'a str,
@@ -817,10 +820,10 @@ async fn restart_refused_drop(
         Ok(()) => {
             // A normal recovered start marks the table Ready once its pipeline
             // resumes; do the same for a restarted one.
-            if let Err(error) = rust_olap::health::mark(
+            if let Err(error) = flaredb_engine::health::mark(
                 &repl_state.recovery,
                 table_name,
-                rust_olap::health::RecoveryStatus::Ready,
+                flaredb_engine::health::RecoveryStatus::Ready,
             ) {
                 eprintln!("Warning: failed to mark '{table_name}' ready: {error}");
             }
@@ -870,7 +873,7 @@ async fn undo_started_source(
     if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
         failures.push(format!("session deregistration: {error}"));
     }
-    if let Err(error) = rust_olap::ingestion::live_table::deregister_live_table(
+    if let Err(error) = flaredb_engine::ingestion::live_table::deregister_live_table(
         &repl_state.table_provider_registry,
         table_name,
     ) {
@@ -897,10 +900,12 @@ async fn undo_started_source(
 fn all_partitions_registered(
     repl_state: &ReplState,
     table_name: &str,
-    config: &rust_olap::ingestion::config::IngestionConfig,
+    config: &flaredb_engine::ingestion::config::IngestionConfig,
 ) -> Result<()> {
-    let metadata =
-        rust_olap::ingestion::task::TopicMetadata::new(config, repl_state.source_metadata_timeout)?;
+    let metadata = flaredb_engine::ingestion::task::TopicMetadata::new(
+        config,
+        repl_state.source_metadata_timeout,
+    )?;
     let expected = tokio::task::block_in_place(|| metadata.partitions())?;
     let Some(expected) = expected else {
         return Ok(());
@@ -923,21 +928,21 @@ fn restore_captured_provider(
     ctx: &SessionContext,
     table_name: &str,
     session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
-    provider_handle: Option<Arc<rust_olap::ingestion::live_table::LiveTable>>,
+    provider_handle: Option<Arc<flaredb_engine::ingestion::live_table::LiveTable>>,
     mutable_segments: Option<
-        Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>,
+        Arc<RwLock<Vec<Arc<flaredb_engine::ingestion::mutable_segment::MutableSegment>>>>,
     >,
     repl_state: &ReplState,
 ) -> Result<()> {
     if let Some(provider) = provider_handle {
-        rust_olap::ingestion::live_table::register_live_table(
+        flaredb_engine::ingestion::live_table::register_live_table(
             &repl_state.table_provider_registry,
             table_name,
             Arc::clone(&provider),
         )?;
         ctx.register_table(
             format!("public.{table_name}"),
-            Arc::new(rust_olap::table_provider::FlareTable::live(provider)),
+            Arc::new(flaredb_engine::table_provider::FlareTable::live(provider)),
         )?;
     } else if let Some(provider) = session_provider {
         ctx.register_table(format!("public.{table_name}"), provider)?;
@@ -979,7 +984,7 @@ pub async fn rebuild_table_from_iceberg(
     repl_state: &ReplState,
     table_name: &str,
 ) -> Result<()> {
-    rust_olap::committed_recovery::recover_committed_table(
+    flaredb_engine::committed_recovery::recover_committed_table(
         data_dir,
         catalog,
         recovery_targets(repl_state),
@@ -995,8 +1000,8 @@ pub async fn rebuild_table_from_iceberg(
 /// The process state a rebuild from Iceberg fills or invalidates.
 pub fn recovery_targets(
     repl_state: &ReplState,
-) -> rust_olap::committed_recovery::RecoveryTargets<'_> {
-    rust_olap::committed_recovery::RecoveryTargets {
+) -> flaredb_engine::committed_recovery::RecoveryTargets<'_> {
+    flaredb_engine::committed_recovery::RecoveryTargets {
         sink: &repl_state.iceberg_sink,
         bitmap_registry: &repl_state.bitmap_registry,
         pk_index_registry: &repl_state.pk_index_registry,
@@ -1010,7 +1015,7 @@ pub fn recovery_targets(
 /// Point the captured provider at the rebuilt catalog: its mutable rows belong
 /// to the aborted tasks and its sealed segments may predate an in-flight seal.
 fn refresh_captured_provider(
-    provider: Option<&Arc<rust_olap::ingestion::live_table::LiveTable>>,
+    provider: Option<&Arc<flaredb_engine::ingestion::live_table::LiveTable>>,
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
 ) -> Result<()> {
@@ -1212,8 +1217,8 @@ async fn run_input(
     // intercept it before the SQL fall-through. Connection/auth errors surface
     // explicitly via the `?` — no fallback/degraded mode. The registry is also
     // handed the raw catalog handle so foreign star-trees can resolve it.
-    if let Some(request) = rust_olap::iceberg_attach::parse_attach_iceberg_catalog(input)? {
-        rust_olap::iceberg_attach::attach_iceberg_catalog_with_registry(
+    if let Some(request) = flaredb_engine::iceberg_attach::parse_attach_iceberg_catalog(input)? {
+        flaredb_engine::iceberg_attach::attach_iceberg_catalog_with_registry(
             ctx,
             &request,
             repl_state.object_store_config.as_deref(),
@@ -1235,24 +1240,24 @@ async fn run_input(
     // `CREATE/DROP STARTREE INDEX ...` is likewise not in DataFusion's grammar.
     // Intercept it before the SQL fall-through. The build runs asynchronously
     // (queryable-before-indexed); MoR tables are rejected loudly here.
-    if let Some(ddl) = rust_olap::iceberg_startree::ddl::parse_startree_ddl(input)? {
-        let qualified = rust_olap::iceberg_startree::ddl::execute_startree_ddl(
+    if let Some(ddl) = flaredb_engine::iceberg_startree::ddl::parse_startree_ddl(input)? {
+        let qualified = flaredb_engine::iceberg_startree::ddl::execute_startree_ddl(
             &ddl,
             &repl_state.iceberg_startree_registry,
-            &rust_olap::iceberg_startree::build::BuildResources {
+            &flaredb_engine::iceberg_startree::build::BuildResources {
                 data_dir: data_dir.to_path_buf(),
                 memory_pool: Arc::clone(&repl_state.memory_pool),
             },
         )
         .await?;
         match ddl {
-            rust_olap::iceberg_startree::ddl::StarTreeDdl::Create { .. } => {
+            flaredb_engine::iceberg_startree::ddl::StarTreeDdl::Create { .. } => {
                 println!(
                     "Defined star-tree on '{qualified}' (building in background; \
                      queries scan until the build completes)"
                 );
             }
-            rust_olap::iceberg_startree::ddl::StarTreeDdl::Drop { .. } => {
+            flaredb_engine::iceberg_startree::ddl::StarTreeDdl::Drop { .. } => {
                 println!("Dropped star-tree on '{qualified}'");
             }
         }
@@ -1266,28 +1271,28 @@ async fn run_input(
     // task is aborted and its stream dropped.
     let session = ctx.clone();
     let sql = input.to_owned();
-    let mut execution = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
-        let df = match rust_olap::bounded_query::plan_entry_query(&session, &sql).await? {
-            rust_olap::bounded_query::EntryQuery::NoopStatement => {
+    let mut execution = flaredb_engine::bounded_query::QueryTask::new(tokio::spawn(async move {
+        let df = match flaredb_engine::bounded_query::plan_entry_query(&session, &sql).await? {
+            flaredb_engine::bounded_query::EntryQuery::NoopStatement => {
                 return Ok::<_, anyhow::Error>(None);
             }
-            rust_olap::bounded_query::EntryQuery::Query(df) => df,
+            flaredb_engine::bounded_query::EntryQuery::Query(df) => df,
         };
         let plan = df.create_physical_plan().await?;
         let results = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
         Ok::<_, anyhow::Error>(Some(results))
     }));
-    let results = match rust_olap::bounded_query::await_bounded(&mut execution, query_timeout).await
-    {
-        rust_olap::bounded_query::BoundedTask::Completed(Ok(results)) => results?,
-        rust_olap::bounded_query::BoundedTask::Completed(Err(error)) => {
-            return Err(anyhow::anyhow!("query task failed: {error}"));
-        }
-        rust_olap::bounded_query::BoundedTask::TimedOut => {
-            println!("query timed out after {}s", query_timeout.as_secs());
-            return Ok(false);
-        }
-    };
+    let results =
+        match flaredb_engine::bounded_query::await_bounded(&mut execution, query_timeout).await {
+            flaredb_engine::bounded_query::BoundedTask::Completed(Ok(results)) => results?,
+            flaredb_engine::bounded_query::BoundedTask::Completed(Err(error)) => {
+                return Err(anyhow::anyhow!("query task failed: {error}"));
+            }
+            flaredb_engine::bounded_query::BoundedTask::TimedOut => {
+                println!("query timed out after {}s", query_timeout.as_secs());
+                return Ok(false);
+            }
+        };
     // Printing is outside the budget: it cannot be interrupted, and a result that
     // is ready has not timed out.
     let mut row_count = 0;

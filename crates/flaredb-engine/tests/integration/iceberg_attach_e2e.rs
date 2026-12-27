@@ -43,7 +43,7 @@ use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
 
-use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
+use flaredb_engine::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 
 use crate::common::iceberg_rest_stack;
 

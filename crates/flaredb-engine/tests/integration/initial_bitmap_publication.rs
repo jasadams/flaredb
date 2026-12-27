@@ -9,17 +9,17 @@ use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::prelude::SessionContext;
+use flaredb_engine::bitmap_registry::{get_bitmap, new_bitmap_registry, publish_segment};
+use flaredb_engine::catalog::{Catalog, SegmentMetadata};
+use flaredb_engine::column_cache::DecodedColumnCache;
+use flaredb_engine::index_cache::{BloomFilterCache, InvertedIndexCache};
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
-use rust_olap::bitmap_registry::{get_bitmap, new_bitmap_registry, publish_segment};
-use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 async fn count(ctx: &SessionContext) -> Result<i64> {
     let frame = ctx.sql("SELECT COUNT(*) FROM events").await?;
@@ -72,7 +72,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     catalog.create_table_with_settings(
         "events",
         &schema,
-        rust_olap::table_settings::TableSettings {
+        flaredb_engine::table_settings::TableSettings {
             star_tree: None,
             upsert: Some(UpsertConfig {
                 mode: UpsertMode::Full,
@@ -99,15 +99,15 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     .with_bitmap_registry(Arc::clone(&registry));
     let planner_sink = common::planner_sink(root.path());
     let planner = StarTreePlanner::new(Arc::clone(&catalog));
-    let mut parts = rust_olap::session::SessionParts::new(
+    let mut parts = flaredb_engine::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
         Arc::clone(&planner_sink),
     );
-    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    parts.config = flaredb_engine::default_session_config().with_extension(Arc::clone(&cache));
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .context("default catalog")?
         .register_schema("public", Arc::new(schema_provider))?;
@@ -192,7 +192,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     let live = get_bitmap(&registry, "events", "segment").context("published initial bitmap")?;
     let mut invalidations = std::collections::HashMap::new();
     invalidations.insert("segment".to_owned(), (0..50u32).collect());
-    rust_olap::bitmap_registry::invalidate_rows(&registry, "events", &invalidations)?;
+    flaredb_engine::bitmap_registry::invalidate_rows(&registry, "events", &invalidations)?;
     let invalidated = get_bitmap(&registry, "events", "segment").unwrap();
     assert_eq!(
         count(&ctx).await?,
@@ -313,8 +313,8 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
 /// only those locks; it must never see both the old and the new row of a key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
-    use rust_olap::file_load::{LoadRegistries, load_file};
-    use rust_olap::table_settings::TableSettings;
+    use flaredb_engine::file_load::{LoadRegistries, load_file};
+    use flaredb_engine::table_settings::TableSettings;
 
     const LOADS: i64 = 20;
     let root = tempfile::tempdir()?;
@@ -341,11 +341,11 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
     .await?;
     let registry = new_bitmap_registry();
     let registries = LoadRegistries {
-        pk_index: rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
+        pk_index: flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
         bitmaps: Arc::clone(&registry),
         providers: Default::default(),
         memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
-        index_queue: rust_olap::indexer::IndexQueue::default(),
+        index_queue: flaredb_engine::indexer::IndexQueue::default(),
         streams: None,
     };
     registries.pk_index.create_table_index(
@@ -382,15 +382,15 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
     )
     .with_bitmap_registry(Arc::clone(&registry));
     let planner = StarTreePlanner::new(Arc::clone(&catalog));
-    let mut parts = rust_olap::session::SessionParts::new(
+    let mut parts = flaredb_engine::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
         Arc::clone(&sink),
     );
-    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
-    let ctx = rust_olap::session::build_session(parts)?;
+    parts.config = flaredb_engine::default_session_config().with_extension(Arc::clone(&cache));
+    let ctx = flaredb_engine::session::build_session(parts)?;
     ctx.catalog("datafusion")
         .context("default catalog")?
         .register_schema("public", Arc::new(schema_provider))?;

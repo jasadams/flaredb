@@ -21,15 +21,15 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
-use rust_olap::bitmap_registry;
-use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
-use rust_olap::upsert::manager::PartitionUpsertManager;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::bitmap_registry;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
+use flaredb_engine::upsert::manager::PartitionUpsertManager;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -107,7 +107,7 @@ fn hash_int64_pk(batch: &RecordBatch, pk_column: &str, row: usize) -> u64 {
 
 /// Read all `RecordBatch`es from a Parquet file at the given path.
 /// The Iceberg data file a seal committed.
-fn sealed_file(meta: &rust_olap::catalog::SegmentMetadata) -> std::path::PathBuf {
+fn sealed_file(meta: &flaredb_engine::catalog::SegmentMetadata) -> std::path::PathBuf {
     std::path::PathBuf::from(meta.parquet_location.as_str())
 }
 
@@ -241,7 +241,7 @@ fn star_tree_and_upsert_mutual_exclusion() {
     let result = catalog.create_table_with_settings(
         "both",
         &schema,
-        rust_olap::table_settings::TableSettings {
+        flaredb_engine::table_settings::TableSettings {
             star_tree: Some(star_tree.clone()),
             upsert: Some(upsert.clone()),
             ..Default::default()
@@ -262,7 +262,7 @@ fn star_tree_and_upsert_mutual_exclusion() {
         .create_table_with_settings(
             "upsert_table",
             &schema,
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 upsert: Some(upsert.clone()),
                 ..Default::default()
             },
@@ -285,7 +285,7 @@ fn star_tree_and_upsert_mutual_exclusion() {
         .create_table_with_settings(
             "star_tree_table",
             &schema,
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: Some(star_tree),
                 ..Default::default()
             },
@@ -387,8 +387,8 @@ fn append_only_table_unaffected() {
 /// index rebuild from committed segments depends on.
 #[tokio::test]
 async fn overlapping_pk_segments_with_bitmap_filtering() {
+    use flaredb_engine::segment_query::filter_batches_by_bitmap;
     use roaring::RoaringBitmap;
-    use rust_olap::segment_query::filter_batches_by_bitmap;
 
     let tmp = TempDir::new().expect("should create temp dir");
     let data_dir = tmp.path();
@@ -577,7 +577,7 @@ fn multiple_upserts_on_same_pk() {
 /// is the sole source of truth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bitmap_registry_invalidation_across_segments() {
-    use rust_olap::segment_query::filter_batches_by_bitmap;
+    use flaredb_engine::segment_query::filter_batches_by_bitmap;
 
     let tmp = TempDir::new().expect("should create temp dir");
     let data_dir = tmp.path();
@@ -591,7 +591,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         cat.create_table_with_settings(
             table_name,
             &schema,
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
                     mode: UpsertMode::Full,
@@ -664,7 +664,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     // ── Step 7: Detect PK collision for id=2 (bob) ───────────────────
     // Use the same hashing as the upsert manager to look up bob's existing
     // location. hash_pk_bytes uses the same xxhash64 algorithm as the manager.
-    let bob_pk_hash = rust_olap::upsert::manager::hash_pk_bytes(&[&2_i64.to_le_bytes()]);
+    let bob_pk_hash = flaredb_engine::upsert::manager::hash_pk_bytes(&[&2_i64.to_le_bytes()]);
     let old_location = upsert_mgr.lookup(bob_pk_hash).unwrap();
 
     assert!(
@@ -787,10 +787,10 @@ async fn bitmap_registry_invalidation_across_segments() {
     // ── Step 12: Query COUNT(*) through full DataFusion pipeline ─────
     // `DataFusion` answers it from the row counts of the table's scan, which
     // are of the live rows.
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
     let olap_schema = OlapSchema::new(
@@ -801,7 +801,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     )
     .with_bitmap_registry(bitmap_registry.clone());
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
@@ -811,9 +811,12 @@ async fn bitmap_registry_invalidation_across_segments() {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -867,7 +870,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         cat.create_table_with_settings(
             table_name,
             &schema,
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
                     mode: UpsertMode::Full,
@@ -989,10 +992,10 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     }
 
     // ── Step 7: Build DataFusion session with segment query pipeline ─
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
     let olap_schema = OlapSchema::new(
@@ -1003,7 +1006,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     )
     .with_bitmap_registry(bitmap_registry.clone());
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
@@ -1013,9 +1016,12 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -1111,10 +1117,10 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         .create_physical_plan()
         .await
         .expect("physical plan should succeed for GROUP BY");
-    let path_info = rust_olap::query_path::extract_query_path(&group_plan);
+    let path_info = flaredb_engine::query_path::extract_query_path(&group_plan);
     assert_eq!(
         path_info.path,
-        rust_olap::query_path::QueryPath::DataFusionScan,
+        flaredb_engine::query_path::QueryPath::DataFusionScan,
         "{path_info:?}"
     );
 }

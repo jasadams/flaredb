@@ -4,10 +4,10 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::config::IngestionConfig;
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -182,9 +182,9 @@ fn capture_table_registrations(
     };
     let bitmaps = {
         let registry = Arc::clone(&state.bitmap_registry);
-        let captured = rust_olap::bitmap_registry::table_validity(&registry, table)?;
+        let captured = flaredb_engine::bitmap_registry::table_validity(&registry, table)?;
         let table = table.to_owned();
-        move || rust_olap::bitmap_registry::restore_table_validity(&registry, &table, captured)
+        move || flaredb_engine::bitmap_registry::restore_table_validity(&registry, &table, captured)
     };
     let health = capture_health(&state.health_registry, table)?;
     let ctx = ctx.clone();
@@ -206,14 +206,14 @@ fn capture_table_registrations(
 }
 
 fn capture_health(
-    registry: &rust_olap::health::HealthRegistry,
+    registry: &flaredb_engine::health::HealthRegistry,
     table: &str,
 ) -> Result<impl FnOnce() -> Result<()> + use<>> {
     let previous: Vec<_> = registry
         .read()
         .map_err(|e| anyhow::anyhow!("ingestion health snapshot poisoned: {e}"))?
         .iter()
-        .filter(|(name, _)| rust_olap::health::is_table_entry(name, table))
+        .filter(|(name, _)| flaredb_engine::health::is_table_entry(name, table))
         .map(|(name, health)| (name.clone(), health.clone()))
         .collect();
     let table = table.to_owned();
@@ -222,7 +222,7 @@ fn capture_health(
         let mut registry = registry
             .write()
             .map_err(|e| anyhow::anyhow!("ingestion health rollback poisoned: {e}"))?;
-        registry.retain(|name, _| !rust_olap::health::is_table_entry(name, &table));
+        registry.retain(|name, _| !flaredb_engine::health::is_table_entry(name, &table));
         registry.extend(previous);
         drop(registry);
         Ok(())
@@ -307,7 +307,7 @@ pub async fn handle_stop(
     // Retain the published provider and validity generation for queries
     // after stop; rebuilding a local-only FlareTable would lose
     // object-store identity and upsert validity.
-    let provider = rust_olap::ingestion::live_table::get_live_table(
+    let provider = flaredb_engine::ingestion::live_table::get_live_table(
         &repl_state.table_provider_registry,
         table_name,
     )
@@ -359,7 +359,7 @@ fn forget_discarded(
         .lock()
         .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?;
     // Writing the key index can wait for memtables to flush.
-    rust_olap::blocking::in_place(|| manager.discard_mutables(discarded))?;
+    flaredb_engine::blocking::in_place(|| manager.discard_mutables(discarded))?;
     drop(manager);
     Ok(())
 }
@@ -395,7 +395,7 @@ async fn clear_stopped_table(
 }
 
 fn stopped_provider(table_name: &str, repl_state: &ReplState) -> Result<Arc<LiveTable>> {
-    rust_olap::ingestion::live_table::get_live_table(
+    flaredb_engine::ingestion::live_table::get_live_table(
         &repl_state.table_provider_registry,
         table_name,
     )
@@ -412,7 +412,7 @@ async fn recover_stopped_table(
     repl_state: &mut ReplState,
 ) -> Result<()> {
     let provider = stopped_provider(table_name, repl_state)?;
-    let recovered = rust_olap::committed_recovery::recover_after_failed_stop(
+    let recovered = flaredb_engine::committed_recovery::recover_after_failed_stop(
         data_dir,
         catalog,
         crate::repl::recovery_targets(repl_state),
@@ -431,7 +431,7 @@ async fn recover_stopped_table(
         // it as a table with no rows.
         let refused = crate::recovery::record_unavailable_table(repl_state, table_name, &error);
         let emptied =
-            rust_olap::committed_recovery::publish_no_segments(catalog, &provider, table_name);
+            flaredb_engine::committed_recovery::publish_no_segments(catalog, &provider, table_name);
         refused.and(emptied).with_context(|| format!("{error:#}"))?;
         return Err(error);
     }
@@ -440,10 +440,10 @@ async fn recover_stopped_table(
         .queue()
         .submit_missing(catalog, data_dir, table_name)?;
     if repl_state.stop_recovery_pending.remove(table_name) {
-        rust_olap::health::mark(
+        flaredb_engine::health::mark(
             &repl_state.recovery,
             table_name,
-            rust_olap::health::RecoveryStatus::Ready,
+            flaredb_engine::health::RecoveryStatus::Ready,
         )?;
         repl_state
             .health_registry

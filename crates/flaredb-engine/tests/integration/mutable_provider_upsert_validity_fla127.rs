@@ -40,11 +40,11 @@ use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
 use tempfile::TempDir;
 
-use rust_olap::bitmap_registry::{new_bitmap_registry, register_bitmap};
-use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::bitmap_registry::{new_bitmap_registry, register_bitmap};
+use flaredb_engine::catalog::{Catalog, SegmentMetadata};
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::table_provider::FlareTable;
 
 const TABLE: &str = "profiles";
 
@@ -154,7 +154,7 @@ fn build_catalog(
 fn build_provider(
     schema: &SchemaRef,
     catalog: &Arc<RwLock<Catalog>>,
-    registry: &rust_olap::bitmap_registry::BitmapRegistry,
+    registry: &flaredb_engine::bitmap_registry::BitmapRegistry,
 ) -> Arc<LiveTable> {
     // Initial immutable table is irrelevant — refresh rebuilds it from catalog.
     let initial_immutable = vec![];
@@ -173,7 +173,7 @@ fn build_provider(
 }
 
 async fn count_non_null_first_seen(provider: &Arc<LiveTable>) -> i64 {
-    let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
+    let ctx = SessionContext::new_with_config(flaredb_engine::default_session_config());
     ctx.register_table(
         TABLE,
         Arc::new(FlareTable::live(Arc::clone(provider))) as Arc<dyn TableProvider>,
@@ -196,7 +196,7 @@ async fn count_non_null_first_seen(provider: &Arc<LiveTable>) -> i64 {
 
 /// Returns the (visible row count, distinct id count) pair from `SELECT id`.
 async fn select_ids(provider: &Arc<LiveTable>) -> (usize, usize) {
-    let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
+    let ctx = SessionContext::new_with_config(flaredb_engine::default_session_config());
     ctx.register_table(
         TABLE,
         Arc::new(FlareTable::live(Arc::clone(provider))) as Arc<dyn TableProvider>,

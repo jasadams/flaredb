@@ -27,9 +27,9 @@ use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-use rust_olap::catalog::BloomFilterColumnConfig;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::catalog::BloomFilterColumnConfig;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::table_provider::FlareTable;
 
 use crate::common;
 
@@ -65,11 +65,11 @@ async fn write_test_segment(
         table_name,
         csv_path,
         None,
-        rust_olap::ingestion::flush::SealIndexConfig {
+        flaredb_engine::ingestion::flush::SealIndexConfig {
             inverted_index_columns: inverted_columns,
             ..Default::default()
         },
-        rust_olap::iceberg_sink::SegmentWriteConfig {
+        flaredb_engine::iceberg_sink::SegmentWriteConfig {
             bloom_filter_columns: bloom_configs,
             ..Default::default()
         },
@@ -90,13 +90,13 @@ fn local_segment(
     row_count: usize,
     data_file: String,
 ) -> ParquetSegment {
-    use rust_olap::index_cache::{
+    use flaredb_engine::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
     let size = std::fs::metadata(&data_file)
         .expect("stat the sealed data file")
         .len();
-    let indexes = rust_olap::index_state::IndexRecord::read(&seg_dir)
+    let indexes = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
         .expect("read the segment index record")
         .map(|record| record.indexes)
         .unwrap_or_default();
@@ -114,7 +114,7 @@ fn local_segment(
         size,
     )
     .with_index_catalog(
-        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
         "",
         indexes,
         None,
@@ -232,7 +232,7 @@ struct TargetSegment {
     /// On-disk size of the written `data.parquet` (the catalog `size_bytes`).
     parquet_size: u64,
     /// The segment's recorded index files.
-    indexes: rust_olap::index_state::SegmentIndexes,
+    indexes: flaredb_engine::index_state::SegmentIndexes,
 }
 
 /// Write `data.parquet` into `seg_dir` with 60 rows across multiple row groups
@@ -308,14 +308,14 @@ fn build_target_segment_with_inverted_index(seg_dir: &Path) -> TargetSegment {
     // files are always local — this is how the match bitmap is obtained, for
     // both local and S3 segments.
     let inv_columns = vec!["city".to_owned()];
-    let sidecar = rust_olap::index_state::SidecarKind::Inverted;
+    let sidecar = flaredb_engine::index_state::SidecarKind::Inverted;
     let generation = 1;
     let filename = sidecar.file_name(None, generation);
-    rust_olap::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns, &filename)
+    flaredb_engine::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns, &filename)
         .expect("build inverted index");
-    let indexes = rust_olap::index_state::SegmentIndexes {
-        inverted: Some(rust_olap::index_state::IndexState::built_now(
-            rust_olap::catalog::compute_inverted_index_hash(&inv_columns),
+    let indexes = flaredb_engine::index_state::SegmentIndexes {
+        inverted: Some(flaredb_engine::index_state::IndexState::built_now(
+            flaredb_engine::catalog::compute_inverted_index_hash(&inv_columns),
             None,
             generation,
             vec![filename],
@@ -629,7 +629,7 @@ async fn inverted_index_row_group_pruning() {
             num_rows,
         )
         .with_index_catalog(
-            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
             "",
             indexes.clone(),
             None,
@@ -707,10 +707,10 @@ async fn inverted_index_row_group_pruning() {
 /// result correctness.
 #[tokio::test]
 async fn inverted_index_row_group_pruning_s3() {
-    use rust_olap::index_cache::{
+    use flaredb_engine::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
-    use rust_olap::object_storage;
+    use flaredb_engine::object_storage;
 
     let tmp = TempDir::new().expect("create temp dir");
     let seg_dir = tmp.path().join("segment");
@@ -761,7 +761,7 @@ async fn inverted_index_row_group_pruning_s3() {
     )
     .with_object_store_config(Arc::clone(&config))
     .with_index_catalog(
-        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
         "",
         indexes.clone(),
         None,
@@ -775,7 +775,7 @@ async fn inverted_index_row_group_pruning_s3() {
     let ctx = SessionContext::new();
     // Register the in-memory store under s3://{bucket}/ so DataFusion can
     // resolve the segment's s3:// URL during planning and execution.
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
     let df = ctx
@@ -1023,7 +1023,7 @@ fn collect_column_as_strings(
 /// the matching segment's inverted index is loaded → `miss_count == 1`.
 #[tokio::test]
 async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
-    use rust_olap::index_cache::InvertedIndexCache;
+    use flaredb_engine::index_cache::InvertedIndexCache;
 
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
@@ -1067,7 +1067,7 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .unwrap();
 
@@ -1184,7 +1184,7 @@ async fn remote_bloom_prunes_segments_with_overlapping_stat_ranges() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .unwrap();
 
@@ -1295,15 +1295,15 @@ async fn build_s3_bloom_segment_overlapping_stats(
     rows: usize,
     csv_dir: &Path,
     data_dir: &Path,
-    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    config: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
 ) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
     use std::fmt::Write as _;
 
-    use rust_olap::catalog::BloomFilterColumnConfig;
-    use rust_olap::index_cache::{
+    use flaredb_engine::catalog::BloomFilterColumnConfig;
+    use flaredb_engine::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
-    use rust_olap::object_storage;
+    use flaredb_engine::object_storage;
 
     let bloom_configs = vec![BloomFilterColumnConfig {
         column: "event_id".to_owned(),
@@ -1380,14 +1380,14 @@ async fn build_s3_segment_without_local_parquet(
     rows: usize,
     csv_dir: &Path,
     data_dir: &Path,
-    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
-    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    config: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<flaredb_engine::index_cache::InvertedIndexCache>,
 ) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
     use std::fmt::Write as _;
 
-    use rust_olap::catalog::BloomFilterColumnConfig;
-    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
-    use rust_olap::object_storage;
+    use flaredb_engine::catalog::BloomFilterColumnConfig;
+    use flaredb_engine::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use flaredb_engine::object_storage;
 
     let inv_columns = vec!["user_id".to_owned()];
     let bloom_configs = vec![BloomFilterColumnConfig {
@@ -1430,7 +1430,7 @@ async fn build_s3_segment_without_local_parquet(
         .expect("upload parquet to in-memory store");
     std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
-    let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+    let record = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
         .expect("read the segment index record")
         .expect("the seal records its indexes");
     assert!(
@@ -1492,7 +1492,7 @@ async fn build_s3_segment_without_local_parquet(
 ///   (b) Correct results — byte-identical to a full scan.
 #[tokio::test]
 async fn selectivity_gate_skips_inverted_when_bloom_available() {
-    use rust_olap::index_cache::InvertedIndexCache;
+    use flaredb_engine::index_cache::InvertedIndexCache;
 
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
@@ -1528,7 +1528,7 @@ async fn selectivity_gate_skips_inverted_when_bloom_available() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .unwrap();
 
@@ -1588,7 +1588,7 @@ async fn selectivity_gate_skips_inverted_when_bloom_available() {
 ///   (b) Correct results — byte-identical to a full scan.
 #[tokio::test]
 async fn inverted_probe_fires_when_bloom_not_available() {
-    use rust_olap::index_cache::InvertedIndexCache;
+    use flaredb_engine::index_cache::InvertedIndexCache;
 
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
@@ -1624,7 +1624,7 @@ async fn inverted_probe_fires_when_bloom_not_available() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .unwrap();
 
@@ -1677,14 +1677,14 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
     rows: usize,
     csv_dir: &Path,
     data_dir: &Path,
-    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
-    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    config: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<flaredb_engine::index_cache::InvertedIndexCache>,
 ) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
     use std::fmt::Write as _;
 
-    use rust_olap::catalog::BloomFilterColumnConfig;
-    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
-    use rust_olap::object_storage;
+    use flaredb_engine::catalog::BloomFilterColumnConfig;
+    use flaredb_engine::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use flaredb_engine::object_storage;
 
     let inv_columns = vec!["tenant_id".to_owned()];
     let bloom_configs = vec![BloomFilterColumnConfig {
@@ -1723,7 +1723,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
         .expect("upload parquet to in-memory store");
     std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
-    let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+    let record = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
         .expect("read the segment index record")
         .expect("the seal records its indexes");
     assert!(
@@ -1764,7 +1764,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
     .with_object_store_config(Arc::clone(config))
     .with_index_columns(Some(inv_cols), Some(bloom_cols))
     .with_index_catalog(
-        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
         "",
         record.indexes,
         None,
@@ -1784,13 +1784,13 @@ async fn build_s3_segment_tenant_inverted_only(
     rows: usize,
     csv_dir: &Path,
     data_dir: &Path,
-    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
-    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    config: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<flaredb_engine::index_cache::InvertedIndexCache>,
 ) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
     use std::fmt::Write as _;
 
-    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
-    use rust_olap::object_storage;
+    use flaredb_engine::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use flaredb_engine::object_storage;
 
     let inv_columns = vec!["tenant_id".to_owned()];
 
@@ -1824,7 +1824,7 @@ async fn build_s3_segment_tenant_inverted_only(
         .expect("upload parquet to in-memory store");
     std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
-    let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+    let record = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
         .expect("read the segment index record")
         .expect("the seal records its indexes");
     assert!(
@@ -1865,7 +1865,7 @@ async fn build_s3_segment_tenant_inverted_only(
     .with_object_store_config(Arc::clone(config))
     .with_index_columns(Some(inv_cols), Some(bloom_cols))
     .with_index_catalog(
-        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
         "",
         record.indexes,
         None,
@@ -2151,7 +2151,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .expect("register table");
     let observer = observe_bloom_reads(&ctx, &config.bucket, NUM_SEGMENTS).await;
@@ -2291,7 +2291,7 @@ async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .expect("register table");
 
@@ -2365,7 +2365,7 @@ async fn bloom_on_read_disabled_results_correct() {
     let segment_table = FlareTable::new(Arc::clone(&schema), segments);
 
     let ctx = SessionContext::new();
-    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    flaredb_engine::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .expect("register table");
 

@@ -27,12 +27,14 @@ use std::sync::{Arc, RwLock};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
-use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
-use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::storage_drop::{DropRegistries, drop_table};
-use rust_olap::table_settings::TableSettings;
+use flaredb_engine::catalog::{Catalog, SegmentMetadata};
+use flaredb_engine::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
+use flaredb_engine::ingestion::flush::{
+    SealIndexConfig, SealInput, seal_segment, streaming_segment_id,
+};
+use flaredb_engine::query_exec::MutableSegmentsRegistry;
+use flaredb_engine::storage_drop::{DropRegistries, drop_table};
+use flaredb_engine::table_settings::TableSettings;
 use tempfile::TempDir;
 
 fn schema() -> SchemaRef {
@@ -158,7 +160,7 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         .add_segment("events", first.clone())
         .expect("publish the first segment");
 
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
     let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
@@ -191,11 +193,11 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     // DROP through the production path. It deliberately does not clear the
     // footer / decoded-column caches: their stale entries must never match the
     // recreated table's files.
-    let pk_index = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
-    let providers = rust_olap::ingestion::live_table::new_live_table_registry();
+    let pk_index = flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap();
+    let providers = flaredb_engine::ingestion::live_table::new_live_table_registry();
     let mutable_segments: MutableSegmentsRegistry =
         Arc::new(RwLock::new(std::collections::HashMap::new()));
-    let health = rust_olap::health::HealthRegistry::default();
+    let health = flaredb_engine::health::HealthRegistry::default();
     drop_table(
         Arc::clone(&catalog),
         data_dir.clone(),

@@ -13,7 +13,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
-use rust_olap::catalog::Catalog;
+use flaredb_engine::catalog::Catalog;
 
 use crate::common;
 

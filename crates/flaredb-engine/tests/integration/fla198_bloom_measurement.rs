@@ -20,7 +20,7 @@
 //!
 //! Both arms run the **real production provider** (`FlareTable`), and differ
 //! in exactly two session fields, carried by
-//! `rust_olap::scan_bloom_policy::ScanBloomPolicy`:
+//! `flaredb_engine::scan_bloom_policy::ScanBloomPolicy`:
 //!
 //! - **today** — plan-time bloom pruning on, on-read bloom off. This is the
 //!   production default, so it is the configuration the decision has to beat.
@@ -66,10 +66,10 @@ use object_store::path::Path as ObjPath;
 use tempfile::TempDir;
 
 use common::{ClassifiedRead, CountingObjectStore, ObjectLayout, ReadKind};
-use rust_olap::index_cache::BloomFilterCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::scan_bloom_policy::ScanBloomPolicy;
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::index_cache::BloomFilterCache;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::scan_bloom_policy::ScanBloomPolicy;
+use flaredb_engine::table_provider::FlareTable;
 
 use crate::common;
 
@@ -376,11 +376,11 @@ fn probe_bucket(tag: &str) -> String {
 /// not from a different reader, cache or wiring.
 fn provider_table(
     dir: &Path,
-    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    config: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
     bloom_cache: &Arc<BloomFilterCache>,
     files: &[(String, u64)],
 ) -> Arc<FlareTable> {
-    use rust_olap::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
+    use flaredb_engine::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
 
     let schema = fixture_schema();
     let mut segments = Vec::with_capacity(SEGMENTS);
@@ -458,7 +458,7 @@ struct Fixture {
 async fn measure_provider_arm(
     lookup: Lookup,
     fixture: &Fixture,
-    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    config: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
     sidecar_root: &Path,
     policy: ScanBloomPolicy,
 ) -> (Measurement, Measurement) {
@@ -470,7 +470,7 @@ async fn measure_provider_arm(
     // with the machine default, concurrent per-segment reads batch differently
     // and the request count moves by a few percent between identical runs. This
     // is the same determinism control the shared test harness uses.
-    let session = rust_olap::default_session_config()
+    let session = flaredb_engine::default_session_config()
         .with_target_partitions(TARGET_PARTITIONS)
         .with_extension(Arc::new(policy));
     assert_eq!(

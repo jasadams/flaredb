@@ -14,7 +14,7 @@ use common::{SealSpec, SealedIndexes, build_sealed_fixture, seal_with};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
-use rust_olap::catalog::BloomFilterColumnConfig;
+use flaredb_engine::catalog::BloomFilterColumnConfig;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -88,7 +88,7 @@ async fn a_bloom_config_set_after_a_seal_applies_to_the_next_seal_only() {
             0,
             20,
         )
-        .write_config(rust_olap::iceberg_sink::SegmentWriteConfig {
+        .write_config(flaredb_engine::iceberg_sink::SegmentWriteConfig {
             bloom_filter_columns: Some(&configs),
             ..Default::default()
         }),

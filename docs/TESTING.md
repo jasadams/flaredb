@@ -129,7 +129,7 @@ Queries that bypass the optimizer entirely (non-aggregate, uncovered metrics/dim
 ### Enable debug logging
 
 ```bash
-RUST_LOG=rust_olap=debug cargo run --bin rust-olap -- --data-dir /tmp/flaredb-test
+RUST_LOG=flaredb_engine=debug cargo run --bin rust-olap -- --data-dir /tmp/flaredb-test
 ```
 
 ### What the debug log shows
@@ -177,7 +177,7 @@ cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'
 EOF
 
 # Phase 2: Restart + query (indexes are guaranteed built)
-RUST_LOG=rust_olap=debug cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'
+RUST_LOG=flaredb_engine=debug cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'
 .index clickstream status
 SELECT country, SUM(duration_ms) FROM clickstream GROUP BY country;
 .quit
@@ -207,7 +207,7 @@ $BIN --data-dir "$DATA_DIR" <<'EOF'
 EOF
 
 echo "=== Phase 2: Verify star-tree path ==="
-RUST_LOG=rust_olap=debug $BIN --data-dir "$DATA_DIR" <<'EOF'
+RUST_LOG=flaredb_engine=debug $BIN --data-dir "$DATA_DIR" <<'EOF'
 .index clickstream status
 SELECT country, SUM(duration_ms) AS total_ms, COUNT(*) AS events FROM clickstream GROUP BY country ORDER BY total_ms DESC;
 SELECT SUM(duration_ms) AS total FROM clickstream;
@@ -223,7 +223,7 @@ EOF
 # Expected: "Index config updated... Rebuilding all 1 segments."
 
 echo "=== Phase 4: Verify rebuild + drop ==="
-RUST_LOG=rust_olap=debug $BIN --data-dir "$DATA_DIR" <<'EOF'
+RUST_LOG=flaredb_engine=debug $BIN --data-dir "$DATA_DIR" <<'EOF'
 .index clickstream status
 SELECT device, SUM(duration_ms) AS total_ms FROM clickstream GROUP BY device ORDER BY device;
 .index clickstream drop
@@ -257,7 +257,7 @@ EOF
 rm /tmp/test/tables/t/*/startree.*.idx
 
 # Restart — recovery should detect and rebuild
-RUST_LOG=rust_olap=debug cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'
+RUST_LOG=flaredb_engine=debug cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'
 .index t status
 .quit
 EOF
@@ -267,7 +267,7 @@ EOF
 
 ## Known Issues
 
-None currently. If a query that should use the star-tree index falls back to Parquet scan, that is a bug — file it and fix it. Use `RUST_LOG=rust_olap=debug` to see the "star-tree skip" message which shows what plan shape the optimizer received.
+None currently. If a query that should use the star-tree index falls back to Parquet scan, that is a bug — file it and fix it. Use `RUST_LOG=flaredb_engine=debug` to see the "star-tree skip" message which shows what plan shape the optimizer received.
 
 ## Adding New Tests
 
@@ -279,6 +279,6 @@ Add to `tests/integration/star_tree_e2e.rs` (query correctness) or `tests/integr
 
 ### Testing a new query pattern
 1. Write the SQL query
-2. Run with `RUST_LOG=rust_olap=debug` to see which path it takes
+2. Run with `RUST_LOG=flaredb_engine=debug` to see which path it takes
 3. If it should use star-tree but doesn't, check the "star-tree skip" message
 4. Add an automated test in `tests/integration/star_tree_e2e.rs` that verifies the results are correct regardless of path

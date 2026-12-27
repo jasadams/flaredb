@@ -22,26 +22,26 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::SessionContext;
+use flaredb_engine::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::file_load::{LoadRegistries, TableStreams, load_file};
+use flaredb_engine::health::HealthRegistry;
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::index_state::SidecarKind;
+use flaredb_engine::indexer::{BackgroundIndexer, IndexQueue};
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::ingestion::live_table::register_live_table;
+use flaredb_engine::ingestion::live_table::{LiveTable, new_live_table_registry};
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::task::{IngestionRuntime, IngestionTask};
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::star_tree::StarTreeConfig;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
+use flaredb_engine::table_provider::FlareTable;
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::manager::PartitionUpsertManager;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use futures::TryStreamExt;
-use rust_olap::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
-use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadRegistries, TableStreams, load_file};
-use rust_olap::health::HealthRegistry;
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::index_state::SidecarKind;
-use rust_olap::indexer::{BackgroundIndexer, IndexQueue};
-use rust_olap::ingestion::config::IngestionConfig;
-use rust_olap::ingestion::live_table::register_live_table;
-use rust_olap::ingestion::live_table::{LiveTable, new_live_table_registry};
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask};
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::star_tree::StarTreeConfig;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
-use rust_olap::table_provider::FlareTable;
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::manager::PartitionUpsertManager;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use std::fmt::Write as _;
 use tempfile::TempDir;
 
@@ -125,7 +125,7 @@ struct Source {
 }
 
 impl Source {
-    fn stats(&self, partition: usize) -> &rust_olap::ingestion::task::IngestionStats {
+    fn stats(&self, partition: usize) -> &flaredb_engine::ingestion::task::IngestionStats {
         self.tasks[partition].stats()
     }
 
@@ -1080,9 +1080,8 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
     );
     let mut sized = probe.clone();
     sized.max_segment_bytes = max_segment_bytes;
-    let measure = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
-        usize::MAX / 2,
-    ));
+    let measure =
+        Arc::new(flaredb_engine::cache_memory_pool::SharedCacheMemoryPool::new(usize::MAX / 2));
     let measure_runtime = Arc::new(IngestionRuntime::new(
         Arc::clone(&measure) as Arc<dyn MemoryPool>,
         IndexQueue::default(),
@@ -1092,9 +1091,7 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
     let figure = measure.reserved();
     drop(figure_reservation);
     let limit = figure + 32 * 1024 * 1024;
-    let pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
-        limit,
-    ));
+    let pool = Arc::new(flaredb_engine::cache_memory_pool::SharedCacheMemoryPool::new(limit));
     let runtime = Arc::new(IngestionRuntime::new(
         Arc::clone(&pool) as Arc<dyn MemoryPool>,
         IndexQueue::default(),
@@ -1593,8 +1590,8 @@ async fn a_seal_builds_the_range_index_the_table_configures() {
     assert_eq!(
         segment
             .indexes
-            .config_hash(rust_olap::index_state::SidecarKind::Range),
-        Some(rust_olap::catalog::compute_range_index_hash(&columns).as_str())
+            .config_hash(flaredb_engine::index_state::SidecarKind::Range),
+        Some(flaredb_engine::catalog::compute_range_index_hash(&columns).as_str())
     );
     let range_state = segment
         .indexes
@@ -1834,15 +1831,15 @@ async fn an_upsert_seal_whose_indexes_fail_shows_each_key_once_with_its_latest_r
 // ---------------------------------------------------------------------------
 
 fn drop_registries() -> (
-    rust_olap::bitmap_registry::BitmapRegistry,
-    rust_olap::upsert::PkIndexRegistry,
-    rust_olap::ingestion::live_table::LiveTableRegistry,
-    rust_olap::query_exec::MutableSegmentsRegistry,
+    flaredb_engine::bitmap_registry::BitmapRegistry,
+    flaredb_engine::upsert::PkIndexRegistry,
+    flaredb_engine::ingestion::live_table::LiveTableRegistry,
+    flaredb_engine::query_exec::MutableSegmentsRegistry,
     HealthRegistry,
 ) {
     (
         new_bitmap_registry(),
-        rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
+        flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
         Arc::default(),
         Arc::default(),
         Arc::default(),
@@ -1851,12 +1848,12 @@ fn drop_registries() -> (
 
 async fn drop_table(warehouse: &Warehouse, table: &str) -> anyhow::Result<Vec<String>> {
     let (bitmaps, pk_index, table_providers, mutable_segments, health) = drop_registries();
-    rust_olap::storage_drop::drop_table(
+    flaredb_engine::storage_drop::drop_table(
         Arc::clone(&warehouse.catalog),
         warehouse.dir.clone(),
         table.to_owned(),
         Arc::clone(&warehouse.sink),
-        rust_olap::storage_drop::DropRegistries {
+        flaredb_engine::storage_drop::DropRegistries {
             bitmaps: &bitmaps,
             pk_index: &pk_index,
             table_providers: &table_providers,
@@ -1976,7 +1973,7 @@ async fn a_refused_drop_changes_nothing_and_ingestion_continues_exactly_once() {
         .expect_err("the Iceberg drop is refused");
     assert!(
         error
-            .downcast_ref::<rust_olap::storage_drop::DropNotPublished>()
+            .downcast_ref::<flaredb_engine::storage_drop::DropNotPublished>()
             .is_some(),
         "the refusal is reported as not published: {error:#}"
     );

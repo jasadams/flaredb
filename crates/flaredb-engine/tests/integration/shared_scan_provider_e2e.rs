@@ -15,18 +15,18 @@ use roaring::RoaringBitmap;
 
 use crate::common;
 
-use rust_olap::bitmap_registry::{
+use flaredb_engine::bitmap_registry::{
     BitmapRegistry, get_bitmap, new_bitmap_registry, register_bitmap,
 };
-use rust_olap::catalog::Catalog;
-use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::index_cache::StarTreeIndexCache;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
+use flaredb_engine::table_provider::FlareTable;
 
 fn catalog_schema(catalog: &Arc<RwLock<Catalog>>) -> SchemaRef {
     Arc::clone(
@@ -73,7 +73,7 @@ fn publish_invalidation(
 ) {
     let mut invalidations = std::collections::HashMap::new();
     invalidations.insert(segment.to_owned(), docs.into_iter().collect());
-    rust_olap::bitmap_registry::invalidate_rows(registry, table, &invalidations).unwrap();
+    flaredb_engine::bitmap_registry::invalidate_rows(registry, table, &invalidations).unwrap();
 }
 
 #[async_trait::async_trait]
@@ -178,7 +178,11 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     let ctx = SessionContext::new();
     ctx.register_table("events", Arc::clone(&provider) as Arc<dyn TableProvider>)
         .unwrap();
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf().as_ref().clone());
+    ctx.register_udaf(
+        flaredb_engine::udaf::distinctcounthll_udaf()
+            .as_ref()
+            .clone(),
+    );
     let result = ctx
         .sql("SELECT SUM(v), distinctcounthll(id) FROM events")
         .await
@@ -261,7 +265,7 @@ fn sealed_data_file(catalog: &Arc<RwLock<Catalog>>, id: &str) -> String {
 fn sealed_metadata(
     catalog: &Arc<RwLock<Catalog>>,
     id: &str,
-) -> rust_olap::catalog::SegmentMetadata {
+) -> flaredb_engine::catalog::SegmentMetadata {
     catalog
         .read()
         .unwrap()
@@ -305,7 +309,7 @@ fn sealed_segment(
         size,
     )
     .with_index_catalog(
-        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
         "events",
         metadata.indexes,
         star_tree_hash.as_deref(),
@@ -328,12 +332,12 @@ async fn mixed_index_fixture() -> (
     SessionContext,
     BitmapRegistry,
     std::path::PathBuf,
-    Arc<rust_olap::column_cache::DecodedColumnCache>,
+    Arc<flaredb_engine::column_cache::DecodedColumnCache>,
     Arc<RwLock<Catalog>>,
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
+    let cache = Arc::new(flaredb_engine::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
     let catalog = Arc::new(RwLock::new(Catalog::new(root)));
@@ -356,22 +360,22 @@ async fn mixed_index_fixture() -> (
     register_bitmap(&registry, "events", &indexed, (0u32..2).collect()).unwrap();
     let planner_sink = common::planner_sink(&root);
     let planner = StarTreePlanner::new(Arc::clone(&catalog));
-    let mut parts = rust_olap::session::SessionParts::new(
+    let mut parts = flaredb_engine::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
         Arc::clone(&planner_sink),
     );
-    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    parts.config = flaredb_engine::default_session_config().with_extension(Arc::clone(&cache));
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     // Resolve through OlapSchema, as production does: every statement takes
     // one captured catalog view, and a later validity publication cannot
     // change a plan that already took its own.
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog),
-        Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
-        Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+        Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
+        Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(0)),
         None,
     )
     .with_bitmap_registry(Arc::clone(&registry));
@@ -438,11 +442,11 @@ async fn late_validity_publication_does_not_change_the_started_plan() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
+    use flaredb_engine::index_cache::InvertedIndexCache;
+    use flaredb_engine::inverted_index::build_and_write;
     use object_store::ObjectStoreExt as _;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
-    use rust_olap::index_cache::InvertedIndexCache;
-    use rust_olap::inverted_index::build_and_write;
 
     let tmp = tempfile::tempdir().unwrap();
     let directory = tmp.path().join("tables/events/segment");
@@ -463,10 +467,10 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     writer.write(&original).unwrap();
     let bytes = writer.into_inner().unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
-    let filename = rust_olap::index_state::SidecarKind::Inverted.file_name(None, 1);
+    let filename = flaredb_engine::index_state::SidecarKind::Inverted.file_name(None, 1);
     build_and_write(&directory, &[original], &["id".to_owned()], &filename).unwrap();
-    let indexes = rust_olap::index_state::SegmentIndexes {
-        inverted: Some(rust_olap::index_state::IndexState::built_now(
+    let indexes = flaredb_engine::index_state::SegmentIndexes {
+        inverted: Some(flaredb_engine::index_state::IndexState::built_now(
             "legacy".to_owned(),
             None,
             1,
@@ -490,7 +494,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
             size,
         )
         .with_index_catalog(
-            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
             "",
             indexes,
             None,
@@ -509,8 +513,8 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     std::fs::rename(&directory, directory.with_extension("old")).unwrap();
     std::fs::create_dir_all(&directory).unwrap();
     // The replacement is built under its own generation, as every index is.
-    let replacement = rust_olap::index_state::SidecarKind::Inverted
-        .file_name(None, rust_olap::index_state::fresh_generation());
+    let replacement = flaredb_engine::index_state::SidecarKind::Inverted
+        .file_name(None, flaredb_engine::index_state::fresh_generation());
     build_and_write(
         &directory,
         &[batch(vec![2, 1], vec![200, 100])],
@@ -567,7 +571,7 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         common::build_star_tree_for_sealed_segment(&catalog, &directory, &config, None).await;
         std::fs::remove_dir_all(retired).unwrap();
     } else {
-        let recorded = rust_olap::index_state::IndexRecord::read(&directory)
+        let recorded = flaredb_engine::index_state::IndexRecord::read(&directory)
             .unwrap()
             .expect("the build records its generation")
             .indexes
@@ -636,7 +640,7 @@ async fn publish_remote_fixture(
     catalog: &Arc<RwLock<Catalog>>,
     id: &str,
 ) -> (
-    Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
     String,
     u64,
 ) {
@@ -646,8 +650,8 @@ async fn publish_remote_fixture(
     let data_file = sealed_data_file(catalog, id);
     let bytes = std::fs::read(&data_file).unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
-    let config = Arc::new(rust_olap::object_storage::ObjectStorageConfig {
-        endpoint: rust_olap::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+    let config = Arc::new(flaredb_engine::object_storage::ObjectStorageConfig {
+        endpoint: flaredb_engine::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
         bucket: format!("native-admission-{}", ulid::Ulid::new()),
         access_key_id: "test".to_owned(),
         secret_access_key: "test".to_owned(),
@@ -655,7 +659,7 @@ async fn publish_remote_fixture(
         allow_http: true,
     });
     let location = format!("s3://{}/immutable.parquet", config.bucket);
-    rust_olap::object_storage::build_object_store(&config)
+    flaredb_engine::object_storage::build_object_store(&config)
         .unwrap()
         .put(&ObjectPath::from("immutable.parquet"), bytes.into())
         .await
@@ -688,22 +692,22 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &id, (0u32..2).collect()).unwrap();
     let bitmap = get_bitmap(&registry, "events", &id).unwrap();
-    let decoded = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
+    let decoded = Arc::new(flaredb_engine::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
     let planner_sink = common::planner_sink(&root);
     let planner =
         StarTreePlanner::new(Arc::clone(&catalog)).with_object_store_config(Arc::clone(&config));
-    let mut parts = rust_olap::session::SessionParts::new(
+    let mut parts = flaredb_engine::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
         Arc::clone(&planner_sink),
     );
-    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&decoded));
+    parts.config = flaredb_engine::default_session_config().with_extension(Arc::clone(&decoded));
     parts.object_store = Some(config.clone());
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     let schema = catalog_schema(&catalog);
     let star_tree_hash = crate::common::config_hash(&index, &schema);
     let segment = Arc::new(
@@ -722,7 +726,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         )
         .with_object_store_config(config)
         .with_index_catalog(
-            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
             "events",
             sealed_metadata(&catalog, &id).indexes,
             Some(&star_tree_hash),
@@ -905,14 +909,14 @@ fn mutable_upsert_batch(schema: SchemaRef, id: &str, value: i64) -> RecordBatch 
 async fn mutable_sealed_upsert_fixture() -> (
     tempfile::TempDir,
     SessionContext,
-    Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
+    Arc<flaredb_engine::ingestion::mutable_segment::MutableSegment>,
     BitmapRegistry,
     String,
-    Arc<rust_olap::ingestion::live_table::LiveTable>,
+    Arc<flaredb_engine::ingestion::live_table::LiveTable>,
     Arc<RwLock<Catalog>>,
 ) {
-    use rust_olap::ingestion::live_table::LiveTable;
-    use rust_olap::ingestion::mutable_segment::MutableSegment;
+    use flaredb_engine::ingestion::live_table::LiveTable;
+    use flaredb_engine::ingestion::mutable_segment::MutableSegment;
     use std::collections::HashMap;
 
     let temporary = tempfile::tempdir().unwrap();
@@ -922,8 +926,8 @@ async fn mutable_sealed_upsert_fixture() -> (
         .write()
         .unwrap()
         .apply_config("events", |s| {
-            s.upsert = Some(rust_olap::upsert::UpsertConfig {
-                mode: rust_olap::upsert::UpsertMode::Full,
+            s.upsert = Some(flaredb_engine::upsert::UpsertConfig {
+                mode: flaredb_engine::upsert::UpsertMode::Full,
                 primary_key_columns: vec!["id".to_owned()],
                 comparison_column: None,
             })
@@ -944,14 +948,14 @@ async fn mutable_sealed_upsert_fixture() -> (
     )])));
     let planner_sink = common::planner_sink(&temporary.path());
     let planner = StarTreePlanner::new(Arc::clone(&catalog));
-    let parts = rust_olap::session::SessionParts::new(
+    let parts = flaredb_engine::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
         Arc::clone(&planner_sink),
     );
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     let immutable = Arc::new(sealed_segment(
         &catalog,
         temporary.path(),
@@ -970,8 +974,8 @@ async fn mutable_sealed_upsert_fixture() -> (
     let provider = Arc::new(provider);
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog),
-        Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
-        Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+        Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
+        Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(0)),
         None,
     )
     .with_bitmap_registry(Arc::clone(&registry));

@@ -31,16 +31,16 @@ use tokio::task::JoinHandle;
 use common::{SealSpec, local_warehouse_sink, new_harness_catalog, seal_with};
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use rust_olap::bitmap_registry::new_bitmap_registry;
-use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::flush::streaming_segment_id;
-use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::publish::SealedPublication;
-use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::table_provider::FlareTable;
-use rust_olap::upsert::manager::{Admission, PartitionUpsertManager};
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::bitmap_registry::new_bitmap_registry;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::ingestion::flush::streaming_segment_id;
+use flaredb_engine::ingestion::live_table::{LiveTable, register_live_table};
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::publish::SealedPublication;
+use flaredb_engine::query_exec::MutableSegmentsRegistry;
+use flaredb_engine::table_provider::FlareTable;
+use flaredb_engine::upsert::manager::{Admission, PartitionUpsertManager};
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
 const TABLE: &str = "events";
@@ -127,8 +127,8 @@ struct Rig {
     data_dir: std::path::PathBuf,
     ctx: datafusion::prelude::SessionContext,
     catalog: Arc<RwLock<Catalog>>,
-    bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
-    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    bitmaps: flaredb_engine::bitmap_registry::BitmapRegistry,
+    sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
     segment: Mutex<Arc<MutableSegment>>,
     provider: Arc<LiveTable>,
     kind: Kind,
@@ -147,7 +147,7 @@ impl Rig {
             &catalog,
             TABLE,
             &schema,
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 upsert: (kind == Kind::Upsert).then(upsert_config),
                 ..Default::default()
             },
@@ -159,7 +159,7 @@ impl Rig {
             Kind::Append => MutableSegment::new(Arc::clone(&schema), 0, 0),
             Kind::Upsert => MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0),
         });
-        let pk_registry = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
+        let pk_registry = flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap();
         let manager = (kind == Kind::Upsert).then(|| {
             pk_registry
                 .create_table_index(TABLE, &upsert_config())

@@ -33,6 +33,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use datafusion::prelude::SessionContext;
+use flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider;
 use futures::TryStreamExt as _;
 use iceberg::Runtime;
 use iceberg::arrow::{ArrowReaderBuilder, ArrowReaderOptions, arrow_schema_to_schema};
@@ -53,12 +54,11 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use parquet::file::properties::WriterProperties;
-use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
 
-use rust_olap::iceberg_attach::attach_iceberg_catalog_from_handle;
-use rust_olap::index_catalog::SnapshotId;
-use rust_olap::star_tree::builder::StarTreeBuilder;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::iceberg_attach::attach_iceberg_catalog_from_handle;
+use flaredb_engine::index_catalog::SnapshotId;
+use flaredb_engine::star_tree::builder::StarTreeBuilder;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 /// `(country, device, duration_ms)` rows. The `JP` row is the one the equality
 /// delete removes, so its `60` must NOT appear in any post-delete aggregate.
@@ -494,7 +494,7 @@ async fn snapshot_with_file_io(
 async fn streaming_storage_adapter_applies_position_and_equality_deletes_before_projection() {
     use datafusion::catalog::TableProvider;
     use datafusion::prelude::SessionContext;
-    use rust_olap::iceberg_startree::scan_segment::{IcebergScanExec, IcebergScanProvider};
+    use flaredb_engine::iceberg_startree::scan_segment::{IcebergScanExec, IcebergScanProvider};
 
     let tmp = tempfile::tempdir().expect("tmp");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
@@ -552,16 +552,16 @@ fn footer_use(runtime: &RuntimeEnv) -> (usize, usize) {
 
 fn worker_cache_context(
     runtime: &RuntimeEnv,
-    decoded: &Arc<rust_olap::column_cache::DecodedColumnCache>,
+    decoded: &Arc<flaredb_engine::column_cache::DecodedColumnCache>,
 ) -> (
     datafusion::prelude::SessionContext,
-    Arc<rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks>,
+    Arc<flaredb_engine::iceberg_startree::cache_hooks::WorkerIcebergReadHooks>,
 ) {
     use datafusion::prelude::SessionContext;
-    use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
-    use rust_olap::query_exec::ScanExecutionContext;
+    use flaredb_engine::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
+    use flaredb_engine::query_exec::ScanExecutionContext;
 
-    let config = rust_olap::default_session_config().with_batch_size(2);
+    let config = flaredb_engine::default_session_config().with_batch_size(2);
     let base = SessionContext::new_with_config_rt(config.clone(), Arc::clone(runtime));
     let execution = ScanExecutionContext {
         config: config.clone(),
@@ -654,7 +654,7 @@ async fn verify_foreign_cache_reuse(
     directory: &std::path::Path,
     baseline: &[RecordBatch],
     runtime: &RuntimeEnv,
-    decoded: &rust_olap::column_cache::DecodedColumnCache,
+    decoded: &flaredb_engine::column_cache::DecodedColumnCache,
 ) {
     let before = decoded.stats();
     let foreign = catalog_backed_foreign_provider(table, directory).await;
@@ -724,9 +724,9 @@ async fn verify_foreign_cache_reuse(
 }
 
 async fn verify_cached_projection(
-    provider: &rust_olap::iceberg_startree::scan_segment::IcebergScanProvider,
+    provider: &flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider,
     ctx: &datafusion::prelude::SessionContext,
-    decoded: &rust_olap::column_cache::DecodedColumnCache,
+    decoded: &flaredb_engine::column_cache::DecodedColumnCache,
 ) {
     use datafusion::catalog::TableProvider;
 
@@ -756,8 +756,8 @@ async fn verify_cached_projection(
 async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_footer_caches() {
     let runtime = RuntimeEnv::default();
     use datafusion::catalog::TableProvider;
-    use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::scan_segment::{IcebergScanExec, IcebergScanProvider};
+    use flaredb_engine::column_cache::DecodedColumnCache;
+    use flaredb_engine::iceberg_startree::scan_segment::{IcebergScanExec, IcebergScanProvider};
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
@@ -844,8 +844,8 @@ async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_
 async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
     let runtime = RuntimeEnv::default();
     use datafusion::catalog::TableProvider;
-    use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use flaredb_engine::column_cache::DecodedColumnCache;
+    use flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
@@ -938,10 +938,10 @@ async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query
     use datafusion::execution::memory_pool::MemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionContext;
-    use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
-    use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use flaredb_engine::cache_memory_pool::SharedCacheMemoryPool;
+    use flaredb_engine::column_cache::DecodedColumnCache;
+    use flaredb_engine::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
+    use flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
@@ -951,7 +951,7 @@ async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query
         .with_memory_pool(Arc::clone(&pool) as _)
         .build_arc()
         .expect("runtime with the shared pool");
-    let config = rust_olap::default_session_config()
+    let config = flaredb_engine::default_session_config()
         .with_batch_size(2)
         .with_extension(WorkerIcebergReadHooks::extension(Arc::clone(&decoded)));
     let ctx = SessionContext::new_with_config_rt(config, runtime);
@@ -988,7 +988,7 @@ async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query
 async fn decoded_two_file_budget(table: &iceberg::table::Table, runtime: &RuntimeEnv) -> usize {
     // Measure actual physical-column footprint rather than relying on Arrow
     // buffer capacity constants. Retain at most two files during this test.
-    let probe_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
+    let probe_cache = Arc::new(flaredb_engine::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
     let (_, probe_hooks) = worker_cache_context(runtime, &probe_cache);
@@ -1026,10 +1026,10 @@ async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted
     use datafusion::common::DataFusionError;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionContext;
-    use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
-    use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use flaredb_engine::cache_memory_pool::SharedCacheMemoryPool;
+    use flaredb_engine::column_cache::DecodedColumnCache;
+    use flaredb_engine::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
+    use flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
@@ -1040,7 +1040,7 @@ async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted
         .with_memory_pool(Arc::clone(&pool) as _)
         .build_arc()
         .expect("runtime with the shared pool");
-    let config = rust_olap::default_session_config()
+    let config = flaredb_engine::default_session_config()
         .with_batch_size(2)
         .with_extension(WorkerIcebergReadHooks::extension(decoded));
     let ctx = SessionContext::new_with_config_rt(config, runtime);
@@ -1066,15 +1066,15 @@ async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted
 async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() {
     let runtime = RuntimeEnv::default();
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+    use flaredb_engine::column_cache::DecodedColumnCache;
     use futures::StreamExt as _;
-    use rust_olap::column_cache::DecodedColumnCache;
 
     let tmp = tempfile::tempdir().expect("first fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
     let two_file_budget = decoded_two_file_budget(&table, &runtime).await;
-    let pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
-        two_file_budget * 4,
-    ));
+    let pool = Arc::new(
+        flaredb_engine::cache_memory_pool::SharedCacheMemoryPool::new(two_file_budget * 4),
+    );
     let decoded = DecodedColumnCache::with_memory_pool(
         two_file_budget,
         Arc::clone(&pool),
@@ -1183,12 +1183,12 @@ fn renamed_snapshot(table: &iceberg::table::Table) -> iceberg::table::Table {
 }
 
 async fn collect_owned_snapshot(
-    provider: &rust_olap::iceberg_startree::scan_segment::IcebergScanProvider,
+    provider: &flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider,
     ctx: &datafusion::prelude::SessionContext,
     expected_name: &str,
 ) -> Vec<RecordBatch> {
     use datafusion::catalog::TableProvider;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanExec;
+    use flaredb_engine::iceberg_startree::scan_segment::IcebergScanExec;
 
     let plan = provider
         .scan(&ctx.state(), None, &[], None)
@@ -1212,8 +1212,8 @@ async fn collect_owned_snapshot(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_physical_columns_preserve_renamed_field_ids_and_old_snapshot_schema() {
     let runtime = RuntimeEnv::default();
-    use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use flaredb_engine::column_cache::DecodedColumnCache;
+    use flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider;
 
     let tmp = tempfile::tempdir().expect("fixture");
     let original = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
@@ -1321,8 +1321,8 @@ impl Drop for RestoreDirectoryPermissions {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readonly_attached_warehouse_reuses_owned_and_catalog_foreign_decoded_cache() {
     let runtime = RuntimeEnv::default();
-    use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use flaredb_engine::column_cache::DecodedColumnCache;
+    use flaredb_engine::iceberg_startree::scan_segment::IcebergScanProvider;
 
     let status = std::fs::read_to_string("/proc/self/status").expect("running UID");
     let effective_uid = status

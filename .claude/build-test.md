@@ -168,7 +168,7 @@ affected behavioral tests after cleanup instead of relying on a lint pass alone.
 
 ## Verification
 - Run `scripts/dev-build cargo test --locked` to verify all tests pass
-- For star-tree index changes: run with `RUST_LOG=rust_olap=debug` and verify query log shows correct path (star-tree index vs parquet scan)
+- For star-tree index changes: run with `RUST_LOG=flaredb_engine=debug` and verify query log shows correct path (star-tree index vs parquet scan)
 - Manual REPL testing: use the quit/restart pattern from docs/TESTING.md as sync barrier for background indexer
 
 ## Notes

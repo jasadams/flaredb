@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use datafusion::arrow::array::{Float32Array, Float64Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
-use rust_olap::catalog::Catalog;
+use flaredb_engine::catalog::Catalog;
 use tempfile::TempDir;
 
 use crate::common::{self, SealSpec, seal_with};
@@ -124,7 +124,7 @@ async fn a_float32_at_the_edge_of_a_saved_segment_is_found() {
         None,
         None,
         sink,
-        rust_olap::bitmap_registry::new_bitmap_registry(),
+        flaredb_engine::bitmap_registry::new_bitmap_registry(),
     );
 
     assert_every_edge_is_found(&ctx).await;

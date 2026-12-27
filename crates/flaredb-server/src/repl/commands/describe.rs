@@ -10,16 +10,16 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultLocationGenerator, LocationGenerator,
 };
 
-use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
-use rust_olap::catalog::{Catalog, SegmentMetadata, TableMetadata};
-use rust_olap::health::{is_table_entry, unavailable_tables};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::index_state::SidecarKind;
-use rust_olap::ingestion::live_table::{LiveTableRegistry, get_live_table};
-use rust_olap::inverted_index::is_indexable_type;
-use rust_olap::star_tree::config::AggregationFunction;
-use rust_olap::table_snapshot::{MutableSegmentView, RowCounts};
-use rust_olap::upsert::UpsertMode;
+use flaredb_engine::bitmap_registry::{BitmapRegistry, table_validity};
+use flaredb_engine::catalog::{Catalog, SegmentMetadata, TableMetadata};
+use flaredb_engine::health::{is_table_entry, unavailable_tables};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::index_state::SidecarKind;
+use flaredb_engine::ingestion::live_table::{LiveTableRegistry, get_live_table};
+use flaredb_engine::inverted_index::is_indexable_type;
+use flaredb_engine::star_tree::config::AggregationFunction;
+use flaredb_engine::table_snapshot::{MutableSegmentView, RowCounts};
+use flaredb_engine::upsert::UpsertMode;
 
 use super::index::{configured_index_hash, indexed_segments};
 use crate::repl::ReplState;
@@ -771,7 +771,7 @@ mod tests {
             "{error}"
         );
 
-        rust_olap::health::mark_unavailable(
+        flaredb_engine::health::mark_unavailable(
             &server.state.recovery,
             "profiles",
             "a data file is missing",
@@ -806,7 +806,7 @@ mod tests {
         }
 
         // A table whose definition could not be read has no catalog entry.
-        rust_olap::health::mark_unavailable(&server.state.recovery, "orders", "bad metadata")?;
+        flaredb_engine::health::mark_unavailable(&server.state.recovery, "orders", "bad metadata")?;
         assert_eq!(
             server.describe("orders").await?,
             "Table orders (unavailable: bad metadata)"
@@ -1018,13 +1018,13 @@ mod tests {
         }
 
         // An unavailable table is not offered a command that is refused.
-        rust_olap::health::mark_unavailable(&server.state.recovery, "profiles", "broken")?;
+        flaredb_engine::health::mark_unavailable(&server.state.recovery, "profiles", "broken")?;
         let unavailable = server.describe("profiles").await?;
         assert!(
             unavailable.contains("State:       stopped") && !unavailable.contains("resumes it"),
             "{unavailable}"
         );
-        rust_olap::health::remove(&server.state.recovery, "profiles")?;
+        flaredb_engine::health::remove(&server.state.recovery, "profiles")?;
 
         // Metadata that cannot be read costs the location line and no other.
         let metadata = server.data_dir.join("warehouse/flaredb/profiles/metadata");

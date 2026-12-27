@@ -6,7 +6,7 @@
 //! End-to-end **contract** test for sealing: a sealed segment is one Iceberg
 //! commit, stamped with the Kafka offset watermark.
 //!
-//! Drives [`rust_olap::iceberg_sink::IcebergSink::commit_segment`] and the real
+//! Drives [`flaredb_engine::iceberg_sink::IcebergSink::commit_segment`] and the real
 //! `seal_segment` against the writer's own file catalog, with an `s3://`
 //! warehouse in the in-memory object store (catalog pointers and lock on local
 //! disk). Nothing external is needed, so these tests run on every `cargo test`.
@@ -25,12 +25,12 @@ use iceberg::{NamespaceIdent, TableIdent};
 use tempfile::TempDir;
 
 use common::{in_memory_s3_config, s3_warehouse_sink};
-use rust_olap::iceberg_sink::{
+use flaredb_engine::iceberg_sink::{
     IcebergSink, OffsetWatermark, PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID, SegmentCommit,
     SegmentWriteConfig,
 };
-use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
-use rust_olap::object_storage::{ObjectStorageConfig, object_exists};
+use flaredb_engine::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
+use flaredb_engine::object_storage::{ObjectStorageConfig, object_exists};
 
 const NAMESPACE: &str = "flaredb";
 const WAREHOUSE_PREFIX: &str = "wh";

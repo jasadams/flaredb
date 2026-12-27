@@ -14,7 +14,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::collect;
-use rust_olap::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::live_table::LiveTable;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -54,7 +54,7 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
         &catalog,
         "events",
         &schema(),
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -76,11 +76,8 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
         .add_segment("events", sealed)
         .expect("add sealed segment");
 
-    let source = Arc::new(rust_olap::ingestion::mutable_segment::MutableSegment::new(
-        schema(),
-        0,
-        1,
-    ));
+    let source =
+        Arc::new(flaredb_engine::ingestion::mutable_segment::MutableSegment::new(schema(), 0, 1));
     source.append(batch(&[2]), 1).expect("hot row");
     let cold = Vec::new();
     let provider = Arc::new(
@@ -90,12 +87,12 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
             Arc::new(std::sync::RwLock::new(vec![Arc::clone(&source)])),
         )
         .expect("mutable provider")
-        .with_bitmap_registry(rust_olap::bitmap_registry::new_bitmap_registry()),
+        .with_bitmap_registry(flaredb_engine::bitmap_registry::new_bitmap_registry()),
     );
     provider
         .refresh_from_catalog(&catalog, "events")
         .expect("refresh");
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
     let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
@@ -107,9 +104,9 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
     );
     ctx.register_table(
         "public.events",
-        Arc::new(rust_olap::table_provider::FlareTable::live(Arc::clone(
-            &provider,
-        ))) as Arc<dyn datafusion::catalog::TableProvider>,
+        Arc::new(flaredb_engine::table_provider::FlareTable::live(
+            Arc::clone(&provider),
+        )) as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .expect("register provider");
 
@@ -204,7 +201,7 @@ async fn aggregate_aliases_read_the_capture_taken_at_resolution() {
         .ctx
         .state()
         .config()
-        .get_extension::<rust_olap::iceberg_sink::IcebergSink>()
+        .get_extension::<flaredb_engine::iceberg_sink::IcebergSink>()
         .expect("sink");
     let metadata = common::seal_with(
         &sink,
@@ -216,7 +213,7 @@ async fn aggregate_aliases_read_the_capture_taken_at_resolution() {
             0,
             offset,
         )
-        .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+        .indexes(flaredb_engine::ingestion::flush::SealIndexConfig {
             star_tree: config.as_ref(),
             ..Default::default()
         }),
@@ -272,9 +269,9 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
         &catalog,
         "events",
         &schema(),
-        rust_olap::table_settings::TableSettings {
-            upsert: Some(rust_olap::upsert::UpsertConfig {
-                mode: rust_olap::upsert::UpsertMode::Full,
+        flaredb_engine::table_settings::TableSettings {
+            upsert: Some(flaredb_engine::upsert::UpsertConfig {
+                mode: flaredb_engine::upsert::UpsertMode::Full,
                 primary_key_columns: vec!["id".to_owned()],
                 comparison_column: None,
             }),
@@ -301,8 +298,8 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
         .expect("catalog")
         .add_segment("events", sealed.clone())
         .expect("add segment");
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
-    rust_olap::bitmap_registry::register_bitmap(
+    let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
+    flaredb_engine::bitmap_registry::register_bitmap(
         &bitmaps,
         "events",
         &sealed.id,
@@ -335,9 +332,9 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
         .create_table_with_settings(
             "events",
             &schema(),
-            rust_olap::table_settings::TableSettings {
-                upsert: Some(rust_olap::upsert::UpsertConfig {
-                    mode: rust_olap::upsert::UpsertMode::Full,
+            flaredb_engine::table_settings::TableSettings {
+                upsert: Some(flaredb_engine::upsert::UpsertConfig {
+                    mode: flaredb_engine::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
                 }),
@@ -376,10 +373,10 @@ async fn a_fully_qualified_native_reference_still_rewrites() {
         .create_physical_plan()
         .await
         .expect("physical plan");
-    let path = rust_olap::query_path::extract_query_path(&plan);
+    let path = flaredb_engine::query_path::extract_query_path(&plan);
     assert_eq!(
         path.path,
-        rust_olap::query_path::QueryPath::SegmentQuery,
+        flaredb_engine::query_path::QueryPath::SegmentQuery,
         "a 3-part native reference must still be rewritten: {path:?}"
     );
     assert!(path.indexed_segments > 0, "index used: {path:?}");

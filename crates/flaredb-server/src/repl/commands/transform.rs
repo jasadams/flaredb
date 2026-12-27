@@ -2,8 +2,8 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 
-use rust_olap::catalog::Catalog;
-use rust_olap::iceberg_sink::IcebergSink;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::iceberg_sink::IcebergSink;
 
 /// What `.transform` offers. A transform changes how an existing derived column is
 /// computed; the table's columns cannot be added or removed.
@@ -61,7 +61,7 @@ async fn handle_transform_set(
         .unwrap_or(json_config)
         .trim();
 
-    let configs: Vec<rust_olap::ingestion::transform::TransformConfig> =
+    let configs: Vec<flaredb_engine::ingestion::transform::TransformConfig> =
         serde_json::from_str(json_config)
             .with_context(|| format!("failed to parse transform config JSON: {json_config}"))?;
 

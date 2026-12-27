@@ -118,8 +118,8 @@ pub struct PyIcebergField {
 /// pinned interpreter, parsed as JSON. The child is killed after
 /// [`PYICEBERG_TIMEOUT`]; a failure or timeout names the subcommand.
 pub async fn run_pyiceberg(python: &Path, subcommand: &str, args: &[String]) -> serde_json::Value {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/iceberg-interop/pyiceberg_interop.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/iceberg-interop/pyiceberg_interop.py");
     let mut child = tokio::process::Command::new(python)
         .arg(&script)
         .arg(subcommand)

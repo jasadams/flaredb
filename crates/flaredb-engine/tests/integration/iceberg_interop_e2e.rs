@@ -30,7 +30,7 @@
 //!    `flaredb.declared_schema` property (UInt64 from decimal(20,0), second and
 //!    millisecond timestamps from microseconds, Date64 from date, Utf8View from
 //!    string). It must return the declared input rows, and mapping those rows
-//!    through [`rust_olap::iceberg_schema`] must give the stored rows.
+//!    through [`flaredb_engine::iceberg_schema`] must give the stored rows.
 //! 2. `ATTACH ICEBERG CATALOG` restores the declared types for a table FlareDB
 //!    wrote (the scan provider applies the recorded declared schema) and returns
 //!    the stored Iceberg types for a foreign table.
@@ -93,25 +93,27 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
+use flaredb_engine::file_load::{LoadProgress, LoadRegistries, load_file, load_files};
+use flaredb_engine::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
+use flaredb_engine::iceberg_schema::{
+    cast_batch_to_schema, normalize_arrow_schema_for_iceberg, normalize_scalar_types_for_iceberg,
+};
+use flaredb_engine::iceberg_sink::{
+    IcebergSink, IcebergSinkConfig, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
+};
+use flaredb_engine::ingestion::flush::{
+    SealIndexConfig, SealInput, seal_segment, streaming_segment_id,
+};
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::publish::SealedPublication;
+use flaredb_engine::table_provider::FlareTable;
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::manager::Admission;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use iceberg::{Catalog, CatalogBuilder};
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
-use rust_olap::file_load::{LoadProgress, LoadRegistries, load_file, load_files};
-use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
-use rust_olap::iceberg_schema::{
-    cast_batch_to_schema, normalize_arrow_schema_for_iceberg, normalize_scalar_types_for_iceberg,
-};
-use rust_olap::iceberg_sink::{
-    IcebergSink, IcebergSinkConfig, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
-};
-use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::publish::SealedPublication;
-use rust_olap::table_provider::FlareTable;
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::manager::Admission;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 use crate::common::iceberg_rest_stack;
 
@@ -1048,7 +1050,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
     let nested = nested_batch();
     let parquet = data_dir.path().join("nested.parquet");
     write_parquet(&parquet, &nested);
-    let load_catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(
+    let load_catalog = Arc::new(RwLock::new(flaredb_engine::catalog::Catalog::new(
         data_dir.path(),
     )));
     let loaded = load_file(
@@ -1157,9 +1159,9 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
 struct UpsertWriter {
     sink: Arc<IcebergSink>,
     data_dir: std::path::PathBuf,
-    catalog: Arc<RwLock<rust_olap::catalog::Catalog>>,
-    bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
-    pk: rust_olap::upsert::PkIndexRegistry,
+    catalog: Arc<RwLock<flaredb_engine::catalog::Catalog>>,
+    bitmaps: flaredb_engine::bitmap_registry::BitmapRegistry,
+    pk: flaredb_engine::upsert::PkIndexRegistry,
     provider: Arc<LiveTable>,
     schema: SchemaRef,
     segments: [Arc<MutableSegment>; 2],
@@ -1168,7 +1170,7 @@ struct UpsertWriter {
 
 /// A committed, not yet published, seal.
 struct Committed {
-    meta: rust_olap::catalog::SegmentMetadata,
+    meta: flaredb_engine::catalog::SegmentMetadata,
     partition: usize,
 }
 
@@ -1268,8 +1270,8 @@ impl UpsertWriter {
     /// [`Self::load`] with the load's memory counted in `pool`; also returns how
     /// many pieces of a split file were reported.
     async fn load_within(&self, path: &Path, pool: Arc<dyn MemoryPool>) -> (usize, usize, usize) {
-        let providers = rust_olap::ingestion::live_table::new_live_table_registry();
-        rust_olap::ingestion::live_table::register_live_table(
+        let providers = flaredb_engine::ingestion::live_table::new_live_table_registry();
+        flaredb_engine::ingestion::live_table::register_live_table(
             &providers,
             UPSERT_TABLE,
             Arc::clone(&self.provider),
@@ -1287,7 +1289,7 @@ impl UpsertWriter {
                 bitmaps: Arc::clone(&self.bitmaps),
                 providers,
                 memory_pool: pool,
-                index_queue: rust_olap::indexer::IndexQueue::default(),
+                index_queue: flaredb_engine::indexer::IndexQueue::default(),
                 streams: None,
             },
             |progress| match progress {
@@ -1303,7 +1305,7 @@ impl UpsertWriter {
     /// The table's rows as `FlareDB` answers them.
     async fn rows(&self, stack: &IcebergRestStack) -> Vec<Vec<String>> {
         let ctx = SessionContext::new();
-        rust_olap::register_s3_object_store(&ctx, &stack.object_store)
+        flaredb_engine::register_s3_object_store(&ctx, &stack.object_store)
             .expect("register the warehouse");
         ctx.register_table(
             UPSERT_TABLE,
@@ -1452,7 +1454,7 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
         Arc::clone(&commit_step) as _,
         NAMESPACE,
     ));
-    let catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(
+    let catalog = Arc::new(RwLock::new(flaredb_engine::catalog::Catalog::new(
         data_dir.path(),
     )));
     sink.create_table(

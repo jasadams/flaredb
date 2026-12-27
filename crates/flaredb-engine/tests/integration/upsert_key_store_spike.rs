@@ -125,9 +125,9 @@ use std::time::{Duration, Instant};
 
 use fjall::config::PinningPolicy;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
+use flaredb_engine::upsert::manager::{RecordLocation, SegmentRef, hash_pk_bytes};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rust_olap::upsert::manager::{RecordLocation, SegmentRef, hash_pk_bytes};
 
 /// fjall's resolved version, from `Cargo.lock` (lsm-tree 3.1.10 underneath).
 /// Asserted against the lock file at run time so a recorded result cannot

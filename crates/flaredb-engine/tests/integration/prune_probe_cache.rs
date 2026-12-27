@@ -37,15 +37,15 @@ use tempfile::TempDir;
 
 use crate::common;
 
-use rust_olap::catalog::{BloomFilterColumnConfig, Catalog};
-use rust_olap::index_cache::{
+use flaredb_engine::catalog::{BloomFilterColumnConfig, Catalog};
+use flaredb_engine::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
+use flaredb_engine::ingestion::flush::SealIndexConfig;
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
 
 /// Budget large enough that nothing is evicted: the retention assertion in
 /// the Fix B test relies on the second plan finding the index resident.
@@ -157,17 +157,17 @@ impl Harness {
                     inverted_index_columns: Some(&inverted_cols),
                     range_index_columns: None,
                 },
-                rust_olap::iceberg_sink::SegmentWriteConfig {
+                flaredb_engine::iceberg_sink::SegmentWriteConfig {
                     bloom_filter_columns: Some(&bloom_cfgs),
                     ..Default::default()
                 },
             )
             .await;
 
-            let recorded = rust_olap::index_state::recorded_sidecar(
+            let recorded = flaredb_engine::index_state::recorded_sidecar(
                 &data_dir.join("tables").join("t").join(&meta.id),
                 &meta.indexes,
-                rust_olap::index_state::SidecarKind::Inverted,
+                flaredb_engine::index_state::SidecarKind::Inverted,
                 None,
             )
             .expect("the seal records its inverted index");
@@ -251,9 +251,12 @@ fn build_session(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -440,5 +443,5 @@ async fn plan_to_segment_count(h: &Harness, sql: &str) -> usize {
         .create_physical_plan()
         .await
         .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"));
-    rust_olap::query_path::extract_query_path(&plan).total_segments
+    flaredb_engine::query_path::extract_query_path(&plan).total_segments
 }

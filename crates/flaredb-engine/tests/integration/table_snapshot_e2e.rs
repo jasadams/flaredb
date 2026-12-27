@@ -11,11 +11,11 @@ use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use flaredb_engine::bitmap_registry::{invalidate_rows, new_bitmap_registry, register_bitmap};
+use flaredb_engine::catalog::{Catalog, SegmentMetadata};
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 use roaring::RoaringBitmap;
-use rust_olap::bitmap_registry::{invalidate_rows, new_bitmap_registry, register_bitmap};
-use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))

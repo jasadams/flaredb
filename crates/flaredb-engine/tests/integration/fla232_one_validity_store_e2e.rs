@@ -12,17 +12,17 @@ use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use rust_olap::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
-use rust_olap::catalog::Catalog;
-use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
-use rust_olap::file_load::{LoadRegistries, load_file};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::table_provider::FlareTable;
-use rust_olap::upsert::{PkIndexRegistry, UpsertConfig, UpsertMode};
+use flaredb_engine::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::committed_recovery::{RecoveryTargets, recover_committed_tables};
+use flaredb_engine::file_load::{LoadRegistries, load_file};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::ingestion::live_table::{LiveTable, register_live_table};
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::query_exec::MutableSegmentsRegistry;
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::table_provider::FlareTable;
+use flaredb_engine::upsert::{PkIndexRegistry, UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
 use common::{SealSpec, seal_with};
@@ -60,18 +60,18 @@ struct Server {
     bitmaps: BitmapRegistry,
     pk: PkIndexRegistry,
     ctx: datafusion::prelude::SessionContext,
-    providers: rust_olap::ingestion::live_table::LiveTableRegistry,
+    providers: flaredb_engine::ingestion::live_table::LiveTableRegistry,
 }
 
 async fn start(data_dir: &Path) -> Server {
     let sink = common::local_warehouse_sink(data_dir).await;
     let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     let bitmaps = new_bitmap_registry();
-    let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
-    let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
-    let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
-    let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
-    rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+    let pk = flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap();
+    let star_tree = flaredb_engine::index_cache::StarTreeIndexCache::new(1 << 20);
+    let inverted = flaredb_engine::index_cache::InvertedIndexCache::new(1 << 20);
+    let bloom = flaredb_engine::index_cache::BloomFilterCache::new(1 << 20);
+    flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
         .await
         .unwrap();
     let failures = recover_committed_tables(
@@ -113,7 +113,7 @@ async fn start(data_dir: &Path) -> Server {
 async fn managed(
     ctx: &datafusion::prelude::SessionContext,
     sql: &str,
-) -> (Vec<String>, rust_olap::query_path::QueryPathInfo) {
+) -> (Vec<String>, flaredb_engine::query_path::QueryPathInfo) {
     let plan = ctx
         .sql(sql)
         .await
@@ -174,7 +174,7 @@ fn live_session(
     mutable: &Arc<MutableSegment>,
 ) -> (
     datafusion::prelude::SessionContext,
-    rust_olap::ingestion::live_table::LiveTableRegistry,
+    flaredb_engine::ingestion::live_table::LiveTableRegistry,
 ) {
     let list = Arc::new(RwLock::new(vec![Arc::clone(mutable)]));
     let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(std::collections::HashMap::from(
@@ -259,7 +259,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
             &catalog,
             "accounts",
             &schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 upsert: Some(upsert()),
                 ..Default::default()
             },
@@ -299,8 +299,9 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     // empty mutable tier, before the load.
     let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
     let (live, providers) = live_session(&server, &mutable);
-    let live_provider = rust_olap::ingestion::live_table::get_live_table(&providers, "accounts")
-        .expect("the live provider is registered");
+    let live_provider =
+        flaredb_engine::ingestion::live_table::get_live_table(&providers, "accounts")
+            .expect("the live provider is registered");
 
     // `.load` overwrites keys 1 and 4 and holds key 5 twice: the later row wins.
     let source = tmp.path().join("accounts.csv");
@@ -316,7 +317,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
             bitmaps: Arc::clone(&server.bitmaps),
             providers,
             memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
-            index_queue: rust_olap::indexer::IndexQueue::default(),
+            index_queue: flaredb_engine::indexer::IndexQueue::default(),
             streams: None,
         },
     )
@@ -343,7 +344,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
         .clone();
     let mut invalidations = std::collections::HashMap::new();
     invalidations.insert(second.clone(), std::iter::once(0u32).collect());
-    rust_olap::bitmap_registry::invalidate_rows(&server.bitmaps, "accounts", &invalidations)
+    flaredb_engine::bitmap_registry::invalidate_rows(&server.bitmaps, "accounts", &invalidations)
         .unwrap();
     // The ingestion writer publishes the appended row and the sealed-row
     // invalidation as one snapshot.
@@ -403,7 +404,7 @@ async fn queries_racing_a_load_on_an_idle_upsert_table_see_one_version_of_each_k
             &catalog,
             "accounts",
             &schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 upsert: Some(upsert()),
                 ..Default::default()
             },
@@ -417,7 +418,7 @@ async fn queries_racing_a_load_on_an_idle_upsert_table_see_one_version_of_each_k
         bitmaps: Arc::clone(&server.bitmaps),
         providers: Arc::clone(&server.providers),
         memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
-        index_queue: rust_olap::indexer::IndexQueue::default(),
+        index_queue: flaredb_engine::indexer::IndexQueue::default(),
         streams: None,
     };
     let source = tmp.path().join("accounts.csv");

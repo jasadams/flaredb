@@ -16,18 +16,18 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::collect;
-use rust_olap::bitmap_registry::new_bitmap_registry;
-use rust_olap::iceberg_attach::attach_iceberg_catalog_from_handle;
-use rust_olap::iceberg_startree::build::artifact_key;
-use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
-use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::session::{SessionParts, build_session};
-use rust_olap::star_tree::builder::StarTreeBuilder;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
+use flaredb_engine::bitmap_registry::new_bitmap_registry;
+use flaredb_engine::iceberg_attach::attach_iceberg_catalog_from_handle;
+use flaredb_engine::iceberg_startree::build::artifact_key;
+use flaredb_engine::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
+use flaredb_engine::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::session::{SessionParts, build_session};
+use flaredb_engine::star_tree::builder::StarTreeBuilder;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
 use tempfile::TempDir;
 
 fn schema() -> SchemaRef {
@@ -70,7 +70,7 @@ async fn a_foreign_self_join_reads_one_snapshot_while_another_commit_lands() {
         &catalog,
         "events",
         &schema(),
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create foreign table");
@@ -151,10 +151,10 @@ async fn a_foreign_self_join_reads_one_snapshot_while_another_commit_lands() {
 /// A session whose optimizer knows the foreign star-tree registry and whose
 /// extension planner can resolve its segments — the production wiring.
 fn star_tree_session(
-    catalog: &Arc<std::sync::RwLock<rust_olap::catalog::Catalog>>,
+    catalog: &Arc<std::sync::RwLock<flaredb_engine::catalog::Catalog>>,
     data_dir: &std::path::Path,
-    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
+    sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
+    bitmaps: flaredb_engine::bitmap_registry::BitmapRegistry,
     registry: Arc<IcebergStarTreeRegistry>,
 ) -> datafusion::prelude::SessionContext {
     let inverted = Arc::new(InvertedIndexCache::new(16 * 1024 * 1024));
@@ -202,7 +202,7 @@ async fn an_empty_foreign_table_is_pinned_at_resolution() {
         &catalog,
         "empty_events",
         &schema(),
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create empty table");
@@ -273,7 +273,7 @@ async fn a_ready_foreign_star_tree_serves_the_pinned_snapshot_from_the_index() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -366,7 +366,7 @@ async fn an_indexed_aggregate_and_a_raw_scan_share_the_pinned_snapshot() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -481,7 +481,7 @@ async fn an_artifact_for_an_older_snapshot_does_not_rewrite() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -572,7 +572,7 @@ async fn a_ready_foreign_star_tree_serves_an_average() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -701,7 +701,7 @@ fn star_tree_config() -> StarTreeConfig {
 }
 
 async fn upload_foreign_artifact(
-    s3: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    s3: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
     key: &str,
     config: &StarTreeConfig,
     batches: &[RecordBatch],
@@ -716,11 +716,11 @@ async fn upload_foreign_artifact(
         config,
         tmp.path(),
         &std::env::temp_dir(),
-        &rust_olap::star_tree::memory::BuildMemory::unbounded(),
+        &flaredb_engine::star_tree::memory::BuildMemory::unbounded(),
     )
     .expect("build artifact index");
     let bytes = std::fs::read(tmp.path()).expect("read artifact");
-    rust_olap::object_storage::put_object_bytes(s3, key, bytes)
+    flaredb_engine::object_storage::put_object_bytes(s3, key, bytes)
         .await
         .expect("upload artifact");
     Arc::from(format!("s3://{}/{}", s3.bucket, key).as_str())
@@ -728,7 +728,7 @@ async fn upload_foreign_artifact(
 
 async fn publish_ready_foreign_artifact(
     registry: &Arc<IcebergStarTreeRegistry>,
-    s3: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    s3: &Arc<flaredb_engine::object_storage::ObjectStorageConfig>,
     catalog: &str,
     namespace: String,
     table: &str,
@@ -820,7 +820,7 @@ async fn the_artifact_chosen_by_the_rewrite_is_the_one_planned() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -924,7 +924,7 @@ async fn a_ready_artifact_for_an_unregistered_catalog_does_not_rewrite() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
@@ -1005,7 +1005,7 @@ async fn rebuilding_the_same_snapshot_serves_the_new_config_artifact() {
         &catalog,
         "events",
         &events,
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");

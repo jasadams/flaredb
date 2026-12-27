@@ -10,11 +10,11 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
-use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadRegistries, load_file};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::file_load::{LoadRegistries, load_file};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -434,7 +434,7 @@ async fn a_large_parquet_file_is_read_in_file_order() {
 }
 
 async fn assert_read_in_order(path: &Path, rows: i64) {
-    let (_, batches) = rust_olap::segment::read_source_batches(path, None)
+    let (_, batches) = flaredb_engine::segment::read_source_batches(path, None)
         .await
         .unwrap();
     let ids: Vec<i64> = batches

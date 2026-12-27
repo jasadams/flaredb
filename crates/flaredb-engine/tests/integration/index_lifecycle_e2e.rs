@@ -27,8 +27,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::index_state::{IndexRecord, IndexState, SidecarKind};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::index_state::{IndexRecord, IndexState, SidecarKind};
 
 /// The sidecar path `indexes.json` records for `kind` in a sealed segment.
 ///
@@ -41,14 +41,14 @@ fn recorded_sidecar(
     let record = IndexRecord::read(segment_dir)
         .expect("read the segment index record")
         .expect("the segment records its indexes");
-    rust_olap::index_state::recorded_sidecar(segment_dir, &record.indexes, kind, column)
+    flaredb_engine::index_state::recorded_sidecar(segment_dir, &record.indexes, kind, column)
         .expect("the segment records this index kind")
 }
-use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use flaredb_engine::ingestion::flush::SealIndexConfig;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::table_provider::FlareTable;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -149,7 +149,7 @@ async fn load_csv_segment_with(
             star_tree,
             ..Default::default()
         },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
     )
     .await;
     let segment_id = metadata.id.clone();
@@ -193,11 +193,11 @@ async fn indexed_population_sum_plan(
     datafusion::prelude::SessionContext,
     Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) {
-    use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
-    use rust_olap::query_path::{QueryPath, extract_query_path};
-    use rust_olap::schema_provider::OlapSchema;
-    use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-    use rust_olap::star_tree::planner::StarTreePlanner;
+    use flaredb_engine::index_cache::{BloomFilterCache, InvertedIndexCache};
+    use flaredb_engine::query_path::{QueryPath, extract_query_path};
+    use flaredb_engine::schema_provider::OlapSchema;
+    use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+    use flaredb_engine::star_tree::planner::StarTreePlanner;
     let inverted = Arc::new(InvertedIndexCache::new(1024 * 1024));
     let bloom = Arc::new(BloomFilterCache::new(1024 * 1024));
     let schema = OlapSchema::new(
@@ -208,14 +208,14 @@ async fn indexed_population_sum_plan(
     );
     let planner_sink = common::planner_sink(&data_dir);
     let planner = StarTreePlanner::new(Arc::clone(catalog));
-    let parts = rust_olap::session::SessionParts::new(
+    let parts = flaredb_engine::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
         Arc::clone(&planner_sink),
     );
-    let context = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let context = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     context
         .catalog("datafusion")
         .unwrap()
@@ -663,7 +663,7 @@ async fn catalog_segment_index_metadata_persists_across_restart() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
-        let generation = rust_olap::index_state::fresh_generation();
+        let generation = flaredb_engine::index_state::fresh_generation();
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -712,7 +712,7 @@ async fn catalog_clear_segment_index_resets_fields() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
-        let generation = rust_olap::index_state::fresh_generation();
+        let generation = flaredb_engine::index_state::fresh_generation();
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -940,7 +940,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
-        let generation = rust_olap::index_state::fresh_generation();
+        let generation = flaredb_engine::index_state::fresh_generation();
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -1045,7 +1045,7 @@ async fn inverted_index_prunes_segments_during_query() {
             inverted_index_columns: Some(&inv_cols),
             ..Default::default()
         },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
     )
     .await;
     let (_schema2, meta2) = common::seal_test_segment(
@@ -1058,7 +1058,7 @@ async fn inverted_index_prunes_segments_during_query() {
             inverted_index_columns: Some(&inv_cols),
             ..Default::default()
         },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
     )
     .await;
 
@@ -1154,7 +1154,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
             inverted_index_columns: Some(&inv_cols),
             ..Default::default()
         },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
     )
     .await;
 
@@ -1220,7 +1220,7 @@ async fn query_works_without_inverted_index() {
         &csv,
         None,
         SealIndexConfig::default(),
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
     )
     .await;
 
@@ -1296,7 +1296,7 @@ async fn flush_with_inverted_index_then_query() {
         inverted_index_columns: Some(&inv_cols),
         ..Default::default()
     };
-    let write_config = rust_olap::iceberg_sink::SegmentWriteConfig::default();
+    let write_config = flaredb_engine::iceberg_sink::SegmentWriteConfig::default();
 
     // Seal segment 1 (JP cities).
     let meta1 = common::seal_with(

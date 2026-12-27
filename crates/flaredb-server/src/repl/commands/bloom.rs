@@ -2,8 +2,8 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
-use rust_olap::catalog::Catalog;
-use rust_olap::iceberg_sink::IcebergSink;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::iceberg_sink::IcebergSink;
 
 pub async fn handle_bloom(
     catalog: &Arc<RwLock<Catalog>>,
@@ -64,9 +64,9 @@ async fn handle_bloom_set(
         bail!("no columns specified");
     }
 
-    let configs: Vec<rust_olap::catalog::BloomFilterColumnConfig> = columns
+    let configs: Vec<flaredb_engine::catalog::BloomFilterColumnConfig> = columns
         .iter()
-        .map(|column| rust_olap::catalog::BloomFilterColumnConfig {
+        .map(|column| flaredb_engine::catalog::BloomFilterColumnConfig {
             column: column.clone(),
             fpp: 0.01,
             ndv: None,

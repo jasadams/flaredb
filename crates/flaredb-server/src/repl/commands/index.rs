@@ -3,11 +3,11 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 
-use rust_olap::catalog::{Catalog, SegmentMetadata, TableMetadata};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::index_state::SidecarKind;
-use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::star_tree::StarTreeConfig;
+use flaredb_engine::catalog::{Catalog, SegmentMetadata, TableMetadata};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::index_state::SidecarKind;
+use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use flaredb_engine::star_tree::StarTreeConfig;
 pub async fn handle_index(
     catalog: &Arc<RwLock<Catalog>>,
     sink: &IcebergSink,
@@ -210,10 +210,10 @@ pub(super) fn configured_index_hash(
             .transpose()?,
         SidecarKind::Inverted => table
             .inverted_index_columns()
-            .map(rust_olap::catalog::compute_inverted_index_hash),
+            .map(flaredb_engine::catalog::compute_inverted_index_hash),
         SidecarKind::Range => table
             .range_index_columns()
-            .map(rust_olap::catalog::compute_range_index_hash),
+            .map(flaredb_engine::catalog::compute_range_index_hash),
     })
 }
 
@@ -365,9 +365,9 @@ pub fn handle_index_list(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use rust_olap::file_load::{LoadRegistries, load_file_reporting};
-    use rust_olap::iceberg_sink::IcebergSink;
-    use rust_olap::table_settings::TableSettings;
+    use flaredb_engine::file_load::{LoadRegistries, load_file_reporting};
+    use flaredb_engine::iceberg_sink::IcebergSink;
+    use flaredb_engine::table_settings::TableSettings;
 
     use super::*;
 

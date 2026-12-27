@@ -19,7 +19,7 @@ use std::time::Duration;
 use common::{SealSpec, local_warehouse_sink, new_harness_catalog, seal_with};
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use rust_olap::iceberg_sink::IcebergSink;
+use flaredb_engine::iceberg_sink::IcebergSink;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -36,7 +36,7 @@ struct Warehouse {
     _tmp: TempDir,
     dir: PathBuf,
     sink: Arc<IcebergSink>,
-    catalog: Arc<RwLock<rust_olap::catalog::Catalog>>,
+    catalog: Arc<RwLock<flaredb_engine::catalog::Catalog>>,
 }
 
 impl Warehouse {
@@ -76,7 +76,7 @@ impl Warehouse {
         max_segment_bytes: Option<u64>,
         upsert: bool,
     ) {
-        let mut ingestion = rust_olap::ingestion::config::IngestionConfig::new(
+        let mut ingestion = flaredb_engine::ingestion::config::IngestionConfig::new(
             brokers.to_owned(),
             topic.to_owned(),
             table.to_owned(),
@@ -90,9 +90,9 @@ impl Warehouse {
                 &self.catalog,
                 table,
                 &schema(),
-                rust_olap::table_settings::TableSettings {
-                    upsert: upsert.then(|| rust_olap::upsert::UpsertConfig {
-                        mode: rust_olap::upsert::UpsertMode::Full,
+                flaredb_engine::table_settings::TableSettings {
+                    upsert: upsert.then(|| flaredb_engine::upsert::UpsertConfig {
+                        mode: flaredb_engine::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
                     }),
@@ -110,7 +110,7 @@ impl Warehouse {
                 &self.catalog,
                 table,
                 &schema(),
-                rust_olap::table_settings::TableSettings::default(),
+                flaredb_engine::table_settings::TableSettings::default(),
             )
             .await
             .unwrap();
@@ -124,9 +124,9 @@ impl Warehouse {
                 &self.catalog,
                 table,
                 &schema(),
-                rust_olap::table_settings::TableSettings {
-                    upsert: Some(rust_olap::upsert::UpsertConfig {
-                        mode: rust_olap::upsert::UpsertMode::Full,
+                flaredb_engine::table_settings::TableSettings {
+                    upsert: Some(flaredb_engine::upsert::UpsertConfig {
+                        mode: flaredb_engine::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
                     }),
@@ -176,17 +176,17 @@ impl Warehouse {
         rows: RecordBatch,
     ) {
         self.sink
-            .commit_segment(rust_olap::iceberg_sink::SegmentCommit {
+            .commit_segment(flaredb_engine::iceberg_sink::SegmentCommit {
                 table,
                 arrow_schema: &rows.schema(),
                 batches: std::slice::from_ref(&rows),
                 segment_id: &format!("{table}__p{partition}__o{offset}"),
-                watermark: &rust_olap::iceberg_sink::OffsetWatermark::new(
+                watermark: &flaredb_engine::iceberg_sink::OffsetWatermark::new(
                     topic,
                     vec![(partition, offset)],
                 ),
                 schema_id: 0,
-                write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+                write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
             })
             .await
             .unwrap();
@@ -542,7 +542,7 @@ async fn startup_removes_temporary_query_files_a_killed_server_left() {
     let warehouse = Warehouse::new().await;
     warehouse.create_table("t").await;
     let (tmp, dir) = warehouse.close();
-    let query_tmp = dir.join(rust_olap::query_tmp::QUERY_TMP_DIR);
+    let query_tmp = dir.join(flaredb_engine::query_tmp::QUERY_TMP_DIR);
     let folders = || -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = std::fs::read_dir(&query_tmp)
             .unwrap()
@@ -623,14 +623,14 @@ async fn startup_deletes_local_state_left_by_a_drop_that_crashed_before_the_loca
     let table_dir = tables(&warehouse.dir).join("events");
 
     // A whole DROP: the table leaves memory and Iceberg, and its directory goes.
-    let registries = rust_olap::storage_drop::DropRegistries {
-        bitmaps: &rust_olap::bitmap_registry::new_bitmap_registry(),
-        pk_index: &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
+    let registries = flaredb_engine::storage_drop::DropRegistries {
+        bitmaps: &flaredb_engine::bitmap_registry::new_bitmap_registry(),
+        pk_index: &flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
         table_providers: &Default::default(),
         mutable_segments: &Default::default(),
         health: &Default::default(),
     };
-    rust_olap::storage_drop::drop_table(
+    flaredb_engine::storage_drop::drop_table(
         Arc::clone(&warehouse.catalog),
         warehouse.dir.clone(),
         "events".to_owned(),
@@ -719,13 +719,13 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     writer.write(&batch(&[1, 2])).unwrap();
     writer.close().unwrap();
     assert_eq!(
-        rust_olap::file_load::load_file(
+        flaredb_engine::file_load::load_file(
             &warehouse.catalog,
             &warehouse.dir,
             &parquet,
             "events",
             &warehouse.sink,
-            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+            &flaredb_engine::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap(),
@@ -740,7 +740,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
             table.table_uuid().to_owned(),
         )
     };
-    let record = rust_olap::index_state::IndexRecord::read(&table_dir.join(&segment_id))
+    let record = flaredb_engine::index_state::IndexRecord::read(&table_dir.join(&segment_id))
         .unwrap()
         .expect("the inverted index wrote a record");
     assert_eq!(
@@ -753,14 +753,14 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     // UUID while the old generation's local directory is still there.
     let backup = warehouse.dir.parent().unwrap().join("old-generation");
     copy_dir(&table_dir, &backup);
-    let registries = rust_olap::storage_drop::DropRegistries {
-        bitmaps: &rust_olap::bitmap_registry::new_bitmap_registry(),
-        pk_index: &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
+    let registries = flaredb_engine::storage_drop::DropRegistries {
+        bitmaps: &flaredb_engine::bitmap_registry::new_bitmap_registry(),
+        pk_index: &flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
         table_providers: &Default::default(),
         mutable_segments: &Default::default(),
         health: &Default::default(),
     };
-    rust_olap::storage_drop::drop_table(
+    flaredb_engine::storage_drop::drop_table(
         Arc::clone(&warehouse.catalog),
         warehouse.dir.clone(),
         "events".to_owned(),
@@ -775,7 +775,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
         .create_iceberg_table(
             "events",
             &schema(),
-            &rust_olap::table_settings::TableSettings::default(),
+            &flaredb_engine::table_settings::TableSettings::default(),
             "replacement-native-uuid",
         )
         .await
@@ -1188,7 +1188,7 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
     let warehouse = Warehouse::new().await;
-    let mut ingestion = rust_olap::ingestion::config::IngestionConfig::new(
+    let mut ingestion = flaredb_engine::ingestion::config::IngestionConfig::new(
         "127.0.0.1:1".to_owned(),
         "topic".to_owned(),
         "unsupported".to_owned(),
@@ -1201,7 +1201,7 @@ async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
             &warehouse.catalog,
             "unsupported",
             &Schema::new(vec![Field::new("payload", DataType::Binary, true)]),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 ingestion: Some(ingestion),
                 ..Default::default()
             },
@@ -1379,14 +1379,14 @@ async fn startup_rebuilds_a_missing_range_index_and_leaves_a_current_one_alone()
             &warehouse.catalog,
             "events",
             &schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 range_columns: Some(columns.clone()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let with_range = rust_olap::ingestion::flush::SealIndexConfig {
+    let with_range = flaredb_engine::ingestion::flush::SealIndexConfig {
         range_index_columns: Some(&columns),
         ..Default::default()
     };
@@ -1410,7 +1410,7 @@ async fn startup_rebuilds_a_missing_range_index_and_leaves_a_current_one_alone()
             .indexes(with_range),
     )
     .await;
-    let segment_dir = |segment: &rust_olap::catalog::SegmentMetadata| {
+    let segment_dir = |segment: &flaredb_engine::catalog::SegmentMetadata| {
         tables(&warehouse.dir).join("events").join(&segment.id)
     };
     assert!(range_files(&segment_dir(&cleared)).is_empty());
@@ -1975,7 +1975,7 @@ async fn ingest_refusals_name_the_cause_and_change_nothing() {
             &warehouse.catalog,
             "unsupported",
             &Schema::new(vec![Field::new("id", DataType::Binary, true)]),
-            rust_olap::table_settings::TableSettings::default(),
+            flaredb_engine::table_settings::TableSettings::default(),
         )
         .await
         .unwrap();
@@ -2151,7 +2151,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
     assert_eq!(field("column_cache_bytes"), limit / 5);
     assert_eq!(
         field("upsert_key_bytes"),
-        rust_olap::upsert::key_store::default_budget_bytes(limit)
+        flaredb_engine::upsert::key_store::default_budget_bytes(limit)
     );
 
     terminal.send_line("SELECT 41 + 1 AS answer;").unwrap();
@@ -2297,7 +2297,7 @@ async fn server_with_unsealed_updates_of(
         Field::new("v", DataType::Int64, true),
     ]));
     let warehouse = Warehouse::new().await;
-    let ingestion = rust_olap::ingestion::config::IngestionConfig::new(
+    let ingestion = flaredb_engine::ingestion::config::IngestionConfig::new(
         broker.brokers().to_owned(),
         "valued".to_owned(),
         "events".to_owned(),
@@ -2309,9 +2309,9 @@ async fn server_with_unsealed_updates_of(
             &warehouse.catalog,
             "events",
             &schema,
-            rust_olap::table_settings::TableSettings {
-                upsert: Some(rust_olap::upsert::UpsertConfig {
-                    mode: rust_olap::upsert::UpsertMode::Full,
+            flaredb_engine::table_settings::TableSettings {
+                upsert: Some(flaredb_engine::upsert::UpsertConfig {
+                    mode: flaredb_engine::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
                 }),

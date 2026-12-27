@@ -20,6 +20,7 @@ use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use flaredb_engine::table_provider::FlareTable;
 use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Struct};
 use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -29,7 +30,6 @@ use iceberg::writer::file_writer::location_generator::{
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter as _, IcebergWriterBuilder as _};
-use rust_olap::table_provider::FlareTable;
 
 /// Ten rows each of 1.0, 2.0 and NaN, in one saved segment.
 fn rows() -> String {
@@ -92,7 +92,7 @@ async fn a_limit_after_a_float_filter_returns_that_many_matching_rows() {
     writer.close().unwrap();
 
     let ctx = SessionContext::new_with_config(
-        rust_olap::default_session_config().with_target_partitions(1),
+        flaredb_engine::default_session_config().with_target_partitions(1),
     );
     ctx.register_parquet("t", path.to_str().unwrap(), ParquetReadOptions::default())
         .await
@@ -399,12 +399,12 @@ fn saved_session(
                     .metadata()
                     .file_metadata()
                     .num_rows();
-            let metadata = rust_olap::catalog::SegmentMetadata {
+            let metadata = flaredb_engine::catalog::SegmentMetadata {
                 id: format!("s{index}"),
                 row_count: usize::try_from(rows).expect("rows"),
                 size_bytes: std::fs::metadata(path).expect("size").len(),
                 parquet_location: path.to_str().expect("path").to_owned(),
-                indexes: rust_olap::index_state::SegmentIndexes::default(),
+                indexes: flaredb_engine::index_state::SegmentIndexes::default(),
             };
             Arc::new(sealed_parquet_segment(
                 directory.join(&metadata.id),
@@ -474,7 +474,7 @@ async fn a_float_filter_answers_the_same_before_and_after_saving() {
             directory.path(),
             &float_schema(),
             &files,
-            rust_olap::default_session_config(),
+            flaredb_engine::default_session_config(),
         );
         assert_answers(&ctx, "t", expected, what).await;
     }
@@ -487,8 +487,8 @@ async fn a_float_filter_answers_the_same_before_and_after_saving() {
 async fn a_float_filter_on_an_indexed_or_upsert_table_answers_as_in_memory() {
     let expected = in_memory_answers(&ALL_GROUPS).await;
     let columns = || vec!["d".to_owned(), "f".to_owned()];
-    let upsert = rust_olap::upsert::UpsertConfig {
-        mode: rust_olap::upsert::UpsertMode::Full,
+    let upsert = flaredb_engine::upsert::UpsertConfig {
+        mode: flaredb_engine::upsert::UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
     };
@@ -610,8 +610,8 @@ async fn a_float_filter_on_an_attached_iceberg_table_answers_as_in_memory() {
             .expect("commit");
     }
 
-    let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
-    rust_olap::iceberg_attach::attach_iceberg_catalog_from_handle(&ctx, "lake", catalog)
+    let ctx = SessionContext::new_with_config(flaredb_engine::default_session_config());
+    flaredb_engine::iceberg_attach::attach_iceberg_catalog_from_handle(&ctx, "lake", catalog)
         .await
         .expect("attach");
     for name in names {
@@ -720,7 +720,7 @@ async fn a_top_n_reads_a_row_group_whose_nan_sorts_first() {
         .expect("batch");
         let file = directory.path().join("top.parquet");
         write_parquet(&file, &batch, row_groups_of_two());
-        let config = rust_olap::default_session_config()
+        let config = flaredb_engine::default_session_config()
             .with_target_partitions(1)
             .with_batch_size(2);
         let ctx = saved_session(directory.path(), &schema, &[file], config);
@@ -771,7 +771,7 @@ async fn files_and_row_groups_without_nan_are_still_skipped() {
             directory.path(),
             &schema,
             files,
-            rust_olap::default_session_config(),
+            flaredb_engine::default_session_config(),
         )
     };
 
@@ -835,7 +835,7 @@ async fn a_filter_no_nan_passes_skips_data_holding_nan() {
             directory.path(),
             &schema,
             std::slice::from_ref(file),
-            rust_olap::default_session_config(),
+            flaredb_engine::default_session_config(),
         )
     };
 
@@ -929,7 +929,7 @@ async fn casts_and_ors_skip_data_no_nan_of_which_passes() {
                 directory.path(),
                 &schema,
                 std::slice::from_ref(file),
-                rust_olap::default_session_config(),
+                flaredb_engine::default_session_config(),
             );
             assert_eq!(ids(&ctx, &sql).await, expected, "{predicate} {file:?}");
             let Some(skipped) = skipped else {

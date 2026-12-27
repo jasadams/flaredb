@@ -3,9 +3,9 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
-use rust_olap::catalog::Catalog;
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::indexer::{BackgroundIndexer, TableIndexInfo, collect_inverted_index_jobs};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::indexer::{BackgroundIndexer, TableIndexInfo, collect_inverted_index_jobs};
 
 pub async fn handle_inverted(
     catalog: &Arc<RwLock<Catalog>>,

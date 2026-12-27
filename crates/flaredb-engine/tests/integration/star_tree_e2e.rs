@@ -23,11 +23,11 @@ use tempfile::TempDir;
 
 use crate::common;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -59,15 +59,15 @@ fn test_star_tree_config() -> StarTreeConfig {
 /// Set up a DataFusion SessionContext with the star-tree optimizer wired in,
 /// backed by a real catalog and real Parquet segments on disk.
 fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
     let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache, None);
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
@@ -76,9 +76,12 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -242,7 +245,7 @@ async fn query_uses_star_tree_after_index_build() {
         common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
 
         // The helper records the generation it built.
-        let recorded = rust_olap::index_state::IndexRecord::read(&seg_dir)
+        let recorded = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
             .unwrap()
             .expect("the build records its generation")
             .indexes
@@ -352,7 +355,7 @@ async fn missing_index_file_falls_back_to_parquet() {
     common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
     // Delete the recorded index file — simulating corruption or manual deletion.
-    let recorded = rust_olap::index_state::IndexRecord::read(&seg1_dir)
+    let recorded = flaredb_engine::index_state::IndexRecord::read(&seg1_dir)
         .unwrap()
         .expect("the build records its generation")
         .indexes
@@ -498,7 +501,7 @@ async fn drop_config_falls_back_to_parquet_scan() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = None).unwrap();
     }
-    let recorded = rust_olap::index_state::IndexRecord::read(&seg1_dir)
+    let recorded = flaredb_engine::index_state::IndexRecord::read(&seg1_dir)
         .unwrap()
         .expect("the build records its generation")
         .indexes
@@ -673,7 +676,7 @@ async fn hll_query_through_star_tree() {
     }
 
     let ctx = create_session(&catalog, &data_dir);
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    ctx.register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
 
     // Total distinct cities: Tokyo, New York, Berlin, Chicago, Osaka, Munich, LA = 7
     let results = ctx
@@ -960,7 +963,7 @@ async fn assert_matches_scan(
         cat.create_table_with_settings(
             "events",
             &table.base_schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 star_tree: None,
                 ..table.settings().clone()
             },
@@ -1233,7 +1236,7 @@ async fn hll_partial_index_coverage() {
     common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
     let ctx = create_session(&catalog, &data_dir);
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    ctx.register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
 
     // Total: 7 cities across both segments.
     let results = ctx
@@ -1801,7 +1804,7 @@ async fn load_csv_segment_with_transforms(
     data_dir: &Path,
     csv_path: &Path,
     table_name: &str,
-    transforms: &[rust_olap::ingestion::transform::TransformConfig],
+    transforms: &[flaredb_engine::ingestion::transform::TransformConfig],
 ) -> String {
     let (full_schema, metadata) = common::seal_test_segment(
         &*common::local_warehouse_sink(data_dir).await,
@@ -1858,7 +1861,7 @@ async fn load_csv_segment_with_transforms(
 ///   segment — returns sum of ALL rows.
 #[tokio::test]
 async fn fla87_ungrouped_range_predicate_uses_finest_transform() {
-    use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
+    use flaredb_engine::ingestion::transform::{TransformConfig, TransformFunction};
 
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
@@ -1936,10 +1939,10 @@ event_time,event_type,value
     // Query WITHOUT star-tree (baseline, Parquet scan).
     // Create a session without the optimizer rule to force Parquet scan.
     let scan_ctx = {
-        let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
             64 * 1024 * 1024,
         ));
         let olap_schema = OlapSchema::new(Arc::clone(&catalog), inverted_cache, bloom_cache, None);

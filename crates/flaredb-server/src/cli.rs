@@ -307,10 +307,10 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<MemoryBudg
 /// validated by the same derivation every table's setting goes through.
 pub fn resolve_kafka_read_ahead(
     value: &str,
-) -> Result<rust_olap::ingestion::read_ahead::KafkaReadAhead> {
+) -> Result<flaredb_engine::ingestion::read_ahead::KafkaReadAhead> {
     let bytes = parse_memory_size(value)
         .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))?;
-    rust_olap::ingestion::read_ahead::KafkaReadAhead::new(bytes)
+    flaredb_engine::ingestion::read_ahead::KafkaReadAhead::new(bytes)
         .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))
 }
 
@@ -343,7 +343,7 @@ pub fn footer_cache_bytes(memory_limit: usize) -> usize {
 /// explicit limit may not exceed the shared memory limit.
 pub fn resolve_upsert_key_memory(value: Option<&str>, memory_limit: usize) -> Result<usize> {
     let Some(value) = value else {
-        return Ok(rust_olap::upsert::key_store::default_budget_bytes(
+        return Ok(flaredb_engine::upsert::key_store::default_budget_bytes(
             memory_limit,
         ));
     };
@@ -375,7 +375,7 @@ mod tests {
         let default = resolve(&["flaredb"]).unwrap();
         assert_eq!(
             default.bytes(),
-            rust_olap::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES
+            flaredb_engine::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES
         );
         let one_mib = resolve(&["flaredb", "--kafka-read-ahead", "1M"]).unwrap();
         assert_eq!(one_mib.bytes(), 1024 * 1024);

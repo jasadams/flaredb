@@ -16,18 +16,18 @@ use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
 use datafusion::physical_plan::{ExecutionPlan, filter::FilterExec};
 use datafusion::prelude::*;
-use object_store::{ObjectStoreExt as _, path::Path as ObjectPath};
-use rust_olap::bitmap_registry::{self, BitmapRegistry};
-use rust_olap::bloom_filter::BloomFilterSet;
-use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
-use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
-use rust_olap::index_cache::{
+use flaredb_engine::bitmap_registry::{self, BitmapRegistry};
+use flaredb_engine::bloom_filter::BloomFilterSet;
+use flaredb_engine::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use flaredb_engine::iceberg_sink::{IcebergSink, SegmentWriteConfig};
+use flaredb_engine::index_cache::{
     BloomFilterCache, CacheableIndex, InvertedIndexCache, StarTreeIndexCache,
 };
-use rust_olap::ingestion::{live_table::LiveTable, mutable_segment::MutableSegment};
-use rust_olap::object_storage::{self, ObjectStorageConfig};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::ingestion::{live_table::LiveTable, mutable_segment::MutableSegment};
+use flaredb_engine::object_storage::{self, ObjectStorageConfig};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::table_provider::FlareTable;
+use object_store::{ObjectStoreExt as _, path::Path as ObjectPath};
 use tempfile::TempDir;
 
 const TENANT: &str = "tenant-193";
@@ -230,7 +230,7 @@ impl Fixture {
             olap = olap.with_object_store_config(config.clone());
         }
         let ctx = SessionContext::new_with_config(
-            rust_olap::default_session_config().with_extension(Arc::clone(&sink)),
+            flaredb_engine::default_session_config().with_extension(Arc::clone(&sink)),
         );
         ctx.catalog("datafusion")
             .unwrap()

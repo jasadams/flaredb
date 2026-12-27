@@ -22,10 +22,10 @@ use tempfile::TempDir;
 
 use crate::common;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::index_cache::{InvertedIndexCache, StarTreeIndexCache};
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 
 /// 64 MB budget — large enough that nothing is evicted during the test.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -62,20 +62,20 @@ async fn setup_indexed_catalog() -> (
         "cities",
         &csv_path,
         None,
-        rust_olap::ingestion::flush::SealIndexConfig {
+        flaredb_engine::ingestion::flush::SealIndexConfig {
             inverted_index_columns: Some(&inverted),
             ..Default::default()
         },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
     )
     .await;
 
     // Confirm the recorded inverted index exists so the cache has something to load.
     assert!(
-        rust_olap::index_state::recorded_sidecar(
+        flaredb_engine::index_state::recorded_sidecar(
             &data_dir.join("tables").join("cities").join(&seg_meta.id),
             &seg_meta.indexes,
-            rust_olap::index_state::SidecarKind::Inverted,
+            flaredb_engine::index_state::SidecarKind::Inverted,
             None,
         )
         .expect("the seal records its inverted index")
@@ -145,10 +145,11 @@ fn build_provider(
 /// Run an equality-filtered query through a registered `LiveTable`
 /// and return the total matching row count.
 async fn run_equality_query(provider: Arc<LiveTable>) -> usize {
-    let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
+    let ctx = SessionContext::new_with_config(flaredb_engine::default_session_config());
     ctx.register_table(
         "cities",
-        Arc::new(rust_olap::table_provider::FlareTable::live(provider)) as Arc<dyn TableProvider>,
+        Arc::new(flaredb_engine::table_provider::FlareTable::live(provider))
+            as Arc<dyn TableProvider>,
     )
     .expect("register table");
 
@@ -264,11 +265,11 @@ async fn union_results_identical_with_and_without_cache() {
     let (catalog_a, schema_a, _tmp_a) = setup_indexed_catalog().await;
     let cache = Arc::new(InvertedIndexCache::new(CACHE_BUDGET));
     let provider_a = build_provider(&catalog_a, &schema_a, Some(cache));
-    let ctx_a = SessionContext::new_with_config(rust_olap::default_session_config());
+    let ctx_a = SessionContext::new_with_config(flaredb_engine::default_session_config());
     ctx_a
         .register_table(
             "cities",
-            Arc::new(rust_olap::table_provider::FlareTable::live(provider_a))
+            Arc::new(flaredb_engine::table_provider::FlareTable::live(provider_a))
                 as Arc<dyn TableProvider>,
         )
         .expect("register a");
@@ -291,11 +292,11 @@ async fn union_results_identical_with_and_without_cache() {
     // Without cache wired in.
     let (catalog_b, schema_b, _tmp_b) = setup_indexed_catalog().await;
     let provider_b = build_provider(&catalog_b, &schema_b, None);
-    let ctx_b = SessionContext::new_with_config(rust_olap::default_session_config());
+    let ctx_b = SessionContext::new_with_config(flaredb_engine::default_session_config());
     ctx_b
         .register_table(
             "cities",
-            Arc::new(rust_olap::table_provider::FlareTable::live(provider_b)),
+            Arc::new(flaredb_engine::table_provider::FlareTable::live(provider_b)),
         )
         .expect("register b");
     let total_b: i64 = {

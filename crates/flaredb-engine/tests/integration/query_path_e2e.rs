@@ -12,11 +12,11 @@ use std::sync::Arc;
 use crate::common;
 use datafusion::arrow::datatypes::{DataType as ArrowType, Field as ArrowField};
 use datafusion::physical_plan::displayable;
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
-use common::*;
 use common::fla264::*;
+use common::*;
 
 // ---------------------------------------------------------------------------
 // Tests: queries that MUST use the star-tree index
@@ -46,8 +46,8 @@ async fn index_total_sum() {
 /// correct results, until the index has been rebuilt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_format_index_is_scanned_until_rebuilt() {
-    use rust_olap::index_state::SidecarKind;
-    use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+    use flaredb_engine::index_state::SidecarKind;
+    use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 
     let h = build_indexed_harness().await;
     let sql = "SELECT country, SUM(duration_ms) FROM t GROUP BY country ORDER BY country";
@@ -106,7 +106,7 @@ async fn an_old_format_index_is_scanned_until_rebuilt() {
 /// no values, which reads as "no rows"; it must not be used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_format_inverted_index_is_not_read() {
-    use rust_olap::index_state::SidecarKind;
+    use flaredb_engine::index_state::SidecarKind;
 
     let h = OptimizationTestHarness::builder()
         .table("t", "id,flag\n1,true\n2,false\n3,true\n")
@@ -634,19 +634,22 @@ async fn index_not_eq_with_range_predicate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn segment_query_populates_query_stats_for_http_include_stats() {
-    use rust_olap::query_exec::QUERY_STATS;
+    use flaredb_engine::query_exec::QUERY_STATS;
 
     let h = build_indexed_harness().await;
 
     let sql = "SELECT country, SUM(duration_ms) FROM t GROUP BY country";
     let stats = QUERY_STATS
-        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-            // Through the harness so the executed plan is also plan-guarded
-            // (FLA-201); unmanaged, this is the same plain `SessionContext`
-            // path the test previously drove by hand.
-            let _batches = h.execute_sql(sql).await;
-            QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
-        })
+        .scope(
+            flaredb_engine::query_exec::QueryStatsSlot::default(),
+            async {
+                // Through the harness so the executed plan is also plan-guarded
+                // (FLA-201); unmanaged, this is the same plain `SessionContext`
+                // path the test previously drove by hand.
+                let _batches = h.execute_sql(sql).await;
+                QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
+            },
+        )
         .await;
 
     let qs = stats.expect("QUERY_STATS should be populated for segment queries");
@@ -2163,7 +2166,7 @@ async fn fla106_all_aggregates_exact_across_mixed_paths_with_mutable() {
 
     let h = build_fla106_harness_with_mutable().await;
     h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        .register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
 
     let window = "event_time >= '2026-06-01 09:00:00.500'";
     let sql = format!(
@@ -2226,7 +2229,7 @@ async fn fla106_grouped_hll_matches_exact_across_mixed_paths() {
 
     let h = build_fla106_harness_with_mutable().await;
     h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        .register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
 
     let window = "event_time >= '2026-06-01 09:00:00.500'";
     let hll_sql = format!(
@@ -2474,12 +2477,12 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         .ctx
         .state()
         .config()
-        .get_extension::<rust_olap::iceberg_sink::IcebergSink>()
+        .get_extension::<flaredb_engine::iceberg_sink::IcebergSink>()
         .expect("the harness session carries the writer's sink");
     let metadata = common::seal_with(
         &sink,
         common::SealSpec::new(&data_dir, "events", schema, captured.to_vec(), 0, offset).indexes(
-            rust_olap::ingestion::flush::SealIndexConfig {
+            flaredb_engine::ingestion::flush::SealIndexConfig {
                 star_tree: config.as_ref(),
                 ..Default::default()
             },
@@ -2612,7 +2615,7 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
         .segments()[0]
         .id
         .clone();
-    rust_olap::bitmap_registry::register_bitmap(
+    flaredb_engine::bitmap_registry::register_bitmap(
         &h.bitmaps,
         "events",
         &id,
@@ -2673,7 +2676,7 @@ async fn fla189_managed_derived_hour_index_and_hot_full_schema() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use rust_olap::star_tree::builder::StarTreeBuilder;
+    use flaredb_engine::star_tree::builder::StarTreeBuilder;
     let source = fla191_raw_batch();
     let mut columns = source.columns().to_vec();
     columns[4] = Arc::new(Int64Array::from(vec![None::<i64>, None]));
@@ -2743,7 +2746,7 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
     let index = StarTreeBuilder::build(std::slice::from_ref(&grouped), &config).unwrap();
     let result = common::star_tree_counts(
         &index,
-        &[rust_olap::star_tree::query::DimensionPredicate {
+        &[flaredb_engine::star_tree::query::DimensionPredicate {
             dimension: "device".to_owned(),
             value: "mobile".to_owned(),
         }],
@@ -2762,7 +2765,7 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
 async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
     use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int8Array, NullArray, StringArray};
     use datafusion::arrow::datatypes::{Field, Int8Type, Schema};
-    use rust_olap::star_tree::builder::StarTreeBuilder;
+    use flaredb_engine::star_tree::builder::StarTreeBuilder;
     let dictionary = DictionaryArray::<Int8Type>::try_new(
         Int8Array::from(vec![0_i8, 1_i8]),
         Arc::new(StringArray::from(vec![Some("a"), None])),
@@ -2897,7 +2900,7 @@ fn fla189_fixture_file_hashes(h: &OptimizationTestHarness) -> Vec<(String, Optio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla189_controlled_same_fixture_raw_index_ab() {
-    use rust_olap::query_exec::{QUERY_STATS, QueryStatsSlot};
+    use flaredb_engine::query_exec::{QUERY_STATS, QueryStatsSlot};
     let h = fla189_harness(FLA189_HOT, false).await;
     let config = h
         .catalog
@@ -3542,7 +3545,7 @@ async fn upsert_validity_bitmap_applies_to_in_and_or_scans() {
         .id
         .clone();
     // Row 0 (`/a`, 10) is superseded: only row 1 stays valid.
-    rust_olap::bitmap_registry::register_bitmap(
+    flaredb_engine::bitmap_registry::register_bitmap(
         &h.bitmaps,
         "t",
         &segment_id,
@@ -4048,7 +4051,7 @@ async fn fla264_uint64_sums_past_i64_max() {
 /// Iceberg keeps `UInt64` as `Decimal128(20, 0)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla264_a_background_build_indexes_a_uint64_metric() {
-    use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+    use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 
     let (h, _a) = fla264_harness(Fla264Index::FirstOnly, &[]).await;
     let config = fla264_config();
@@ -4075,7 +4078,7 @@ async fn fla264_a_background_build_indexes_a_uint64_metric() {
 /// as during a background build: every segment is scanned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla264_grouped_aggregates_before_the_index_is_built_succeed() {
-    use rust_olap::index_state::SidecarKind;
+    use flaredb_engine::index_state::SidecarKind;
 
     let (unbuilt, _a) = fla264_harness(Fla264Index::All, &[]).await;
     let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
@@ -4115,8 +4118,8 @@ async fn fla264_grouped_aggregates_before_the_index_is_built_succeed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla264_grouped_aggregates_on_an_upsert_table_succeed() {
     let source = tempfile::TempDir::new().unwrap();
-    let upsert = rust_olap::upsert::UpsertConfig {
-        mode: rust_olap::upsert::UpsertMode::Full,
+    let upsert = flaredb_engine::upsert::UpsertConfig {
+        mode: flaredb_engine::upsert::UpsertMode::Full,
         primary_key_columns: vec!["d".to_owned()],
         comparison_column: None,
     };
@@ -4173,8 +4176,8 @@ async fn fla264_a_subquery_that_computes_or_renames_a_column_is_not_served_by_th
         .table("t", "")
         .source_file(fla264_parquet(source.path(), rows))
         .extra_segment(&fla264_csv(replacement))
-        .upsert(rust_olap::upsert::UpsertConfig {
-            mode: rust_olap::upsert::UpsertMode::Full,
+        .upsert(flaredb_engine::upsert::UpsertConfig {
+            mode: flaredb_engine::upsert::UpsertMode::Full,
             primary_key_columns: vec!["d".to_owned()],
             comparison_column: None,
         })
@@ -4218,8 +4221,8 @@ mod own_table_filtered_count {
     use datafusion::arrow::array::{BooleanArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{Schema, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
-    use rust_olap::catalog::BloomFilterColumnConfig;
-    use rust_olap::index_state::SidecarKind;
+    use flaredb_engine::catalog::BloomFilterColumnConfig;
+    use flaredb_engine::index_state::SidecarKind;
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -4389,9 +4392,9 @@ mod own_table_filtered_count {
             &catalog,
             "u",
             &schema(),
-            rust_olap::table_settings::TableSettings {
-                upsert: Some(rust_olap::upsert::UpsertConfig {
-                    mode: rust_olap::upsert::UpsertMode::Full,
+            flaredb_engine::table_settings::TableSettings {
+                upsert: Some(flaredb_engine::upsert::UpsertConfig {
+                    mode: flaredb_engine::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["n".to_owned()],
                     comparison_column: None,
                 }),
@@ -4410,7 +4413,7 @@ mod own_table_filtered_count {
         let meta = common::seal_with(
             &sink,
             common::SealSpec::new(&data_dir, "u", schema(), vec![batch(&rows)], 0, 10).indexes(
-                rust_olap::ingestion::flush::SealIndexConfig {
+                flaredb_engine::ingestion::flush::SealIndexConfig {
                     inverted_index_columns: Some(&inverted),
                     ..Default::default()
                 },
@@ -4422,8 +4425,8 @@ mod own_table_filtered_count {
             .expect("catalog write")
             .add_segment("u", meta.clone())
             .expect("add segment");
-        let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
-        rust_olap::bitmap_registry::register_bitmap(&bitmaps, "u", &meta.id, (0..4).collect())
+        let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
+        flaredb_engine::bitmap_registry::register_bitmap(&bitmaps, "u", &meta.id, (0..4).collect())
             .expect("all rows valid");
         let (ctx, _, _) = common::create_test_session_with_bitmaps(
             &catalog, &data_dir, None, None, None, sink, bitmaps,

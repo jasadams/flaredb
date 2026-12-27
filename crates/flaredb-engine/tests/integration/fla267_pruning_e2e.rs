@@ -7,11 +7,11 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use rust_olap::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
-use rust_olap::index_catalog::ManifestIndexCatalog;
-use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment_query::{
+use flaredb_engine::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
+use flaredb_engine::index_catalog::ManifestIndexCatalog;
+use flaredb_engine::ingestion::flush::SealIndexConfig;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, InPredicate, RangePredicate,
 };
 use tempfile::TempDir;
@@ -164,8 +164,8 @@ async fn a_conjunct_no_index_understands_leaves_the_others_pruning() {
     let sql = "SELECT COUNT(*) FROM t WHERE city = 'c' AND length(city) = 2";
     let plan = h.plan_unrecorded(sql).await;
     assert_ne!(
-        rust_olap::query_path::extract_query_path(&plan).path,
-        rust_olap::query_path::QueryPath::InvertedCount
+        flaredb_engine::query_path::extract_query_path(&plan).path,
+        flaredb_engine::query_path::QueryPath::InvertedCount
     );
     assert_eq!(run(&h, sql).await.1, ["0"]);
 }
@@ -215,9 +215,9 @@ async fn a_count_over_an_in_list_is_read_off_the_indexes() {
         ] {
             let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
             let plan = h.plan_unrecorded(&sql).await;
-            let path = rust_olap::query_path::extract_query_path(&plan).path;
+            let path = flaredb_engine::query_path::extract_query_path(&plan).path;
             assert_eq!(
-                path == rust_olap::query_path::QueryPath::InvertedCount,
+                path == flaredb_engine::query_path::QueryPath::InvertedCount,
                 read_off_indexes,
                 "{sql} streaming={streaming}: {path:?}"
             );
@@ -244,8 +244,8 @@ async fn a_count_over_an_in_list_on_a_range_indexed_column_keeps_the_in() {
             let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
             let plan = h.plan_unrecorded(&sql).await;
             assert_ne!(
-                rust_olap::query_path::extract_query_path(&plan).path,
-                rust_olap::query_path::QueryPath::InvertedCount,
+                flaredb_engine::query_path::extract_query_path(&plan).path,
+                flaredb_engine::query_path::QueryPath::InvertedCount,
                 "{sql}"
             );
             assert_eq!(run(&h, &sql).await.1, ["2"], "{sql}");

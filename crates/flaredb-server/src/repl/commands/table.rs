@@ -4,13 +4,13 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
-use rust_olap::bitmap_registry::BitmapRegistry;
-use rust_olap::catalog::{Catalog, FieldDef, SegmentMetadata};
-use rust_olap::health::unavailable_tables;
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::ingestion::live_table::LiveTableRegistry;
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::{PkIndexRegistry, UpsertConfig};
+use flaredb_engine::bitmap_registry::BitmapRegistry;
+use flaredb_engine::catalog::{Catalog, FieldDef, SegmentMetadata};
+use flaredb_engine::health::unavailable_tables;
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::ingestion::live_table::LiveTableRegistry;
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::{PkIndexRegistry, UpsertConfig};
 
 use super::describe::{format_size, published_contents, saved_data_bytes};
 
@@ -18,7 +18,7 @@ pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
     providers: &LiveTableRegistry,
     bitmaps: &BitmapRegistry,
-    recovery: &rust_olap::health::RecoveryRegistry,
+    recovery: &flaredb_engine::health::RecoveryRegistry,
 ) -> Result<()> {
     let lines = table_lines(catalog, providers, bitmaps, recovery)?;
     if lines.is_empty() {
@@ -43,7 +43,7 @@ fn table_lines(
     catalog: &Arc<RwLock<Catalog>>,
     providers: &LiveTableRegistry,
     bitmaps: &BitmapRegistry,
-    recovery: &rust_olap::health::RecoveryRegistry,
+    recovery: &flaredb_engine::health::RecoveryRegistry,
 ) -> Result<Vec<String>> {
     // Owned copies, so the catalog lock is not held while snapshots are read.
     let mut tables: BTreeMap<String, Vec<SegmentMetadata>> = {
@@ -106,12 +106,12 @@ pub async fn handle_drop(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     table_name: &str,
-    decoded_column_cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
-    sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
-    recovery: &rust_olap::health::RecoveryRegistry,
-    registries: rust_olap::storage_drop::DropRegistries<'_>,
+    decoded_column_cache: Option<&flaredb_engine::column_cache::DecodedColumnCache>,
+    sink: &Arc<flaredb_engine::iceberg_sink::IcebergSink>,
+    recovery: &flaredb_engine::health::RecoveryRegistry,
+    registries: flaredb_engine::storage_drop::DropRegistries<'_>,
 ) -> Result<()> {
-    let dropped = rust_olap::storage_drop::drop_table(
+    let dropped = flaredb_engine::storage_drop::drop_table(
         Arc::clone(catalog),
         data_dir.to_owned(),
         table_name.to_owned(),
@@ -130,7 +130,7 @@ pub async fn handle_drop(
             // outcome is unknown: the name is no longer served, so its cache
             // entries and recovery mark must not outlive it either.
             if let Some(step) =
-                error.downcast_ref::<rust_olap::storage_drop::DropAfterDurableStep>()
+                error.downcast_ref::<flaredb_engine::storage_drop::DropAfterDurableStep>()
             {
                 cleanup_dropped_table(decoded_column_cache, recovery, table_name, &step.locations)?;
             }
@@ -143,8 +143,8 @@ pub async fn handle_drop(
 /// and its recovery mark. The name may be created again, and nothing recorded
 /// about the dropped table applies to the new one.
 fn cleanup_dropped_table(
-    cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
-    recovery: &rust_olap::health::RecoveryRegistry,
+    cache: Option<&flaredb_engine::column_cache::DecodedColumnCache>,
+    recovery: &flaredb_engine::health::RecoveryRegistry,
     table_name: &str,
     locations: &[String],
 ) -> Result<()> {
@@ -153,13 +153,13 @@ fn cleanup_dropped_table(
             cache.invalidate_location(location);
         }
     }
-    rust_olap::health::remove(recovery, table_name)
+    flaredb_engine::health::remove(recovery, table_name)
 }
 
 pub async fn handle_create(
     catalog: &Arc<RwLock<Catalog>>,
-    sink: &rust_olap::iceberg_sink::IcebergSink,
-    pk_index: &rust_olap::upsert::PkIndexRegistry,
+    sink: &flaredb_engine::iceberg_sink::IcebergSink,
+    pk_index: &flaredb_engine::upsert::PkIndexRegistry,
     args: &str,
 ) -> Result<()> {
     let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
@@ -278,15 +278,15 @@ mod drop_tests {
     use crate::test_support::FaultCatalog;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use futures::StreamExt as _;
-    use rust_olap::catalog::Catalog;
-    use rust_olap::iceberg_sink::IcebergSink;
-    use rust_olap::ingestion::live_table::{
+    use flaredb_engine::catalog::Catalog;
+    use flaredb_engine::iceberg_sink::IcebergSink;
+    use flaredb_engine::ingestion::live_table::{
         LiveTable, get_live_table, new_live_table_registry, register_live_table,
     };
-    use rust_olap::query_exec::MutableSegmentsRegistry;
-    use rust_olap::storage_drop::DropRegistries;
-    use rust_olap::table_provider::FlareTable;
+    use flaredb_engine::query_exec::MutableSegmentsRegistry;
+    use flaredb_engine::storage_drop::DropRegistries;
+    use flaredb_engine::table_provider::FlareTable;
+    use futures::StreamExt as _;
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]))
@@ -294,18 +294,18 @@ mod drop_tests {
 
     /// Empty per-table registries for tests that do not exercise the release.
     struct TestRegistries {
-        bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
-        pk_index: rust_olap::upsert::PkIndexRegistry,
-        table_providers: rust_olap::ingestion::live_table::LiveTableRegistry,
+        bitmaps: flaredb_engine::bitmap_registry::BitmapRegistry,
+        pk_index: flaredb_engine::upsert::PkIndexRegistry,
+        table_providers: flaredb_engine::ingestion::live_table::LiveTableRegistry,
         mutable_segments: MutableSegmentsRegistry,
-        health: rust_olap::health::HealthRegistry,
+        health: flaredb_engine::health::HealthRegistry,
     }
 
     impl TestRegistries {
         fn new() -> Self {
             Self {
-                bitmaps: rust_olap::bitmap_registry::new_bitmap_registry(),
-                pk_index: rust_olap::upsert::new_temporary_pk_index_registry()
+                bitmaps: flaredb_engine::bitmap_registry::new_bitmap_registry(),
+                pk_index: flaredb_engine::upsert::new_temporary_pk_index_registry()
                     .expect("temporary key store"),
                 table_providers: new_live_table_registry(),
                 mutable_segments: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -329,7 +329,7 @@ mod drop_tests {
     async fn fixture(root: &Path) -> Result<(Arc<RwLock<Catalog>>, Arc<IcebergSink>)> {
         let catalog = Arc::new(RwLock::new(Catalog::new(root)));
         let sink = Arc::new(
-            rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
                 root, None, "flaredb", None,
             )
             .await?,
@@ -351,7 +351,7 @@ mod drop_tests {
             "t",
             None,
             sink,
-            &rust_olap::health::new_recovery_registry(),
+            &flaredb_engine::health::new_recovery_registry(),
             registries,
         )
         .await
@@ -365,13 +365,13 @@ mod drop_tests {
         let (catalog, sink) = fixture(root.path()).await?;
         let csv = root.path().join("rows.csv");
         std::fs::write(&csv, "id\n7\n8\n")?;
-        let loaded = rust_olap::file_load::load_file(
+        let loaded = flaredb_engine::file_load::load_file(
             &catalog,
             root.path(),
             &csv,
             "t",
             &sink,
-            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+            &flaredb_engine::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await?;
         assert_eq!(loaded, 2);
@@ -398,9 +398,10 @@ mod drop_tests {
 
         // The restart: nothing in memory; Iceberg alone decides what exists.
         let restarted = Arc::new(RwLock::new(Catalog::new(root.path())));
-        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&restarted, &sink)
-            .await?
-            .failures;
+        let failures =
+            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&restarted, &sink)
+                .await?
+                .failures;
         assert!(failures.is_empty(), "{failures:?}");
         assert!(
             restarted.read().unwrap().get_table("t").is_none(),
@@ -442,11 +443,11 @@ mod drop_tests {
         let root = tempfile::tempdir()?;
         let (catalog, sink) = fixture(root.path()).await?;
         let upsert = UpsertConfig {
-            mode: rust_olap::upsert::UpsertMode::Full,
+            mode: flaredb_engine::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
         };
-        let registries = rust_olap::file_load::LoadRegistries::temporary()?;
+        let registries = flaredb_engine::file_load::LoadRegistries::temporary()?;
         registries.pk_index.create_table_index("u", &upsert)?;
         sink.create_table(
             &catalog,
@@ -461,11 +462,18 @@ mod drop_tests {
         for (name, content) in [("a.csv", "id\n1\n2\n3\n"), ("b.csv", "id\n2\n3\n4\n")] {
             let csv = root.path().join(name);
             std::fs::write(&csv, content)?;
-            rust_olap::file_load::load_file(&catalog, root.path(), &csv, "u", &sink, &registries)
-                .await?;
+            flaredb_engine::file_load::load_file(
+                &catalog,
+                root.path(),
+                &csv,
+                "u",
+                &sink,
+                &registries,
+            )
+            .await?;
         }
 
-        let recovery = rust_olap::health::RecoveryRegistry::default();
+        let recovery = flaredb_engine::health::RecoveryRegistry::default();
         let lines = table_lines(
             &catalog,
             &registries.providers,
@@ -485,7 +493,7 @@ mod drop_tests {
         );
 
         // A table that could not be rebuilt is not shown as an empty one.
-        rust_olap::health::mark_unavailable(&recovery, "t", "a data file is missing")?;
+        flaredb_engine::health::mark_unavailable(&recovery, "t", "a data file is missing")?;
         let lines = table_lines(
             &catalog,
             &registries.providers,
@@ -495,7 +503,7 @@ mod drop_tests {
         assert_eq!(lines[0], "  t  (unavailable: a data file is missing)");
 
         // A table whose definition could not be read is still listed.
-        rust_olap::health::mark_unavailable(&recovery, "v", "bad metadata")?;
+        flaredb_engine::health::mark_unavailable(&recovery, "v", "bad metadata")?;
         let lines = table_lines(
             &catalog,
             &registries.providers,
@@ -513,24 +521,24 @@ mod drop_tests {
         let root = tempfile::tempdir()?;
         let (catalog, sink) = fixture(root.path()).await?;
 
-        let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
-        rust_olap::bitmap_registry::register_bitmap(
+        let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
+        flaredb_engine::bitmap_registry::register_bitmap(
             &bitmaps,
             "t",
             "segment",
             roaring::RoaringBitmap::new(),
         )?;
-        let pk_index = rust_olap::upsert::new_temporary_pk_index_registry()?;
+        let pk_index = flaredb_engine::upsert::new_temporary_pk_index_registry()?;
         // `first` stays: only the dropped table's keyspace may go.
         let upsert = UpsertConfig {
-            mode: rust_olap::upsert::UpsertMode::Full,
+            mode: flaredb_engine::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
         };
         pk_index.create_table_index("first", &upsert)?;
         pk_index.insert(
             "t",
-            rust_olap::upsert::manager::PartitionUpsertManager::new(
+            flaredb_engine::upsert::manager::PartitionUpsertManager::new(
                 pk_index.store(),
                 vec!["id".to_owned()],
             )?,
@@ -544,7 +552,7 @@ mod drop_tests {
         let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
             std::collections::HashMap::from([("t".to_owned(), mutable_segments)]),
         ));
-        let health_entry = || rust_olap::health::TableHealth {
+        let health_entry = || flaredb_engine::health::TableHealth {
             status: "consuming".to_owned(),
             last_flush_at: None,
             flush_count: 0,
@@ -552,7 +560,7 @@ mod drop_tests {
             partition: None,
             error: None,
         };
-        let health: rust_olap::health::HealthRegistry =
+        let health: flaredb_engine::health::HealthRegistry =
             Arc::new(RwLock::new(std::collections::HashMap::from([
                 ("t".to_owned(), health_entry()),
                 ("t:p0".to_owned(), health_entry()),
@@ -574,7 +582,7 @@ mod drop_tests {
         .await?;
 
         assert!(
-            rust_olap::bitmap_registry::get_bitmap(&bitmaps, "t", "segment").is_none(),
+            flaredb_engine::bitmap_registry::get_bitmap(&bitmaps, "t", "segment").is_none(),
             "validity bitmaps must not outlive the table"
         );
         assert!(
@@ -613,9 +621,16 @@ mod drop_tests {
         let csv = root.path().join("rows.csv");
         std::fs::write(&csv, "id\n7\n")?;
         let registries =
-            rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store");
+            flaredb_engine::file_load::LoadRegistries::temporary().expect("temporary key store");
         let load = || {
-            rust_olap::file_load::load_file(&catalog, root.path(), &csv, "t", &sink, &registries)
+            flaredb_engine::file_load::load_file(
+                &catalog,
+                root.path(),
+                &csv,
+                "t",
+                &sink,
+                &registries,
+            )
         };
 
         drop_t(&catalog, root.path(), &sink, TestRegistries::new().view()).await?;
@@ -656,13 +671,13 @@ mod drop_tests {
                 ),
             )?;
             assert_eq!(
-                rust_olap::file_load::load_file(
+                flaredb_engine::file_load::load_file(
                     &catalog,
                     root.path(),
                     &csv,
                     "t",
                     &sink,
-                    &rust_olap::file_load::LoadRegistries::temporary()
+                    &flaredb_engine::file_load::LoadRegistries::temporary()
                         .expect("temporary key store"),
                 )
                 .await?,
@@ -701,10 +716,10 @@ mod drop_tests {
             .context("datafusion catalog")?
             .register_schema(
                 "public",
-                Arc::new(rust_olap::schema_provider::OlapSchema::new(
+                Arc::new(flaredb_engine::schema_provider::OlapSchema::new(
                     Arc::clone(&catalog),
-                    Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
-                    Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+                    Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
+                    Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(0)),
                     None,
                 )),
             )?;
@@ -778,13 +793,14 @@ mod drop_tests {
         let csv = root.path().join("rows.csv");
         std::fs::write(&csv, "id\n7\n8\n")?;
         assert_eq!(
-            rust_olap::file_load::load_file(
+            flaredb_engine::file_load::load_file(
                 &catalog,
                 root.path(),
                 &csv,
                 "t",
                 &sink,
-                &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+                &flaredb_engine::file_load::LoadRegistries::temporary()
+                    .expect("temporary key store"),
             )
             .await?,
             2
@@ -800,10 +816,12 @@ mod drop_tests {
             catalog.add_segment("t", segment.clone())?;
         }
 
-        let cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(1 << 20));
+        let cache = Arc::new(flaredb_engine::column_cache::DecodedColumnCache::new(
+            1 << 20,
+        ));
         let table_dir = root.path().join("tables").join("t");
         let parquet = Arc::new(
-            rust_olap::parquet_segment::ParquetSegment::new(
+            flaredb_engine::parquet_segment::ParquetSegment::new(
                 table_dir.join(&segment.id),
                 canonical,
                 schema(),
@@ -827,8 +845,12 @@ mod drop_tests {
             "the native scan warmed the decoded cache"
         );
 
-        let recovery = rust_olap::health::new_recovery_registry();
-        rust_olap::health::mark(&recovery, "t", rust_olap::health::RecoveryStatus::Ready)?;
+        let recovery = flaredb_engine::health::new_recovery_registry();
+        flaredb_engine::health::mark(
+            &recovery,
+            "t",
+            flaredb_engine::health::RecoveryStatus::Ready,
+        )?;
         // A read-only table directory makes the local delete fail after the
         // Iceberg drop has already happened.
         let restore = RestorePermissions(table_dir.clone());
@@ -860,7 +882,7 @@ mod drop_tests {
                 .await?
         );
         assert_eq!(
-            rust_olap::health::status_nonblocking(&recovery, "t"),
+            flaredb_engine::health::status_nonblocking(&recovery, "t"),
             None,
             "the dropped table's recovery mark is cleared after a failed local delete"
         );
@@ -996,7 +1018,7 @@ mod help_tests {
         upsert
             .validate(&Arc::new(datafusion::arrow::datatypes::Schema::new(fields)))
             .expect("a valid upsert config");
-        rust_olap::catalog::data_type_from_string("List(item:Utf8:true)")
+        flaredb_engine::catalog::data_type_from_string("List(item:Utf8:true)")
             .expect("the List form the help shows");
     }
 

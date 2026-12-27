@@ -59,17 +59,17 @@ use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
 
-use rust_olap::iceberg_attach::{
+use flaredb_engine::iceberg_attach::{
     attach_iceberg_catalog_with_registry, parse_attach_iceberg_catalog,
 };
-use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
-use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
-use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::object_storage::ObjectStorageConfig;
-use rust_olap::query_exec::QUERY_STATS;
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
+use flaredb_engine::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
+use flaredb_engine::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
+use flaredb_engine::index_cache::StarTreeIndexCache;
+use flaredb_engine::object_storage::ObjectStorageConfig;
+use flaredb_engine::query_exec::QUERY_STATS;
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
 
 use crate::common::iceberg_rest_stack;
 
@@ -157,12 +157,16 @@ async fn startree_serves_foreign_iceberg_aggregation() {
 
     // ── Runtime assertion: the star-tree actually RAN. ───────────────────────
     let (stats, batches) = QUERY_STATS
-        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-            let df = engine.ctx.sql(sql).await.expect("sql");
-            let batches = df.collect().await.expect("collect");
-            let stats = QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
-            (stats, batches)
-        })
+        .scope(
+            flaredb_engine::query_exec::QueryStatsSlot::default(),
+            async {
+                let df = engine.ctx.sql(sql).await.expect("sql");
+                let batches = df.collect().await.expect("collect");
+                let stats =
+                    QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
+                (stats, batches)
+            },
+        )
         .await;
     let qs = stats.expect("QUERY_STATS populated for a star-tree query");
     assert_eq!(
@@ -471,9 +475,9 @@ struct Engine {
 
 impl Engine {
     fn build(env: &IcebergTestEnv) -> Self {
-        let catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(Path::new(
-            tempfile::tempdir().expect("tmp").path(),
-        ))));
+        let catalog = Arc::new(RwLock::new(flaredb_engine::catalog::Catalog::new(
+            Path::new(tempfile::tempdir().expect("tmp").path()),
+        )));
         let registry = Arc::new(IcebergStarTreeRegistry::new());
         let s3 = Arc::new(env.stack.object_store.clone());
         // Index store = FlareDB's own bucket/prefix. For the test we reuse the
@@ -501,13 +505,13 @@ impl Engine {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let mut parts = rust_olap::session::SessionParts::new(
+        let mut parts = flaredb_engine::session::SessionParts::new(
             optimizer,
             query_planner,
             Arc::clone(&planner_sink),
         );
         parts.object_store = Some(Arc::new(env.stack.object_store.clone()));
-        let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+        let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
 
         Self {
             ctx,
@@ -561,7 +565,7 @@ impl Engine {
         }
     }
 
-    async fn query_path(&self, sql: &str) -> rust_olap::query_path::QueryPathInfo {
+    async fn query_path(&self, sql: &str) -> flaredb_engine::query_path::QueryPathInfo {
         let df = self.ctx.sql(sql).await.expect("sql");
         let plan = df.create_physical_plan().await.expect("physical plan");
         extract_query_path(&plan)

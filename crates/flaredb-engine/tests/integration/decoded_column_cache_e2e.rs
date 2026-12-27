@@ -11,18 +11,18 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionContext;
+use flaredb_engine::cache_memory_pool::SharedCacheMemoryPool;
+use flaredb_engine::column_cache::DecodedColumnCache;
+use flaredb_engine::index_cache::StarTreeIndexCache;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::segment_query::{
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate,
+};
+use flaredb_engine::table_provider::FlareTable;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
-use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
-use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate,
-};
-use rust_olap::table_provider::FlareTable;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -91,7 +91,7 @@ fn context_with_partitions(
     cache: &Arc<DecodedColumnCache>,
     partitions: usize,
 ) -> SessionContext {
-    let config = rust_olap::default_session_config()
+    let config = flaredb_engine::default_session_config()
         .with_target_partitions(partitions)
         .with_extension(Arc::clone(cache));
     let ctx = cache.memory_pool().map_or_else(
@@ -1015,7 +1015,7 @@ async fn byte_range_reader_bypasses_complete_column_cache() {
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
-    use rust_olap::cached_parquet_source::CachedParquetSource;
+    use flaredb_engine::cached_parquet_source::CachedParquetSource;
 
     let tmp = tempfile::tempdir().unwrap();
     let size = write_file(tmp.path(), 1);
@@ -1240,11 +1240,12 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
         .iter()
         .map(|segment| segment.native_scan_count())
         .collect();
-    let mut expected_sketch = rust_olap::hll::HyperLogLog::new(rust_olap::hll::DEFAULT_LOG2M);
+    let mut expected_sketch =
+        flaredb_engine::hll::HyperLogLog::new(flaredb_engine::hll::DEFAULT_LOG2M);
     for id in 0..9 {
         expected_sketch.insert_value(&id.to_string());
     }
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    ctx.register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
     assert_eq!(
         rows(&ctx, "SELECT distinctcounthll(id) FROM events").await,
         vec![vec![expected_sketch.count().to_string()]],
@@ -1292,7 +1293,7 @@ fn fla202_context_with_partitions(
     cache: &Arc<DecodedColumnCache>,
     partitions: usize,
 ) -> SessionContext {
-    let config = rust_olap::default_session_config()
+    let config = flaredb_engine::default_session_config()
         .with_target_partitions(partitions)
         .with_extension(Arc::clone(cache));
     let pool = cache.memory_pool().expect("shared pool");
@@ -1315,8 +1316,8 @@ async fn fla202_run(
     sql: &str,
     expected: &[Vec<String>],
 ) -> (
-    rust_olap::column_cache::ColumnCacheStats,
-    rust_olap::column_cache::ColumnCacheStats,
+    flaredb_engine::column_cache::ColumnCacheStats,
+    flaredb_engine::column_cache::ColumnCacheStats,
 ) {
     let before = cache.stats();
     assert_eq!(rows(ctx, sql).await, expected, "{sql}");

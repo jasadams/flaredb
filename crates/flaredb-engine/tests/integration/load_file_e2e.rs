@@ -13,16 +13,16 @@ use datafusion::arrow::array::{AsArray as _, Int64Array, RecordBatch, StringArra
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::file_load::{LoadProgress, LoadRegistries, load_files};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::load_reader::{LoadReader, Piece};
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
-use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadProgress, LoadRegistries, load_files};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::load_reader::{LoadReader, Piece};
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 #[tokio::test]
 async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree() {
@@ -64,10 +64,10 @@ async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree()
     assert!(!segment_dir.join("data.parquet").exists());
     assert!(!data_dir.join("tables/t/data.parquet").exists());
     assert!(
-        rust_olap::index_state::recorded_sidecar(
+        flaredb_engine::index_state::recorded_sidecar(
             &data_dir.join("tables").join("t").join(&segment.id),
             &segment.indexes,
-            rust_olap::index_state::SidecarKind::StarTree,
+            flaredb_engine::index_state::SidecarKind::StarTree,
             None,
         )
         .expect("the load records its star-tree")
@@ -224,9 +224,12 @@ impl Bounded {
         self.segments()
             .iter()
             .flat_map(|(segment, rows)| {
-                let bitmap =
-                    rust_olap::bitmap_registry::get_bitmap(&self.registries.bitmaps, "t", segment)
-                        .unwrap();
+                let bitmap = flaredb_engine::bitmap_registry::get_bitmap(
+                    &self.registries.bitmaps,
+                    "t",
+                    segment,
+                )
+                .unwrap();
                 rows.iter()
                     .enumerate()
                     .filter(move |(doc, _)| bitmap.contains(u32::try_from(*doc).unwrap()))

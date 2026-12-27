@@ -17,9 +17,9 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::prelude::SessionContext;
-use rust_olap::query_exec::{QUERY_STATS, QueryStats, QueryStatsSlot};
-use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::query_exec::{QUERY_STATS, QueryStats, QueryStatsSlot};
+use flaredb_engine::query_path::{QueryPath, QueryPathInfo, extract_query_path};
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 use crate::common::{self, OptimizationTestHarness};
 
@@ -198,8 +198,8 @@ async fn table(
         Indexes::None => {}
     }
     if upsert {
-        builder = builder.upsert(rust_olap::upsert::UpsertConfig {
-            mode: rust_olap::upsert::UpsertMode::Full,
+        builder = builder.upsert(flaredb_engine::upsert::UpsertConfig {
+            mode: flaredb_engine::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
         });
@@ -209,7 +209,7 @@ async fn table(
         builder = builder.mutable_segment_batch(batch(hot));
     }
     let oracle = common::oracle_session();
-    oracle.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    oracle.register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
     oracle.register_batch("t", batch(live)).unwrap();
     Table {
         harness: builder.build().await,

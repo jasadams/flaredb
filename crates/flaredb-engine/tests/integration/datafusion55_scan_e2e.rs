@@ -8,14 +8,14 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
+use flaredb_engine::cached_parquet_source::CachedParquetSource;
+use flaredb_engine::column_cache::DecodedColumnCache;
+use flaredb_engine::index_cache::StarTreeIndexCache;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::table_provider::FlareTable;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
-use rust_olap::cached_parquet_source::CachedParquetSource;
-use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::FlareTable;
 
 const ROW_GROUPS: usize = 64;
 const ROWS_PER_GROUP: usize = 128;
@@ -94,7 +94,7 @@ fn context(
     dynamic_filters: bool,
     sort_pushdown: bool,
 ) -> SessionContext {
-    let config = rust_olap::default_session_config()
+    let config = flaredb_engine::default_session_config()
         .with_target_partitions(1)
         .with_batch_size(64)
         .set_bool(
@@ -295,7 +295,7 @@ async fn segment_scan_reorders_multiple_filters_from_session() {
     let segments = vec![write_crafted_parquet(&tmp.path().join("even"), 0)];
     for reorder in [true, false] {
         let ctx = SessionContext::new_with_config(
-            rust_olap::default_session_config()
+            flaredb_engine::default_session_config()
                 .with_target_partitions(1)
                 .set_bool("datafusion.execution.parquet.reorder_filters", reorder),
         );

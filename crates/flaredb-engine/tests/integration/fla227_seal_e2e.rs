@@ -16,10 +16,10 @@ use common::{SealedFixture, SealedIndexes, build_sealed_fixture, in_memory_s3_co
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
-use rust_olap::catalog::{BloomFilterColumnConfig, SegmentMetadata};
-use rust_olap::iceberg_sink::{PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID};
-use rust_olap::index_state::{IndexRecord, SidecarKind};
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::catalog::{BloomFilterColumnConfig, SegmentMetadata};
+use flaredb_engine::iceberg_sink::{PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID};
+use flaredb_engine::index_state::{IndexRecord, SidecarKind};
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -193,14 +193,16 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
         assert_eq!(
             meta.indexes.config_hash(SidecarKind::Inverted),
             Some(
-                rust_olap::catalog::compute_inverted_index_hash(indexes.inverted.as_ref().unwrap())
-                    .as_str()
+                flaredb_engine::catalog::compute_inverted_index_hash(
+                    indexes.inverted.as_ref().unwrap()
+                )
+                .as_str()
             )
         );
         assert_eq!(
             meta.indexes.config_hash(SidecarKind::Range),
             Some(
-                rust_olap::catalog::compute_range_index_hash(indexes.range.as_ref().unwrap())
+                flaredb_engine::catalog::compute_range_index_hash(indexes.range.as_ref().unwrap())
                     .as_str()
             )
         );
@@ -291,7 +293,7 @@ async fn two_segments_seal_into_an_s3_warehouse() {
     }
     // The table's Iceberg metadata files are objects in the store too.
     let config = in_memory_s3_config(bucket);
-    let store = rust_olap::object_storage::build_object_store(&config).unwrap();
+    let store = flaredb_engine::object_storage::build_object_store(&config).unwrap();
     use futures::StreamExt as _;
     let keys: BTreeSet<String> = store
         .list(None)

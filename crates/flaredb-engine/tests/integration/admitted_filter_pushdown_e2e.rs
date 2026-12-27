@@ -14,10 +14,10 @@ use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::{TableProviderFilterPushDown, Volatility, create_udf};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::table_provider::FlareTable;
 use tempfile::TempDir;
 
 fn schema() -> SchemaRef {
@@ -48,7 +48,7 @@ fn frozen() -> (TempDir, Arc<FlareTable>) {
         None,
         None,
         2,
-        Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+        Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(0)),
         None,
         None,
         None,

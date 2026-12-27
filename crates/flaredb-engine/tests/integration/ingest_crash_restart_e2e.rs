@@ -41,18 +41,22 @@ use common::{
 };
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use flaredb_engine::bitmap_registry::BitmapRegistry;
+use flaredb_engine::catalog::{Catalog, SegmentMetadata};
+use flaredb_engine::iceberg_sink::{
+    IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig,
+};
+use flaredb_engine::ingestion::flush::{
+    SealIndexConfig, SealInput, seal_segment, streaming_segment_id,
+};
+use flaredb_engine::ingestion::live_table::{LiveTable, register_live_table};
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::publish::SealedPublication;
+use flaredb_engine::query_exec::MutableSegmentsRegistry;
+use flaredb_engine::table_provider::FlareTable;
+use flaredb_engine::upsert::manager::{Admission, PartitionUpsertManager};
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use futures::TryStreamExt;
-use rust_olap::bitmap_registry::BitmapRegistry;
-use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
-use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::publish::SealedPublication;
-use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::table_provider::FlareTable;
-use rust_olap::upsert::manager::{Admission, PartitionUpsertManager};
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
 const TABLE: &str = "events";
@@ -97,7 +101,7 @@ struct Rig {
     catalog: Arc<RwLock<Catalog>>,
     bitmaps: BitmapRegistry,
     ctx: datafusion::prelude::SessionContext,
-    pk: rust_olap::upsert::PkIndexRegistry,
+    pk: flaredb_engine::upsert::PkIndexRegistry,
     provider: Arc<LiveTable>,
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
@@ -113,7 +117,7 @@ impl Rig {
             &catalog,
             TABLE,
             &schema(),
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 upsert: (kind == Kind::Upsert).then(upsert_config),
                 ..Default::default()
             },
@@ -139,8 +143,8 @@ impl Rig {
     }
 
     async fn open_partitioned(data_dir: &Path, kind: Kind, partitions: &[i32]) -> Self {
-        let store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
-            rust_olap::upsert::key_store::MIN_BUDGET_BYTES,
+        let store = flaredb_engine::upsert::key_store::UpsertKeyStore::open_temporary(
+            flaredb_engine::upsert::key_store::MIN_BUDGET_BYTES,
         )
         .expect("temporary key store");
         Self::open_in(data_dir, kind, partitions, &store).await
@@ -151,7 +155,7 @@ impl Rig {
         data_dir: &Path,
         kind: Kind,
         partitions: &[i32],
-        store: &Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
+        store: &Arc<flaredb_engine::upsert::key_store::UpsertKeyStore>,
     ) -> Self {
         let sink = local_warehouse_sink(data_dir).await;
         let recovered =
@@ -625,7 +629,7 @@ async fn crash_after_the_commit_before_the_publish(kind: Kind) {
     .await;
     assert_eq!(
         again.id,
-        rust_olap::ingestion::flush::streaming_segment_id(TABLE, 0, 19)
+        flaredb_engine::ingestion::flush::streaming_segment_id(TABLE, 0, 19)
     );
     assert_eq!(restarted.snapshot().await, committed_at, "no second commit");
     assert_eq!(restarted.rows().await, after_both(kind));
@@ -840,13 +844,13 @@ async fn two_partitions_seal_independently_and_a_restart_resumes_each_after_its_
 // ---------------------------------------------------------------------------
 
 impl Rig {
-    fn load_registries(&self) -> rust_olap::file_load::LoadRegistries {
-        let registries = rust_olap::file_load::LoadRegistries {
+    fn load_registries(&self) -> flaredb_engine::file_load::LoadRegistries {
+        let registries = flaredb_engine::file_load::LoadRegistries {
             bitmaps: Arc::clone(&self.bitmaps),
             pk_index: Arc::clone(&self.pk),
-            ..rust_olap::file_load::LoadRegistries::temporary().unwrap()
+            ..flaredb_engine::file_load::LoadRegistries::temporary().unwrap()
         };
-        rust_olap::ingestion::live_table::register_live_table(
+        flaredb_engine::ingestion::live_table::register_live_table(
             &registries.providers,
             TABLE,
             Arc::clone(&self.provider),
@@ -863,7 +867,7 @@ impl Rig {
         }
         let file = self.data_dir.parent().expect("temp dir").join(name);
         std::fs::write(&file, text).expect("write the load file");
-        rust_olap::file_load::load_file(
+        flaredb_engine::file_load::load_file(
             &self.catalog,
             &self.data_dir,
             &file,
@@ -1117,8 +1121,8 @@ async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_win
 mod key_store {
     use super::*;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use rust_olap::ingestion::flush::streaming_segment_id;
-    use rust_olap::upsert::key_store::{
+    use flaredb_engine::ingestion::flush::streaming_segment_id;
+    use flaredb_engine::upsert::key_store::{
         CommittedRow, MIN_BUDGET_BYTES, StoredLocation, TableKeys, UpsertKeyStore, encode_key,
     };
 
@@ -1368,16 +1372,16 @@ mod key_store {
         let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool).unwrap();
         let sink = local_warehouse_sink(&dir).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(&dir)));
-        rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
+        flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
             .await
             .unwrap();
         let caches = RecoveryCaches::new();
-        let bitmaps = rust_olap::bitmap_registry::new_accounted_bitmap_registry(store.pool());
-        let pk = rust_olap::upsert::new_pk_index_registry(&store);
-        let error = rust_olap::committed_recovery::recover_committed_tables(
+        let bitmaps = flaredb_engine::bitmap_registry::new_accounted_bitmap_registry(store.pool());
+        let pk = flaredb_engine::upsert::new_pk_index_registry(&store);
+        let error = flaredb_engine::committed_recovery::recover_committed_tables(
             &dir,
             &catalog,
-            rust_olap::committed_recovery::RecoveryTargets {
+            flaredb_engine::committed_recovery::RecoveryTargets {
                 sink: sink.as_ref(),
                 bitmap_registry: &bitmaps,
                 pk_index_registry: &pk,
@@ -1490,21 +1494,23 @@ mod key_store {
         std::thread::scope(|scope| {
             let reader = rig.catalog.read().unwrap();
             let rebuild = scope.spawn(|| {
-                runtime.block_on(rust_olap::committed_recovery::recover_after_failed_stop(
-                    &dir,
-                    &rig.catalog,
-                    rust_olap::committed_recovery::RecoveryTargets {
-                        sink: rig.sink.as_ref(),
-                        bitmap_registry: &rig.bitmaps,
-                        pk_index_registry: &rig.pk,
-                        star_tree_cache: &caches.star_tree,
-                        inverted_cache: &caches.inverted,
-                        bloom_cache: &caches.bloom,
-                        range_cache: None,
-                    },
-                    &rig.provider,
-                    TABLE,
-                ))
+                runtime.block_on(
+                    flaredb_engine::committed_recovery::recover_after_failed_stop(
+                        &dir,
+                        &rig.catalog,
+                        flaredb_engine::committed_recovery::RecoveryTargets {
+                            sink: rig.sink.as_ref(),
+                            bitmap_registry: &rig.bitmaps,
+                            pk_index_registry: &rig.pk,
+                            star_tree_cache: &caches.star_tree,
+                            inverted_cache: &caches.inverted,
+                            bloom_cache: &caches.bloom,
+                            range_cache: None,
+                        },
+                        &rig.provider,
+                        TABLE,
+                    ),
+                )
             });
             // A queued writer refuses new readers: the rebuild has reached its install.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1558,10 +1564,10 @@ mod key_store {
         };
         access(0o000);
         let caches = RecoveryCaches::new();
-        let rebuilt = rust_olap::committed_recovery::recover_after_failed_stop(
+        let rebuilt = flaredb_engine::committed_recovery::recover_after_failed_stop(
             &dir,
             &rig.catalog,
-            rust_olap::committed_recovery::RecoveryTargets {
+            flaredb_engine::committed_recovery::RecoveryTargets {
                 sink: rig.sink.as_ref(),
                 bitmap_registry: &rig.bitmaps,
                 pk_index_registry: &rig.pk,
@@ -1576,7 +1582,7 @@ mod key_store {
         .await;
         access(0o755);
         rebuilt.expect_err("Iceberg cannot be read");
-        rust_olap::committed_recovery::publish_no_segments(&rig.catalog, &rig.provider, TABLE)
+        flaredb_engine::committed_recovery::publish_no_segments(&rig.catalog, &rig.provider, TABLE)
             .expect("publish the empty table");
         assert_eq!(
             Arc::strong_count(&discarded),
@@ -1813,7 +1819,7 @@ mod key_store {
                 }
                 peak
             });
-            let mut peak = rust_olap::upsert::key_store::MemoryUse::default();
+            let mut peak = flaredb_engine::upsert::key_store::MemoryUse::default();
             let started = std::time::Instant::now();
             for round in 0..ROUNDS {
                 for table in &busy {

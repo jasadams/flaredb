@@ -26,7 +26,7 @@ use testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
-use rust_olap::object_storage::ObjectStorageConfig;
+use flaredb_engine::object_storage::ObjectStorageConfig;
 
 /// `apache/iceberg-rest-fixture` — a real REST catalog server (Java).
 pub const REST_IMAGE: &str = "apache/iceberg-rest-fixture";

@@ -18,8 +18,8 @@ use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
-use rust_olap::catalog::Catalog;
-pub use rust_olap::health::{
+use flaredb_engine::catalog::Catalog;
+pub use flaredb_engine::health::{
     BackgroundTaskHealth, HealthRegistry, RecoveryRegistry, RecoveryStatus, TableHealth,
     TaskHealthRegistry,
 };
@@ -46,7 +46,7 @@ pub struct SqlRequest {
 pub struct QueryResponse {
     result_table: ResultTable,
     #[serde(skip_serializing_if = "Option::is_none")]
-    query_stats: Option<rust_olap::query_exec::QueryStats>,
+    query_stats: Option<flaredb_engine::query_exec::QueryStats>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -476,7 +476,7 @@ async fn health_check(
     // behind the recovery writer. `None` (contended/poisoned) is treated as an
     // empty snapshot so liveness still responds (FLA-121).
     let recovery_snapshot =
-        rust_olap::health::snapshot_nonblocking(&state.recovery).unwrap_or_default();
+        flaredb_engine::health::snapshot_nonblocking(&state.recovery).unwrap_or_default();
 
     // Derive overall status: "degraded" if any table is still recovering or
     // unavailable, any
@@ -512,24 +512,26 @@ async fn health_check(
 /// Run one SQL statement on the one session under `timeout`.
 ///
 /// The query runs in its own task, aborted on expiry or when the request future
-/// is dropped (a disconnected client); see [`rust_olap::bounded_query`].
+/// is dropped (a disconnected client); see [`flaredb_engine::bounded_query`].
 async fn run_bounded_query(
     ctx: SessionContext,
     sql: String,
     timeout: Duration,
-    stats_slot: rust_olap::query_exec::QueryStatsSlot,
+    stats_slot: flaredb_engine::query_exec::QueryStatsSlot,
 ) -> Result<QueryResponse, QueryError> {
-    let mut query = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
-        rust_olap::query_exec::QUERY_STATS
+    let mut query = flaredb_engine::bounded_query::QueryTask::new(tokio::spawn(async move {
+        flaredb_engine::query_exec::QUERY_STATS
             .scope(stats_slot, execute_query(&ctx, &sql))
             .await
     }));
-    match rust_olap::bounded_query::await_bounded(&mut query, timeout).await {
-        rust_olap::bounded_query::BoundedTask::Completed(Ok(result)) => result,
-        rust_olap::bounded_query::BoundedTask::Completed(Err(error)) => Err(QueryError::Execution(
-            datafusion::common::DataFusionError::Execution(format!("query task failed: {error}")),
-        )),
-        rust_olap::bounded_query::BoundedTask::TimedOut => Err(QueryError::Timeout(timeout)),
+    match flaredb_engine::bounded_query::await_bounded(&mut query, timeout).await {
+        flaredb_engine::bounded_query::BoundedTask::Completed(Ok(result)) => result,
+        flaredb_engine::bounded_query::BoundedTask::Completed(Err(error)) => Err(
+            QueryError::Execution(datafusion::common::DataFusionError::Execution(format!(
+                "query task failed: {error}"
+            ))),
+        ),
+        flaredb_engine::bounded_query::BoundedTask::TimedOut => Err(QueryError::Timeout(timeout)),
     }
 }
 
@@ -584,35 +586,38 @@ async fn query_sql(
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
     let start = Instant::now();
-    let (result, path_label, captured_stats) = rust_olap::query_exec::QUERY_STATS
-        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-            let stats_slot = rust_olap::query_exec::QUERY_STATS
-                .try_with(Clone::clone)
-                .expect("the query statistics scope is active");
-            let r = run_bounded_query(
-                state.ctx.clone(),
-                req.sql.clone(),
-                state.query_timeout,
-                stats_slot,
-            )
-            .await;
-            let captured = match rust_olap::query_exec::QUERY_STATS
-                .with(rust_olap::query_exec::QueryStatsSlot::snapshot)
-            {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    return (
-                        Err(QueryError::Execution(error)),
-                        "DATAFUSION".to_owned(),
-                        None,
-                    );
-                }
-            };
-            let path = captured
-                .as_ref()
-                .map_or_else(|| "DATAFUSION".to_owned(), |s| s.path.clone());
-            (r, path, captured)
-        })
+    let (result, path_label, captured_stats) = flaredb_engine::query_exec::QUERY_STATS
+        .scope(
+            flaredb_engine::query_exec::QueryStatsSlot::default(),
+            async {
+                let stats_slot = flaredb_engine::query_exec::QUERY_STATS
+                    .try_with(Clone::clone)
+                    .expect("the query statistics scope is active");
+                let r = run_bounded_query(
+                    state.ctx.clone(),
+                    req.sql.clone(),
+                    state.query_timeout,
+                    stats_slot,
+                )
+                .await;
+                let captured = match flaredb_engine::query_exec::QUERY_STATS
+                    .with(flaredb_engine::query_exec::QueryStatsSlot::snapshot)
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        return (
+                            Err(QueryError::Execution(error)),
+                            "DATAFUSION".to_owned(),
+                            None,
+                        );
+                    }
+                };
+                let path = captured
+                    .as_ref()
+                    .map_or_else(|| "DATAFUSION".to_owned(), |s| s.path.clone());
+                (r, path, captured)
+            },
+        )
         .await;
     let elapsed = start.elapsed();
     metrics::histogram!("flaredb_query_duration_seconds", "path" => path_label)
@@ -621,13 +626,14 @@ async fn query_sql(
     match result {
         Ok(mut response) => {
             if include_stats {
-                let mut qs = captured_stats.unwrap_or_else(|| rust_olap::query_exec::QueryStats {
-                    elapsed_ms: 0,
-                    path: "DATAFUSION".to_owned(),
-                    segments_total: 0,
-                    segments_indexed: 0,
-                    rows_scanned: 0,
-                });
+                let mut qs =
+                    captured_stats.unwrap_or_else(|| flaredb_engine::query_exec::QueryStats {
+                        elapsed_ms: 0,
+                        path: "DATAFUSION".to_owned(),
+                        segments_total: 0,
+                        segments_indexed: 0,
+                        rows_scanned: 0,
+                    });
                 qs.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 response.query_stats = Some(qs);
             }
@@ -672,14 +678,14 @@ async fn query_sql(
 
 async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse, QueryError> {
     let t_parse = Instant::now();
-    let df = match rust_olap::bounded_query::plan_entry_query(ctx, sql)
+    let df = match flaredb_engine::bounded_query::plan_entry_query(ctx, sql)
         .await
         .map_err(QueryError::Planning)?
     {
-        rust_olap::bounded_query::EntryQuery::NoopStatement => {
+        flaredb_engine::bounded_query::EntryQuery::NoopStatement => {
             return Ok(record_batches_to_response(&Schema::empty(), &[]));
         }
-        rust_olap::bounded_query::EntryQuery::Query(df) => df,
+        flaredb_engine::bounded_query::EntryQuery::Query(df) => df,
     };
     let sql_parse_us = t_parse.elapsed().as_micros();
 
@@ -749,7 +755,7 @@ mod tests {
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
-            recovery: rust_olap::health::new_recovery_registry(),
+            recovery: flaredb_engine::health::new_recovery_registry(),
             query_timeout: Duration::from_secs(30),
             metrics_handle: None,
         }
@@ -986,9 +992,9 @@ mod tests {
     #[tokio::test]
     async fn http_query_information_schema_tables() {
         use datafusion::arrow::datatypes::{Field, Schema};
-        use rust_olap::schema_provider::OlapSchema;
-        use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-        use rust_olap::star_tree::planner::StarTreePlanner;
+        use flaredb_engine::schema_provider::OlapSchema;
+        use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+        use flaredb_engine::star_tree::planner::StarTreePlanner;
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -1004,10 +1010,10 @@ mod tests {
             .expect("create table");
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
             64 * 1024 * 1024,
         ));
         let olap_schema = OlapSchema::new(
@@ -1019,7 +1025,7 @@ mod tests {
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
         let sink = Arc::new(
-            rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
                 &data_dir, None, "flaredb", None,
             )
             .await
@@ -1029,11 +1035,9 @@ mod tests {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
-            optimizer,
-            query_planner,
-            sink,
-        ))
+        let ctx = flaredb_engine::session::build_session(
+            flaredb_engine::session::SessionParts::new(optimizer, query_planner, sink),
+        )
         .expect("build FlareDB session");
         ctx.catalog("datafusion")
             .expect("default catalog")
@@ -1046,7 +1050,7 @@ mod tests {
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
-            recovery: rust_olap::health::new_recovery_registry(),
+            recovery: flaredb_engine::health::new_recovery_registry(),
             query_timeout: Duration::from_secs(30),
             metrics_handle: None,
         };

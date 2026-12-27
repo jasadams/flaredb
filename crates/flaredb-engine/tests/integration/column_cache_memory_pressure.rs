@@ -6,8 +6,8 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
-use rust_olap::column_cache::DecodedColumnCache;
+use flaredb_engine::cache_memory_pool::SharedCacheMemoryPool;
+use flaredb_engine::column_cache::DecodedColumnCache;
 
 fn estimate() -> std::collections::HashMap<usize, usize> {
     // What one decoded batch charges the pool.

@@ -8,9 +8,9 @@ use crate::common;
 use common::*;
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::record_batch::RecordBatch;
-use rust_olap::query_path::QueryPath;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::query_path::QueryPath;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 
 const NONE: &str =
     "SELECT COUNT(*) FROM t WHERE (i = 100 OR i = 99) AND i NOT IN (5, 6, 7, 8, NULL)";

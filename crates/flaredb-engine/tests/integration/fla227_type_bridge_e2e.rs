@@ -163,7 +163,7 @@ async fn sealed_rows_read_back_with_the_declared_types_and_prune_correctly() {
         table
             .metadata()
             .properties()
-            .contains_key(rust_olap::iceberg_sink::PROP_DECLARED_SCHEMA)
+            .contains_key(flaredb_engine::iceberg_sink::PROP_DECLARED_SCHEMA)
     );
 
     let day = |days| format!("DATE '{}'", date_of(days));

@@ -14,8 +14,8 @@ use datafusion::prelude::SessionContext;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use tempfile::TempDir;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::flush::SealIndexConfig;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::ingestion::flush::SealIndexConfig;
 
 use crate::common::{self, CountingObjectStore, ObjectLayout, ReadKind};
 
@@ -73,7 +73,7 @@ impl Fixture {
             .apply_config("events", |s| s.inverted_columns = Some(inverted.clone()))
             .unwrap();
 
-        let objects = rust_olap::object_storage::build_object_store(&config).unwrap();
+        let objects = flaredb_engine::object_storage::build_object_store(&config).unwrap();
         let store = Arc::new(CountingObjectStore::new(Arc::clone(&objects)));
         let mut files = Vec::new();
         for segment in 0..SEGMENTS {

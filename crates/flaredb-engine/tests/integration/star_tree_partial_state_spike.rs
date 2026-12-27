@@ -46,9 +46,9 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 
-use rust_olap::star_tree::builder::StarTreeBuilder;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::udaf::distinctcounthll_udaf;
+use flaredb_engine::star_tree::builder::StarTreeBuilder;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::udaf::distinctcounthll_udaf;
 
 // ─── Fixture ────────────────────────────────────────────────────────────
 
@@ -363,7 +363,7 @@ fn single_state_field(func: AggFn, schema: &SchemaRef) -> Arc<Field> {
 
 /// A real star-tree built from a row set, plus the querier's state output.
 struct StarTree {
-    index: rust_olap::star_tree::builder::StarTreeIndex,
+    index: flaredb_engine::star_tree::builder::StarTreeIndex,
 }
 
 impl StarTree {

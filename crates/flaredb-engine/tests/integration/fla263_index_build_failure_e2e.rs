@@ -13,18 +13,18 @@ use std::time::Duration;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
-use rust_olap::bitmap_registry::BitmapRegistry;
-use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadRegistries, load_file_reporting};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::index_cache::RangeIndexCache;
-use rust_olap::index_state::SidecarKind;
-use rust_olap::indexer::BackgroundIndexer;
-use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::star_tree::StarTreeConfig;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::bitmap_registry::BitmapRegistry;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::file_load::{LoadRegistries, load_file_reporting};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::index_cache::RangeIndexCache;
+use flaredb_engine::index_state::SidecarKind;
+use flaredb_engine::indexer::BackgroundIndexer;
+use flaredb_engine::query_path::{QueryPath, extract_query_path};
+use flaredb_engine::star_tree::StarTreeConfig;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
 use crate::common;
@@ -120,7 +120,7 @@ impl Node {
         ))
     }
 
-    fn segments(&self, table: &str) -> Vec<rust_olap::catalog::SegmentMetadata> {
+    fn segments(&self, table: &str) -> Vec<flaredb_engine::catalog::SegmentMetadata> {
         self.catalog
             .read()
             .unwrap()
@@ -195,7 +195,7 @@ fn block_table_dir(dir: &Path, table: &str) -> impl FnOnce() + use<> {
     }
 }
 
-async fn path(ctx: &SessionContext, sql: &str) -> rust_olap::query_path::QueryPathInfo {
+async fn path(ctx: &SessionContext, sql: &str) -> flaredb_engine::query_path::QueryPathInfo {
     let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await;
     extract_query_path(&plan.unwrap())
 }

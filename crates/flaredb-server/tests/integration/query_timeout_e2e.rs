@@ -24,8 +24,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionContext;
+use flaredb_engine::cache_memory_pool::SharedCacheMemoryPool;
 use futures::{StreamExt, TryStreamExt};
-use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
 use tempfile::TempDir;
 
 /// Four segments of half a million rows: the hash join below runs for over ten
@@ -65,7 +65,7 @@ fn batch(first_row: i64, rows: i64) -> RecordBatch {
 struct SlowFixture {
     ctx: SessionContext,
     pool: Arc<SharedCacheMemoryPool>,
-    catalog: Arc<std::sync::RwLock<rust_olap::catalog::Catalog>>,
+    catalog: Arc<std::sync::RwLock<flaredb_engine::catalog::Catalog>>,
     // Keeps the warehouse and data directory alive for the test.
     _tmp: TempDir,
 }
@@ -79,7 +79,7 @@ async fn slow_fixture() -> SlowFixture {
         &catalog,
         "slow",
         &schema(),
-        rust_olap::table_settings::TableSettings::default(),
+        flaredb_engine::table_settings::TableSettings::default(),
     )
     .await
     .expect("create slow table");
@@ -111,7 +111,7 @@ async fn slow_fixture() -> SlowFixture {
         )
         .build_arc()
         .expect("runtime environment");
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
     let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps_and_runtime(
         &catalog,
         &data_dir,
@@ -146,7 +146,7 @@ fn http_state(fixture: &SlowFixture) -> http_api::AppState {
         start_time: Instant::now(),
         ingestion_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         task_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-        recovery: rust_olap::health::new_recovery_registry(),
+        recovery: flaredb_engine::health::new_recovery_registry(),
         query_timeout: TIMEOUT,
         metrics_handle: None,
     }
@@ -350,7 +350,7 @@ async fn dropping_the_http_connection_stops_the_query_and_frees_its_memory() {
         start_time: Instant::now(),
         ingestion_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         task_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-        recovery: rust_olap::health::new_recovery_registry(),
+        recovery: flaredb_engine::health::new_recovery_registry(),
         query_timeout: Duration::from_secs(60),
         metrics_handle: None,
     };
@@ -407,7 +407,7 @@ fn harness_state(
         start_time: Instant::now(),
         ingestion_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         task_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-        recovery: rust_olap::health::new_recovery_registry(),
+        recovery: flaredb_engine::health::new_recovery_registry(),
         query_timeout,
         metrics_handle: None,
     }

@@ -4,12 +4,12 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
-use rust_olap::catalog::{Catalog, FieldDef};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::ingestion::config::IngestionConfig;
-use rust_olap::table_config::{IndexConfig, TableConfig};
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::PkIndexRegistry;
+use flaredb_engine::catalog::{Catalog, FieldDef};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::table_config::{IndexConfig, TableConfig};
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::PkIndexRegistry;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -332,7 +332,7 @@ mod tests {
     use super::*;
 
     fn test_pk_index() -> PkIndexRegistry {
-        rust_olap::upsert::new_temporary_pk_index_registry().unwrap()
+        flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap()
     }
 
     fn config(name: &str, group: Option<&str>) -> TableConfig {
@@ -465,10 +465,11 @@ mod tests {
     async fn restart(dir: &Path) -> (Arc<RwLock<Catalog>>, IcebergSink) {
         let sink = sink(dir).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
-        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-            .await
-            .unwrap()
-            .failures;
+        let failures =
+            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+                .await
+                .unwrap()
+                .failures;
         assert!(failures.is_empty(), "{failures:?}");
         (catalog, sink)
     }
@@ -485,7 +486,7 @@ mod tests {
         register_table_config(&cities_config(), &catalog, &sink, &test_pk_index())
             .await
             .unwrap();
-        let indexer = rust_olap::indexer::BackgroundIndexer::new(
+        let indexer = flaredb_engine::indexer::BackgroundIndexer::new(
             Arc::clone(&catalog),
             dir.path().to_path_buf(),
         );
@@ -578,7 +579,7 @@ mod tests {
         crate::repl::commands::table::handle_create(
             &catalog,
             &sink,
-            &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
+            &flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
             r#"accounts '[{"name":"id","type":"Int64","nullable":false}]' --upsert '{"mode":"FULL","primary_key_columns":["id"]}'"#,
         )
         .await
@@ -640,14 +641,14 @@ mod tests {
             ],
         )
         .unwrap();
-        sink.commit_segment(rust_olap::iceberg_sink::SegmentCommit {
+        sink.commit_segment(flaredb_engine::iceberg_sink::SegmentCommit {
             table: "cities",
             arrow_schema: &schema,
             batches: &[batch],
             segment_id: "cities__p0__o41",
-            watermark: &rust_olap::iceberg_sink::OffsetWatermark::new("cities", vec![(0, 41)]),
+            watermark: &flaredb_engine::iceberg_sink::OffsetWatermark::new("cities", vec![(0, 41)]),
             schema_id: 0,
-            write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
         })
         .await
         .unwrap();
@@ -683,7 +684,7 @@ mod tests {
         let error = crate::repl::commands::table::handle_create(
             &empty,
             &sink,
-            &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
+            &flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
             r#"cities '[{"name":"id","type":"Int64","nullable":false}]'"#,
         )
         .await
@@ -699,16 +700,16 @@ mod tests {
         let (restored, sink) = restart(dir.path()).await;
         let failures = {
             let targets = (
-                rust_olap::bitmap_registry::new_bitmap_registry(),
-                rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
-                rust_olap::index_cache::StarTreeIndexCache::new(0),
-                rust_olap::index_cache::InvertedIndexCache::new(0),
-                rust_olap::index_cache::BloomFilterCache::new(0),
+                flaredb_engine::bitmap_registry::new_bitmap_registry(),
+                flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
+                flaredb_engine::index_cache::StarTreeIndexCache::new(0),
+                flaredb_engine::index_cache::InvertedIndexCache::new(0),
+                flaredb_engine::index_cache::BloomFilterCache::new(0),
             );
-            rust_olap::committed_recovery::recover_committed_tables(
+            flaredb_engine::committed_recovery::recover_committed_tables(
                 dir.path(),
                 &restored,
-                rust_olap::committed_recovery::RecoveryTargets {
+                flaredb_engine::committed_recovery::RecoveryTargets {
                     sink: &sink,
                     bitmap_registry: &targets.0,
                     pk_index_registry: &targets.1,
@@ -773,7 +774,7 @@ mod tests {
         let tx = Transaction::new(&table);
         tx.update_table_properties()
             .set(
-                rust_olap::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
+                flaredb_engine::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
                 "not json".to_owned(),
             )
             .apply(tx)
@@ -795,10 +796,11 @@ mod tests {
             .unwrap();
         }
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-            .await
-            .unwrap()
-            .failures;
+        let failures =
+            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+                .await
+                .unwrap()
+                .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "a");
         let unreadable = failures.iter().map(|f| f.table.clone()).collect();
@@ -901,7 +903,7 @@ mod tests {
         let tx = Transaction::new(&table);
         tx.update_table_properties()
             .set(
-                rust_olap::table_settings::PROP_UPSERT_CONFIG.to_owned(),
+                flaredb_engine::table_settings::PROP_UPSERT_CONFIG.to_owned(),
                 r#"{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}"#.to_owned(),
             )
             .apply(tx)
@@ -911,10 +913,11 @@ mod tests {
             .unwrap();
 
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-            .await
-            .unwrap()
-            .failures;
+        let failures =
+            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+                .await
+                .unwrap()
+                .failures;
 
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "capped");
@@ -968,10 +971,11 @@ mod tests {
             .unwrap();
         let sink = IcebergSink::with_catalog(Arc::new(memory), "flaredb");
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-            .await
-            .unwrap()
-            .failures;
+        let failures =
+            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+                .await
+                .unwrap()
+                .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "old");
         let message = format!("{:#}", failures[0].error);

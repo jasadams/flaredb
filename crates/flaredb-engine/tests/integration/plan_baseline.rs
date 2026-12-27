@@ -43,7 +43,7 @@ use crate::common;
 
 use common::*;
 
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 // ---------------------------------------------------------------------------
 // Plan rendering + normalisation

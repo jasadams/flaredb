@@ -38,8 +38,8 @@ use parquet::file::properties::WriterProperties;
 use roaring::RoaringBitmap;
 use tempfile::TempDir;
 
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest};
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::segment_query::{AggFunction, AggregateExpr, AggregationRequest};
 
 const NUM_ROW_GROUPS: u32 = 40;
 const ROWS_PER_GROUP: u32 = 2_000;

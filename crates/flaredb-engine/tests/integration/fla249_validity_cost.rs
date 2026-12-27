@@ -40,10 +40,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use roaring::RoaringBitmap;
-use rust_olap::bitmap_registry::{
+use flaredb_engine::bitmap_registry::{
     current_table_validity, invalidate_rows, new_bitmap_registry, register_bitmap, table_validity,
 };
+use roaring::RoaringBitmap;
 
 const ROWS_PER_SEGMENT: u32 = 1_000;
 const WARMUP_ITERATIONS: usize = 5;
@@ -55,7 +55,7 @@ fn segment_ids(count: usize) -> Vec<String> {
 
 fn registry_with_segments(
     count: usize,
-) -> (rust_olap::bitmap_registry::BitmapRegistry, Vec<String>) {
+) -> (flaredb_engine::bitmap_registry::BitmapRegistry, Vec<String>) {
     let registry = new_bitmap_registry();
     let ids = segment_ids(count);
     for id in &ids {

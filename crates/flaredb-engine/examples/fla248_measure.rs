@@ -113,7 +113,7 @@ fn rss_kib() -> u64 {
 /// that replace one derived limit to try another.
 fn offsets(read_ahead: usize) -> Vec<(&'static str, String)> {
     let mut settings: Vec<(&'static str, String)> =
-        rust_olap::ingestion::read_ahead::KafkaReadAhead::new(read_ahead)
+        flaredb_engine::ingestion::read_ahead::KafkaReadAhead::new(read_ahead)
             .expect("read-ahead in the accepted range")
             .settings()
             .into();

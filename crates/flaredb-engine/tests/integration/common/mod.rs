@@ -57,24 +57,26 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
-use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment_query::{AggFunction, AggregationRequest};
-use rust_olap::table_provider::FlareTable;
+use flaredb_engine::column_cache::DecodedColumnCache;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::segment_query::{AggFunction, AggregationRequest};
+use flaredb_engine::table_provider::FlareTable;
 
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::file_load::load_file;
-use rust_olap::index_state::SidecarKind;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
-use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::file_load::load_file;
+use flaredb_engine::index_state::SidecarKind;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::transform::{
+    TransformConfig, TransformExpression, TransformFunction,
+};
+use flaredb_engine::query_exec::MutableSegmentsRegistry;
+use flaredb_engine::query_path::{QueryPath, QueryPathInfo, extract_query_path};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 // ---------------------------------------------------------------------------
 // Plan rendering, normalisation, and snapshots (FLA-194, FLA-201)
@@ -317,16 +319,16 @@ pub fn explain_output_text(batches: &[datafusion::arrow::record_batch::RecordBat
 pub struct OptimizationTestHarness {
     pub ctx: SessionContext,
     pub catalog: Arc<RwLock<Catalog>>,
-    pub mutable_provider: Option<Arc<rust_olap::ingestion::live_table::LiveTable>>,
+    pub mutable_provider: Option<Arc<flaredb_engine::ingestion::live_table::LiveTable>>,
     /// Handle to the registered live mutable segment (when the harness was
     /// built with one), so tests can assert fan-out snapshot cache behavior.
     pub mutable_segment: Option<Arc<MutableSegment>>,
     /// Shared inverted-index LRU cache wired into the `SegmentQuery` path, so
     /// tests can assert how many inverted-index loads a query triggers
     /// (FLA-119: a non-inverted predicate column must trigger zero loads).
-    pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    pub inverted_cache: Arc<flaredb_engine::index_cache::InvertedIndexCache>,
     /// The one validity store: the in-memory registry the session reads.
-    pub bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
+    pub bitmaps: flaredb_engine::bitmap_registry::BitmapRegistry,
     pub tmp_dir: TempDir,
 }
 
@@ -532,7 +534,7 @@ impl OptimizationTestHarness {
 pub struct HarnessBuilder {
     pub upsert_mutable: bool,
     /// The table's upsert configuration.
-    pub upsert: Option<rust_olap::upsert::UpsertConfig>,
+    pub upsert: Option<flaredb_engine::upsert::UpsertConfig>,
     pub csv_content: String,
     pub table_name: String,
     pub star_tree_config: Option<StarTreeConfig>,
@@ -566,7 +568,7 @@ impl HarnessBuilder {
         self
     }
 
-    pub fn upsert(mut self, config: rust_olap::upsert::UpsertConfig) -> Self {
+    pub fn upsert(mut self, config: flaredb_engine::upsert::UpsertConfig) -> Self {
         self.upsert = Some(config);
         self
     }
@@ -636,10 +638,10 @@ impl HarnessBuilder {
 
         let catalog = new_harness_catalog(&data_dir);
 
-        let bloom_cfgs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>> =
+        let bloom_cfgs: Option<Vec<flaredb_engine::catalog::BloomFilterColumnConfig>> =
             self.bloom_columns.as_ref().map(|cols| {
                 cols.iter()
-                    .map(|column| rust_olap::catalog::BloomFilterColumnConfig {
+                    .map(|column| flaredb_engine::catalog::BloomFilterColumnConfig {
                         column: column.clone(),
                         fpp: 0.01,
                         ndv: None,
@@ -656,14 +658,14 @@ impl HarnessBuilder {
         // is built at load as it is in production.
         let sink = local_warehouse_sink(&data_dir).await;
         {
-            let (base_schema, _) = rust_olap::segment::read_source_batches(&csv_path, None)
+            let (base_schema, _) = flaredb_engine::segment::read_source_batches(&csv_path, None)
                 .await
                 .expect("read the source file schema");
             sink.create_table(
                 &catalog,
                 &self.table_name,
                 &base_schema,
-                rust_olap::table_settings::TableSettings {
+                flaredb_engine::table_settings::TableSettings {
                     star_tree: self.star_tree_config.clone(),
                     upsert: self.upsert.clone(),
                     inverted_columns: self.inverted_index_columns.clone(),
@@ -678,7 +680,7 @@ impl HarnessBuilder {
         }
 
         let registries =
-            rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store");
+            flaredb_engine::file_load::LoadRegistries::temporary().expect("temporary key store");
         if let Some(upsert) = &self.upsert {
             registries
                 .pk_index
@@ -768,7 +770,7 @@ impl HarnessBuilder {
         });
 
         let range_cache = self.range_index_columns.as_ref().map(|_| {
-            Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+            Arc::new(flaredb_engine::index_cache::RangeIndexCache::new(
                 256 * 1024 * 1024,
             ))
         });
@@ -791,8 +793,8 @@ impl HarnessBuilder {
         // the rewritten SegmentQuery path.
         let mut mutable_provider = None;
         if let Some(list) = mutable_table_list {
-            use rust_olap::ingestion::live_table::LiveTable;
-            use rust_olap::table_provider::FlareTable;
+            use flaredb_engine::ingestion::live_table::LiveTable;
+            use flaredb_engine::table_provider::FlareTable;
 
             let full_schema = {
                 let cat = catalog.read().unwrap();
@@ -822,7 +824,7 @@ impl HarnessBuilder {
             // Mirror recovery.rs: keep the live provider in the shared
             // table-provider registry other components (ingestion, file load,
             // indexer) consult.
-            rust_olap::ingestion::live_table::register_live_table(
+            flaredb_engine::ingestion::live_table::register_live_table(
                 &table_providers,
                 &self.table_name,
                 Arc::clone(&provider),
@@ -849,29 +851,29 @@ pub fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
 }
 
 /// Seal a CSV or Parquet file as one segment through the production
-/// [`seal_loaded`](rust_olap::file_load::seal_loaded), exactly as `.load` does:
+/// [`seal_loaded`](flaredb_engine::file_load::seal_loaded), exactly as `.load` does:
 /// one Iceberg commit into `sink`, a ULID segment id, and the sidecar indexes
 /// built from the file's rows. Returns the schema (derived columns included)
 /// and the segment's metadata; registering it in a catalog is the caller's.
 pub async fn seal_test_segment(
-    sink: &rust_olap::iceberg_sink::IcebergSink,
+    sink: &flaredb_engine::iceberg_sink::IcebergSink,
     data_dir: &Path,
     table_name: &str,
     source: &Path,
     transforms: Option<&[TransformConfig]>,
-    indexes: rust_olap::ingestion::flush::SealIndexConfig<'_>,
-    write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'_>,
+    indexes: flaredb_engine::ingestion::flush::SealIndexConfig<'_>,
+    write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig<'_>,
 ) -> (
     datafusion::arrow::datatypes::SchemaRef,
-    rust_olap::catalog::SegmentMetadata,
+    flaredb_engine::catalog::SegmentMetadata,
 ) {
-    let (schema, batches) = rust_olap::segment::read_source_batches(source, transforms)
+    let (schema, batches) = flaredb_engine::segment::read_source_batches(source, transforms)
         .await
         .expect("read the source file");
     ensure_iceberg_table(sink, table_name, &schema).await;
-    let metadata = rust_olap::file_load::seal_loaded(
+    let metadata = flaredb_engine::file_load::seal_loaded(
         sink,
-        rust_olap::file_load::LoadedSegment {
+        flaredb_engine::file_load::LoadedSegment {
             batches,
             table_name,
             data_dir,
@@ -942,7 +944,7 @@ pub async fn build_star_tree_for_sealed_segment(
         .map(|segment| segment.indexes.clone())
         .expect("segment in catalog");
     let generation =
-        rust_olap::index_state::next_generation(segment_dir, SidecarKind::StarTree, &indexes)
+        flaredb_engine::index_state::next_generation(segment_dir, SidecarKind::StarTree, &indexes)
             .expect("list the segment sidecars");
     let filename = SidecarKind::StarTree.file_name(None, generation);
     // Consume the generation before the file gets its name, like the indexer.
@@ -951,14 +953,14 @@ pub async fn build_star_tree_for_sealed_segment(
         .expect("catalog write")
         .advance_segment_index_generation(table, segment_id, SidecarKind::StarTree, generation)
         .expect("consume the generation");
-    let size = rust_olap::segment::build_star_tree_from_batches(
+    let size = flaredb_engine::segment::build_star_tree_from_batches(
         segment_dir,
         batches,
         config,
         transforms,
         &filename,
         segment_dir,
-        &rust_olap::star_tree::memory::BuildMemory::unbounded(),
+        &flaredb_engine::star_tree::memory::BuildMemory::unbounded(),
     )
     .expect("star-tree build should succeed");
     let config_hash = table_config_hash(catalog, table, config);
@@ -971,7 +973,7 @@ pub async fn build_star_tree_for_sealed_segment(
             table,
             segment_id,
             SidecarKind::StarTree,
-            Some(rust_olap::index_state::IndexState::built_now(
+            Some(flaredb_engine::index_state::IndexState::built_now(
                 config_hash,
                 Some(size),
                 generation,
@@ -982,19 +984,19 @@ pub async fn build_star_tree_for_sealed_segment(
     size
 }
 
-/// A [`ParquetSegment`](rust_olap::parquet_segment::ParquetSegment) over a
+/// A [`ParquetSegment`](flaredb_engine::parquet_segment::ParquetSegment) over a
 /// sealed segment: its data file is the committed Iceberg file the metadata
 /// records, and its indexes load lazily from `segment_dir` through caches that
 /// never evict.
 pub fn sealed_parquet_segment(
     segment_dir: PathBuf,
     schema: datafusion::arrow::datatypes::SchemaRef,
-    metadata: &rust_olap::catalog::SegmentMetadata,
-) -> rust_olap::parquet_segment::ParquetSegment {
-    use rust_olap::index_cache::{
+    metadata: &flaredb_engine::catalog::SegmentMetadata,
+) -> flaredb_engine::parquet_segment::ParquetSegment {
+    use flaredb_engine::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
-    rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
+    flaredb_engine::parquet_segment::ParquetSegment::with_index_cache_and_location(
         segment_dir,
         schema,
         None,
@@ -1060,7 +1062,7 @@ pub fn oracle_session() -> SessionContext {
 }
 
 /// The single test session builder. It calls
-/// `rust_olap::session::build_server_session`, the function `src/main.rs`
+/// `flaredb_engine::session::build_server_session`, the function `src/main.rs`
 /// wires the server's optimizer, planner, storage handles and `public` schema
 /// with, so a query plans here as it does on the server. Around it the harness
 /// builds the caches and `OlapSchema`. `None` for `s3_config` is a local-only
@@ -1084,14 +1086,14 @@ pub fn oracle_session() -> SessionContext {
 pub fn create_test_session(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
-    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    range_cache: Option<Arc<flaredb_engine::index_cache::RangeIndexCache>>,
     mutable_registry: Option<MutableSegmentsRegistry>,
-    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
-    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    s3_config: Option<Arc<flaredb_engine::object_storage::ObjectStorageConfig>>,
+    sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
 ) -> (
     SessionContext,
-    Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::live_table::LiveTableRegistry,
+    Arc<flaredb_engine::index_cache::InvertedIndexCache>,
+    flaredb_engine::ingestion::live_table::LiveTableRegistry,
 ) {
     create_test_session_with_bitmaps(
         catalog,
@@ -1100,7 +1102,7 @@ pub fn create_test_session(
         mutable_registry,
         s3_config,
         sink,
-        rust_olap::bitmap_registry::new_bitmap_registry(),
+        flaredb_engine::bitmap_registry::new_bitmap_registry(),
     )
 }
 
@@ -1109,15 +1111,15 @@ pub fn create_test_session(
 pub fn create_test_session_with_bitmaps(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
-    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    range_cache: Option<Arc<flaredb_engine::index_cache::RangeIndexCache>>,
     mutable_registry: Option<MutableSegmentsRegistry>,
-    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
-    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    s3_config: Option<Arc<flaredb_engine::object_storage::ObjectStorageConfig>>,
+    sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
+    bitmap_registry: flaredb_engine::bitmap_registry::BitmapRegistry,
 ) -> (
     SessionContext,
-    Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::live_table::LiveTableRegistry,
+    Arc<flaredb_engine::index_cache::InvertedIndexCache>,
+    flaredb_engine::ingestion::live_table::LiveTableRegistry,
 ) {
     create_test_session_with_bitmaps_and_runtime(
         catalog,
@@ -1137,34 +1139,34 @@ pub fn create_test_session_with_bitmaps(
 pub fn create_test_session_with_bitmaps_and_runtime(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
-    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    range_cache: Option<Arc<flaredb_engine::index_cache::RangeIndexCache>>,
     mutable_registry: Option<MutableSegmentsRegistry>,
-    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
-    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    s3_config: Option<Arc<flaredb_engine::object_storage::ObjectStorageConfig>>,
+    sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
+    bitmap_registry: flaredb_engine::bitmap_registry::BitmapRegistry,
     runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
 ) -> (
     SessionContext,
-    Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::live_table::LiveTableRegistry,
+    Arc<flaredb_engine::index_cache::InvertedIndexCache>,
+    flaredb_engine::ingestion::live_table::LiveTableRegistry,
 ) {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
     // `main.rs` always wires a range cache; create one when the caller (the
     // harness builder) did not supply one.
     let range_cache = range_cache.unwrap_or_else(|| {
-        Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+        Arc::new(flaredb_engine::index_cache::RangeIndexCache::new(
             256 * 1024 * 1024,
         ))
     });
-    let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
+    let column_cache = Arc::new(flaredb_engine::column_cache::DecodedColumnCache::new(
         256 * 1024 * 1024,
     ));
-    let table_providers = rust_olap::ingestion::live_table::new_live_table_registry();
+    let table_providers = flaredb_engine::ingestion::live_table::new_live_table_registry();
 
     let olap_schema = OlapSchema::new(
         Arc::clone(catalog),
@@ -1177,26 +1179,31 @@ pub fn create_test_session_with_bitmaps_and_runtime(
     // `build_object_store_config(&cli)?`.
     .with_object_store_config(s3_config.clone());
 
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
     // The statement capture comes from OlapSchema's live provider override, so
     // the planner no longer holds a mutable/provider registry of its own.
     let _ = mutable_registry;
-    let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {
-        // Pinned for cross-machine plan determinism (FLA-194 finding 1);
-        // `main.rs` leaves the machine default.
-        config: rust_olap::default_session_config().with_target_partitions(TEST_TARGET_PARTITIONS),
-        runtime_env,
-        schema: olap_schema,
-        catalog: Arc::clone(catalog),
-        data_dir: data_dir.to_path_buf(),
-        index_cache,
-        column_cache,
-        sink,
-        iceberg_registry: Arc::new(rust_olap::iceberg_startree::IcebergStarTreeRegistry::new()),
-        object_store: s3_config,
-    })
+    let ctx = flaredb_engine::session::build_server_session(
+        flaredb_engine::session::ServerSessionParts {
+            // Pinned for cross-machine plan determinism (FLA-194 finding 1);
+            // `main.rs` leaves the machine default.
+            config: flaredb_engine::default_session_config()
+                .with_target_partitions(TEST_TARGET_PARTITIONS),
+            runtime_env,
+            schema: olap_schema,
+            catalog: Arc::clone(catalog),
+            data_dir: data_dir.to_path_buf(),
+            index_cache,
+            column_cache,
+            sink,
+            iceberg_registry: Arc::new(
+                flaredb_engine::iceberg_startree::IcebergStarTreeRegistry::new(),
+            ),
+            object_store: s3_config,
+        },
+    )
     .expect("build FlareDB session");
     (ctx, inverted_cache, table_providers)
 }
@@ -1207,8 +1214,8 @@ pub async fn live_session(
     schema: &datafusion::arrow::datatypes::SchemaRef,
     partitions: &[Vec<RecordBatch>],
 ) -> (TempDir, SessionContext) {
-    use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
-    use rust_olap::table_provider::FlareTable;
+    use flaredb_engine::ingestion::live_table::{LiveTable, register_live_table};
+    use flaredb_engine::table_provider::FlareTable;
 
     let tmp = TempDir::new().expect("temp dir");
     let data_dir = tmp.path().join("data");
@@ -1240,7 +1247,7 @@ pub async fn live_session(
         Some(registry),
         None,
         sink,
-        rust_olap::bitmap_registry::new_bitmap_registry(),
+        flaredb_engine::bitmap_registry::new_bitmap_registry(),
     );
     let provider = Arc::new(
         LiveTable::new(Arc::clone(schema), Vec::new(), list)
@@ -1261,22 +1268,22 @@ pub async fn live_session(
 pub trait WithLiveIndexCaches {
     fn with_live_index_caches(
         self,
-        inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+        inverted_cache: &Arc<flaredb_engine::index_cache::InvertedIndexCache>,
     ) -> Self;
 }
 
-impl WithLiveIndexCaches for rust_olap::ingestion::live_table::LiveTable {
+impl WithLiveIndexCaches for flaredb_engine::ingestion::live_table::LiveTable {
     fn with_live_index_caches(
         self,
-        inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+        inverted_cache: &Arc<flaredb_engine::index_cache::InvertedIndexCache>,
     ) -> Self {
         self.with_index_caches(
-            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+            Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(0)),
             Some(Arc::clone(inverted_cache)),
-            Some(Arc::new(rust_olap::index_cache::BloomFilterCache::new(
-                64 * 1024 * 1024,
-            ))),
-            Some(Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+            Some(Arc::new(
+                flaredb_engine::index_cache::BloomFilterCache::new(64 * 1024 * 1024),
+            )),
+            Some(Arc::new(flaredb_engine::index_cache::RangeIndexCache::new(
                 256 * 1024 * 1024,
             ))),
         )
@@ -1294,18 +1301,18 @@ pub fn new_harness_catalog(data_dir: &Path) -> Arc<RwLock<Catalog>> {
 
 /// The caches a restarted server's startup step invalidates.
 pub struct RecoveryCaches {
-    pub star_tree: rust_olap::index_cache::StarTreeIndexCache,
-    pub inverted: rust_olap::index_cache::InvertedIndexCache,
-    pub bloom: rust_olap::index_cache::BloomFilterCache,
+    pub star_tree: flaredb_engine::index_cache::StarTreeIndexCache,
+    pub inverted: flaredb_engine::index_cache::InvertedIndexCache,
+    pub bloom: flaredb_engine::index_cache::BloomFilterCache,
 }
 
 impl RecoveryCaches {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            star_tree: rust_olap::index_cache::StarTreeIndexCache::new(1 << 20),
-            inverted: rust_olap::index_cache::InvertedIndexCache::new(1 << 20),
-            bloom: rust_olap::index_cache::BloomFilterCache::new(1 << 20),
+            star_tree: flaredb_engine::index_cache::StarTreeIndexCache::new(1 << 20),
+            inverted: flaredb_engine::index_cache::InvertedIndexCache::new(1 << 20),
+            bloom: flaredb_engine::index_cache::BloomFilterCache::new(1 << 20),
         }
     }
 }
@@ -1320,8 +1327,8 @@ impl Default for RecoveryCaches {
 /// and the upsert key indexes.
 pub struct RecoveredTables {
     pub catalog: Arc<RwLock<Catalog>>,
-    pub bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
-    pub pk: rust_olap::upsert::PkIndexRegistry,
+    pub bitmaps: flaredb_engine::bitmap_registry::BitmapRegistry,
+    pub pk: flaredb_engine::upsert::PkIndexRegistry,
 }
 
 /// Rebuild the in-memory catalog and every committed segment from Iceberg — the
@@ -1329,11 +1336,11 @@ pub struct RecoveredTables {
 /// catalog load or a recovery fails: a test must not serve from partial state.
 pub async fn recover_from_iceberg(
     data_dir: &Path,
-    sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
+    sink: &Arc<flaredb_engine::iceberg_sink::IcebergSink>,
     caches: &RecoveryCaches,
 ) -> RecoveredTables {
-    let store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
-        rust_olap::upsert::key_store::MIN_BUDGET_BYTES,
+    let store = flaredb_engine::upsert::key_store::UpsertKeyStore::open_temporary(
+        flaredb_engine::upsert::key_store::MIN_BUDGET_BYTES,
     )
     .unwrap();
     recover_from_iceberg_in(data_dir, sink, caches, &store).await
@@ -1343,23 +1350,23 @@ pub async fn recover_from_iceberg(
 /// its own `--upsert-key-memory`.
 pub async fn recover_from_iceberg_in(
     data_dir: &Path,
-    sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
+    sink: &Arc<flaredb_engine::iceberg_sink::IcebergSink>,
     caches: &RecoveryCaches,
-    store: &Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
+    store: &Arc<flaredb_engine::upsert::key_store::UpsertKeyStore>,
 ) -> RecoveredTables {
     let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
-    let bitmaps = rust_olap::bitmap_registry::new_accounted_bitmap_registry(store.pool());
-    let pk = rust_olap::upsert::new_pk_index_registry(store);
+    let bitmaps = flaredb_engine::bitmap_registry::new_accounted_bitmap_registry(store.pool());
+    let pk = flaredb_engine::upsert::new_pk_index_registry(store);
     let definitions =
-        rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
+        flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
             .await
             .expect("load the catalog from Iceberg")
             .failures;
     assert!(definitions.is_empty(), "catalog loads: {definitions:?}");
-    let failures = rust_olap::committed_recovery::recover_committed_tables(
+    let failures = flaredb_engine::committed_recovery::recover_committed_tables(
         data_dir,
         &catalog,
-        rust_olap::committed_recovery::RecoveryTargets {
+        flaredb_engine::committed_recovery::RecoveryTargets {
             sink: sink.as_ref(),
             bitmap_registry: &bitmaps,
             pk_index_registry: &pk,
@@ -1381,10 +1388,12 @@ pub async fn recover_from_iceberg_in(
 
 /// A writer sink over a file catalog with a local warehouse, both under
 /// `data_dir` — what the server opens without `--iceberg-warehouse`.
-pub async fn local_warehouse_sink(data_dir: &Path) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
+pub async fn local_warehouse_sink(
+    data_dir: &Path,
+) -> Arc<flaredb_engine::iceberg_sink::IcebergSink> {
     std::fs::create_dir_all(data_dir).expect("create data dir");
     Arc::new(
-        rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+        flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
             data_dir, None, "flaredb", None,
         )
         .await
@@ -1395,7 +1404,7 @@ pub async fn local_warehouse_sink(data_dir: &Path) -> Arc<rust_olap::iceberg_sin
 /// A real sink over its own empty warehouse under `data_dir`, for a hand-built
 /// session whose planner needs the writer's sink but whose segments were sealed
 /// through another one (the catalog lock admits one sink per directory).
-pub fn planner_sink(data_dir: impl AsRef<Path>) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
+pub fn planner_sink(data_dir: impl AsRef<Path>) -> Arc<flaredb_engine::iceberg_sink::IcebergSink> {
     // One directory per call: a session of the same test may already hold one.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = data_dir.as_ref().join(format!(
@@ -1419,13 +1428,13 @@ pub fn planner_sink(data_dir: impl AsRef<Path>) -> Arc<rust_olap::iceberg_sink::
 /// store of `config`; the catalog pointers and lock live under `data_dir`.
 pub async fn s3_warehouse_sink(
     data_dir: &Path,
-    config: &rust_olap::object_storage::ObjectStorageConfig,
+    config: &flaredb_engine::object_storage::ObjectStorageConfig,
     prefix: &str,
-) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
+) -> Arc<flaredb_engine::iceberg_sink::IcebergSink> {
     std::fs::create_dir_all(data_dir).expect("create data dir");
     let warehouse = format!("s3://{}/{prefix}", config.bucket);
     Arc::new(
-        rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+        flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
             data_dir,
             Some(&warehouse),
             "flaredb",
@@ -1445,8 +1454,8 @@ pub struct SealSpec<'a> {
     batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     partition: i32,
     offset: i64,
-    indexes: rust_olap::ingestion::flush::SealIndexConfig<'a>,
-    write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'a>,
+    indexes: flaredb_engine::ingestion::flush::SealIndexConfig<'a>,
+    write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig<'a>,
 }
 
 impl<'a> SealSpec<'a> {
@@ -1467,19 +1476,22 @@ impl<'a> SealSpec<'a> {
             batches,
             partition,
             offset,
-            indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
-            write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            indexes: flaredb_engine::ingestion::flush::SealIndexConfig::default(),
+            write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
         }
     }
 
-    pub fn indexes(mut self, indexes: rust_olap::ingestion::flush::SealIndexConfig<'a>) -> Self {
+    pub fn indexes(
+        mut self,
+        indexes: flaredb_engine::ingestion::flush::SealIndexConfig<'a>,
+    ) -> Self {
         self.indexes = indexes;
         self
     }
 
     pub fn write_config(
         mut self,
-        write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'a>,
+        write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig<'a>,
     ) -> Self {
         self.write_config = write_config;
         self
@@ -1492,7 +1504,7 @@ impl<'a> SealSpec<'a> {
 /// # Panics
 /// If the Iceberg catalog cannot be read or the table cannot be created.
 pub async fn ensure_iceberg_table(
-    sink: &rust_olap::iceberg_sink::IcebergSink,
+    sink: &flaredb_engine::iceberg_sink::IcebergSink,
     table: &str,
     schema: &datafusion::arrow::datatypes::Schema,
 ) {
@@ -1504,7 +1516,7 @@ pub async fn ensure_iceberg_table(
         sink.create_iceberg_table(
             table,
             schema,
-            &rust_olap::table_settings::TableSettings::default(),
+            &flaredb_engine::table_settings::TableSettings::default(),
             "fixture-native-uuid",
         )
         .await
@@ -1514,23 +1526,23 @@ pub async fn ensure_iceberg_table(
 
 /// Seal `spec` through the production `seal_segment`.
 pub async fn seal_with(
-    sink: &rust_olap::iceberg_sink::IcebergSink,
+    sink: &flaredb_engine::iceberg_sink::IcebergSink,
     spec: SealSpec<'_>,
-) -> rust_olap::catalog::SegmentMetadata {
+) -> flaredb_engine::catalog::SegmentMetadata {
     ensure_iceberg_table(sink, spec.table, &spec.schema).await;
-    let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(
+    let watermark = flaredb_engine::iceberg_sink::OffsetWatermark::new(
         spec.table,
         vec![(spec.partition, spec.offset)],
     );
-    rust_olap::ingestion::flush::seal_segment(
+    flaredb_engine::ingestion::flush::seal_segment(
         sink,
-        rust_olap::ingestion::flush::SealInput {
+        flaredb_engine::ingestion::flush::SealInput {
             batches: spec.batches,
             table_name: spec.table,
             data_dir: spec.data_dir,
             schema: spec.schema,
             indexes: spec.indexes,
-            segment_id: rust_olap::ingestion::flush::streaming_segment_id(
+            segment_id: flaredb_engine::ingestion::flush::streaming_segment_id(
                 spec.table,
                 spec.partition,
                 spec.offset,
@@ -1551,14 +1563,14 @@ pub async fn seal_with(
 
 /// [`seal_with`] with no sidecar indexes and default write options.
 pub async fn seal_plain(
-    sink: &rust_olap::iceberg_sink::IcebergSink,
+    sink: &flaredb_engine::iceberg_sink::IcebergSink,
     data_dir: &Path,
     table: &str,
     schema: datafusion::arrow::datatypes::SchemaRef,
     batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     partition: i32,
     offset: i64,
-) -> rust_olap::catalog::SegmentMetadata {
+) -> flaredb_engine::catalog::SegmentMetadata {
     seal_with(
         sink,
         SealSpec::new(data_dir, table, schema, batches, partition, offset),
@@ -1570,13 +1582,13 @@ pub async fn seal_plain(
 /// `tables/{table}/{segment}/data.parquet` key of the in-memory store and
 /// describe it as a catalog segment. The caller registers it.
 pub async fn put_native_s3_segment(
-    config: &rust_olap::object_storage::ObjectStorageConfig,
+    config: &flaredb_engine::object_storage::ObjectStorageConfig,
     table: &str,
     schema: &datafusion::arrow::datatypes::SchemaRef,
     batch: &datafusion::arrow::record_batch::RecordBatch,
     partition: i32,
     offset: i64,
-) -> rust_olap::catalog::SegmentMetadata {
+) -> flaredb_engine::catalog::SegmentMetadata {
     let segment_id = format!("{table}__p{partition}__o{offset}");
     let mut buffer = Vec::new();
     let mut writer =
@@ -1585,14 +1597,14 @@ pub async fn put_native_s3_segment(
     writer.write(batch).expect("write batch");
     writer.close().expect("close Parquet writer");
     let size_bytes = u64::try_from(buffer.len()).expect("size fits u64");
-    rust_olap::object_storage::put_object_bytes(
+    flaredb_engine::object_storage::put_object_bytes(
         config,
         &config.segment_key(table, &segment_id),
         buffer,
     )
     .await
     .expect("upload the segment object");
-    rust_olap::catalog::SegmentMetadata {
+    flaredb_engine::catalog::SegmentMetadata {
         id: segment_id.clone(),
         row_count: batch.num_rows(),
         size_bytes,
@@ -1607,18 +1619,18 @@ pub async fn put_native_s3_segment(
 pub fn sealed_segment(
     data_dir: &Path,
     table: &str,
-    meta: &rust_olap::catalog::SegmentMetadata,
+    meta: &flaredb_engine::catalog::SegmentMetadata,
     schema: datafusion::arrow::datatypes::SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
-) -> Arc<rust_olap::parquet_segment::ParquetSegment> {
-    use rust_olap::index_cache::{
+) -> Arc<flaredb_engine::parquet_segment::ParquetSegment> {
+    use flaredb_engine::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
     let star_tree_hash = star_tree_config
         .as_ref()
         .map(|config| config_hash(config, &schema));
     Arc::new(
-        rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
+        flaredb_engine::parquet_segment::ParquetSegment::with_index_cache_and_location(
             data_dir.join("tables").join(table).join(&meta.id),
             schema,
             star_tree_config,
@@ -1632,7 +1644,7 @@ pub fn sealed_segment(
             meta.size_bytes,
         )
         .with_index_catalog(
-            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            Arc::new(flaredb_engine::index_catalog::ManifestIndexCatalog::empty()),
             table,
             meta.indexes.clone(),
             star_tree_hash.as_deref(),
@@ -1646,7 +1658,7 @@ pub fn sealed_segment(
 pub struct SealedIndexes {
     pub star_tree: Option<StarTreeConfig>,
     pub inverted: Option<Vec<String>>,
-    pub bloom: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>>,
+    pub bloom: Option<Vec<flaredb_engine::catalog::BloomFilterColumnConfig>>,
     pub range: Option<Vec<String>>,
 }
 
@@ -1654,8 +1666,8 @@ pub struct SealedIndexes {
 /// sink kept so a test can read the Iceberg commits back.
 pub struct SealedFixture {
     pub harness: OptimizationTestHarness,
-    pub sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    pub segments: Vec<rust_olap::catalog::SegmentMetadata>,
+    pub sink: Arc<flaredb_engine::iceberg_sink::IcebergSink>,
+    pub segments: Vec<flaredb_engine::catalog::SegmentMetadata>,
     pub data_dir: PathBuf,
     pub schema: datafusion::arrow::datatypes::SchemaRef,
 }
@@ -1686,7 +1698,7 @@ pub async fn build_sealed_fixture(
         &catalog,
         table,
         &schema,
-        rust_olap::table_settings::TableSettings {
+        flaredb_engine::table_settings::TableSettings {
             star_tree: indexes.star_tree.clone(),
             inverted_columns: indexes.inverted.clone(),
             bloom_columns: indexes.bloom.clone(),
@@ -1702,12 +1714,12 @@ pub async fn build_sealed_fixture(
         let meta = seal_with(
             &sink,
             SealSpec::new(&data_dir, table, Arc::clone(&schema), batches, 0, offset)
-                .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+                .indexes(flaredb_engine::ingestion::flush::SealIndexConfig {
                     star_tree: indexes.star_tree.as_ref(),
                     inverted_index_columns: indexes.inverted.as_deref(),
                     range_index_columns: indexes.range.as_deref(),
                 })
-                .write_config(rust_olap::iceberg_sink::SegmentWriteConfig {
+                .write_config(flaredb_engine::iceberg_sink::SegmentWriteConfig {
                     bloom_filter_columns: indexes.bloom.as_deref(),
                     ..Default::default()
                 }),
@@ -1733,7 +1745,7 @@ pub async fn build_sealed_fixture(
         ));
         registry
     });
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
     let (ctx, inverted_cache, table_providers) = create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
@@ -1745,8 +1757,8 @@ pub async fn build_sealed_fixture(
     );
     let mut mutable_provider = None;
     if let Some(list) = mutable_list {
-        use rust_olap::ingestion::live_table::LiveTable;
-        use rust_olap::table_provider::FlareTable;
+        use flaredb_engine::ingestion::live_table::LiveTable;
+        use flaredb_engine::table_provider::FlareTable;
         let empty = Vec::new();
         let provider = Arc::new(
             LiveTable::new(Arc::clone(&schema), empty, list)
@@ -1764,8 +1776,12 @@ pub async fn build_sealed_fixture(
                 as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .expect("register mutable table provider override");
-        rust_olap::ingestion::live_table::register_live_table(&table_providers, table, provider)
-            .expect("register mutable table provider in planner registry");
+        flaredb_engine::ingestion::live_table::register_live_table(
+            &table_providers,
+            table,
+            provider,
+        )
+        .expect("register mutable table provider in planner registry");
     }
     SealedFixture {
         harness: OptimizationTestHarness {
@@ -1788,9 +1804,11 @@ pub async fn build_sealed_fixture(
 /// (the same `IN_MEMORY_ENDPOINT` + fixed test credentials that suite uses).
 /// Registering the resulting config on a session mirrors `main.rs` with
 /// `--s3-endpoint`/`--s3-bucket` pointed at the in-memory store.
-pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::ObjectStorageConfig> {
-    Arc::new(rust_olap::object_storage::ObjectStorageConfig {
-        endpoint: rust_olap::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+pub fn in_memory_s3_config(
+    bucket: &str,
+) -> Arc<flaredb_engine::object_storage::ObjectStorageConfig> {
+    Arc::new(flaredb_engine::object_storage::ObjectStorageConfig {
+        endpoint: flaredb_engine::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
         bucket: bucket.to_owned(),
         access_key_id: "test".to_owned(),
         secret_access_key: "test".to_owned(),
@@ -1905,7 +1923,7 @@ pub async fn build_s3_plan_harness(
         &catalog,
         table,
         &schema,
-        rust_olap::table_settings::TableSettings {
+        flaredb_engine::table_settings::TableSettings {
             star_tree: star_tree_config.clone(),
             ..Default::default()
         },
@@ -1915,7 +1933,7 @@ pub async fn build_s3_plan_harness(
     let meta = seal_with(
         &sink,
         SealSpec::new(&data_dir, table, schema, batches, 0, 0).indexes(
-            rust_olap::ingestion::flush::SealIndexConfig {
+            flaredb_engine::ingestion::flush::SealIndexConfig {
                 star_tree: star_tree_config.as_ref(),
                 ..Default::default()
             },
@@ -1928,7 +1946,7 @@ pub async fn build_s3_plan_harness(
         cat.add_segment(table, meta).expect("add segment");
     }
 
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let bitmaps = flaredb_engine::bitmap_registry::new_bitmap_registry();
     let (ctx, inverted_cache, _table_providers) = create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
@@ -2348,7 +2366,7 @@ pub fn delete_star_tree_indexes(h: &OptimizationTestHarness, table: &str) {
             .set_segment_index(
                 table,
                 &segment.id,
-                rust_olap::index_state::SidecarKind::StarTree,
+                flaredb_engine::index_state::SidecarKind::StarTree,
                 None,
             )
             .expect("clear recorded star-tree");
@@ -2368,7 +2386,7 @@ pub async fn build_fla90_scan_harness() -> OptimizationTestHarness {
         .await;
 
     h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        .register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
 
     delete_star_tree_indexes(&h, "events");
 
@@ -2622,7 +2640,7 @@ pub async fn fla189_harness(hot: &str, partial: bool) -> OptimizationTestHarness
     let harness = builder.build().await;
     harness
         .ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        .register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
     harness
 }
 
@@ -2924,7 +2942,7 @@ pub async fn build_hll_grouped_deeper_dim_harness() -> OptimizationTestHarness {
         .build()
         .await;
     h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        .register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
     h
 }
 
@@ -2965,7 +2983,7 @@ pub async fn build_hll_multi_segment_harness() -> OptimizationTestHarness {
         .build()
         .await;
     h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        .register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
     h
 }
 
@@ -3578,8 +3596,8 @@ pub fn unbounded_pool() -> &'static Arc<dyn datafusion::execution::memory_pool::
 
 /// What a foreign table's index build uses, for tests: a data directory under
 /// the system's temporary one and an unlimited pool.
-pub fn build_resources() -> rust_olap::iceberg_startree::build::BuildResources {
-    rust_olap::iceberg_startree::build::BuildResources {
+pub fn build_resources() -> flaredb_engine::iceberg_startree::build::BuildResources {
+    flaredb_engine::iceberg_startree::build::BuildResources {
         data_dir: std::env::temp_dir().join("flaredb-test-index-builds"),
         memory_pool: Arc::clone(unbounded_pool()),
     }
@@ -3678,7 +3696,7 @@ pub async fn scan_aggregate(
     let (mut config, runtime) = match execution {
         Some((config, runtime)) => (config, Some(runtime)),
         None => (
-            rust_olap::default_session_config(),
+            flaredb_engine::default_session_config(),
             cache
                 .and_then(|cache| cache.memory_pool())
                 .map(|pool| RuntimeEnvBuilder::new().with_memory_pool(pool).build_arc())
@@ -3692,7 +3710,7 @@ pub async fn scan_aggregate(
         Some(runtime) => SessionContext::new_with_config_rt(config, runtime),
         None => SessionContext::new_with_config(config),
     };
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    ctx.register_udaf(flaredb_engine::udaf::distinctcounthll_udaf_owned());
     let schema = segment.scan_provider().schema();
     let table =
         FlareTable::new(schema, vec![Arc::new(segment.clone())]).with_complete_column_scans();
@@ -3728,7 +3746,7 @@ pub fn config_hash(
 
 /// [`config_hash`] over the registered schema of `table`.
 pub fn table_config_hash(
-    catalog: &std::sync::RwLock<rust_olap::catalog::Catalog>,
+    catalog: &std::sync::RwLock<flaredb_engine::catalog::Catalog>,
     table: &str,
     config: &StarTreeConfig,
 ) -> String {
@@ -3743,10 +3761,13 @@ pub fn table_config_hash(
 /// columns, then the stored state columns of each metric in `metrics`. Several
 /// rows can belong to one group; `DataFusion`'s final aggregate merges them.
 pub fn star_tree_states(
-    index: &rust_olap::star_tree::builder::StarTreeIndex,
-    predicates: &[rust_olap::star_tree::query::DimensionPredicate],
+    index: &flaredb_engine::star_tree::builder::StarTreeIndex,
+    predicates: &[flaredb_engine::star_tree::query::DimensionPredicate],
     group_by: &[String],
-    metrics: &[(String, rust_olap::star_tree::config::AggregationFunction)],
+    metrics: &[(
+        String,
+        flaredb_engine::star_tree::config::AggregationFunction,
+    )],
 ) -> (
     Vec<datafusion::arrow::array::ArrayRef>,
     Vec<datafusion::arrow::array::ArrayRef>,
@@ -3761,7 +3782,7 @@ pub fn star_tree_states(
                 .unwrap_or_else(|| panic!("metric ({column}, {function:?}) is not in the index"))
         })
         .collect();
-    let mut selection = rust_olap::star_tree::query::StarTreeQuerier::new(index)
+    let mut selection = flaredb_engine::star_tree::query::StarTreeQuerier::new(index)
         .select(predicates, &[], &[], &[], group_by)
         .expect("select from the star-tree");
     let mut parts = Vec::new();
@@ -3789,8 +3810,8 @@ pub fn star_tree_states(
 /// `COUNT` per group answered by a star-tree alone: the requested group columns
 /// (strings), then one count per column of `columns`.
 pub fn star_tree_counts(
-    index: &rust_olap::star_tree::builder::StarTreeIndex,
-    predicates: &[rust_olap::star_tree::query::DimensionPredicate],
+    index: &flaredb_engine::star_tree::builder::StarTreeIndex,
+    predicates: &[flaredb_engine::star_tree::query::DimensionPredicate],
     group_by: &[String],
     columns: &[&str],
 ) -> RecordBatch {
@@ -3802,7 +3823,7 @@ pub fn star_tree_counts(
         .map(|column| {
             (
                 (*column).to_owned(),
-                rust_olap::star_tree::config::AggregationFunction::Count,
+                flaredb_engine::star_tree::config::AggregationFunction::Count,
             )
         })
         .collect();

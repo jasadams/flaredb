@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use common::{build_indexed_harness, clickstream_star_tree_config};
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::physical_plan::ExecutionPlan;
-use rust_olap::index_state::{IndexRecord, SidecarKind};
-use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::query_exec::{QUERY_STATS, QueryStats, QueryStatsSlot};
+use flaredb_engine::index_state::{IndexRecord, SidecarKind};
+use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use flaredb_engine::query_exec::{QUERY_STATS, QueryStats, QueryStatsSlot};
 
 /// Wait until the background indexer has completed every submitted job.
 async fn drain_indexer(indexer: &mut BackgroundIndexer, jobs: usize) {

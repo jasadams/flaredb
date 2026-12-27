@@ -48,16 +48,16 @@ use tempfile::TempDir;
 
 use crate::common;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::index_cache::{
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::query_exec::{QUERY_STATS, QueryStats};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::star_tree::planner::StarTreePlanner;
+use flaredb_engine::ingestion::flush::SealIndexConfig;
+use flaredb_engine::query_exec::{QUERY_STATS, QueryStats};
+use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use flaredb_engine::star_tree::planner::StarTreePlanner;
 
 /// Budget large enough that nothing is evicted within a single query.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -152,14 +152,14 @@ impl Harness {
                     inverted_index_columns: Some(&inverted_cols),
                     range_index_columns: None,
                 },
-                rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+                flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
             )
             .await;
 
-            let recorded = rust_olap::index_state::recorded_sidecar(
+            let recorded = flaredb_engine::index_state::recorded_sidecar(
                 &data_dir.join("tables").join("t").join(&meta.id),
                 &meta.indexes,
-                rust_olap::index_state::SidecarKind::Inverted,
+                flaredb_engine::index_state::SidecarKind::Inverted,
                 None,
             )
             .expect("the seal records its inverted index");
@@ -208,31 +208,34 @@ impl Harness {
     /// `QUERY_STATS` slot plus the single-row COUNT value.
     async fn execute(&self, sql: &str) -> ExecOutcome {
         let (stats, count) = QUERY_STATS
-            .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-                let df = self
-                    .ctx
-                    .sql(sql)
-                    .await
-                    .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
-                let batches = df
-                    .collect()
-                    .await
-                    .unwrap_or_else(|e| panic!("collect failed for: {sql}\nerror: {e}"));
-                let count = batches
-                    .iter()
-                    .find(|b| b.num_rows() > 0)
-                    .map(|b| {
-                        b.column(0)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .expect("COUNT(*) result column should be Int64")
-                            .value(0)
-                    })
-                    .unwrap_or(0);
-                let stats =
-                    QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
-                (stats, count)
-            })
+            .scope(
+                flaredb_engine::query_exec::QueryStatsSlot::default(),
+                async {
+                    let df = self
+                        .ctx
+                        .sql(sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+                    let batches = df
+                        .collect()
+                        .await
+                        .unwrap_or_else(|e| panic!("collect failed for: {sql}\nerror: {e}"));
+                    let count = batches
+                        .iter()
+                        .find(|b| b.num_rows() > 0)
+                        .map(|b| {
+                            b.column(0)
+                                .as_any()
+                                .downcast_ref::<Int64Array>()
+                                .expect("COUNT(*) result column should be Int64")
+                                .value(0)
+                        })
+                        .unwrap_or(0);
+                    let stats =
+                        QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
+                    (stats, count)
+                },
+            )
             .await;
 
         let stats = stats.expect("QUERY_STATS should be populated for a SegmentQuery execution");
@@ -262,9 +265,12 @@ fn build_session(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    let parts = flaredb_engine::session::SessionParts::new(
+        optimizer,
+        query_planner,
+        Arc::clone(&planner_sink),
+    );
+    let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))

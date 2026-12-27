@@ -17,16 +17,16 @@ use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use tokio::sync::Notify;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::health::{HealthRegistry, TableHealth};
-use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark};
-use rust_olap::ingestion::config::IngestionConfig;
-use rust_olap::ingestion::live_table::LiveTable;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::reservation::{IngestMemoryReservation, IngestReservationError};
-use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
-use rust_olap::ingestion::transform::TransformConfig;
-use rust_olap::upsert::manager::PartitionUpsertManager;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::health::{HealthRegistry, TableHealth};
+use flaredb_engine::iceberg_sink::{IcebergSink, OffsetWatermark};
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::ingestion::live_table::LiveTable;
+use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::reservation::{IngestMemoryReservation, IngestReservationError};
+use flaredb_engine::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
+use flaredb_engine::ingestion::transform::TransformConfig;
+use flaredb_engine::upsert::manager::PartitionUpsertManager;
 
 /// Health status of a table whose topic does not exist yet.
 pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
@@ -42,7 +42,7 @@ pub struct TableSource {
     pub provider: Arc<LiveTable>,
     pub upsert_manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
     pub health_registry: HealthRegistry,
-    pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    pub bitmap_registry: flaredb_engine::bitmap_registry::BitmapRegistry,
     pub iceberg_sink: Arc<IcebergSink>,
     pub runtime: Arc<IngestionRuntime>,
     /// The offsets Iceberg recorded for partitions this table already had.
@@ -63,7 +63,7 @@ pub struct LiveSource {
     partitions: AtomicI32,
 }
 
-impl rust_olap::file_load::TableStreams for LiveSource {
+impl flaredb_engine::file_load::TableStreams for LiveSource {
     fn tasks(&self) -> Vec<Arc<IngestionTask>> {
         Self::tasks(self)
     }

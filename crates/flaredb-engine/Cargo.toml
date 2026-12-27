@@ -7,9 +7,6 @@ rust-version.workspace = true
 # One integration-test binary: every file under tests/integration/ is a module.
 autotests = false
 
-[lib]
-name = "rust_olap"
-
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"

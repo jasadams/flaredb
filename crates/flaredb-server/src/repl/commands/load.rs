@@ -3,11 +3,11 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 
-use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadProgress, LoadRegistries, load_files};
-use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::index_state::SidecarKind;
-use rust_olap::ingestion::flush::IndexFailure;
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::file_load::{LoadProgress, LoadRegistries, load_files};
+use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::index_state::SidecarKind;
+use flaredb_engine::ingestion::flush::IndexFailure;
 
 /// `.load <path> <table_name>`: a file, a directory or a glob. Prints each file as
 /// it is loaded and the total.
@@ -85,7 +85,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use rust_olap::catalog::BloomFilterColumnConfig;
+    use flaredb_engine::catalog::BloomFilterColumnConfig;
 
     use super::*;
     use crate::recovery::{TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs};
@@ -110,19 +110,23 @@ mod tests {
             &catalog,
             "events",
             &schema,
-            rust_olap::table_settings::TableSettings {
+            flaredb_engine::table_settings::TableSettings {
                 inverted_columns: Some(vec!["name".to_owned()]),
                 bloom_columns: Some(vec![BloomFilterColumnConfig {
                     column: "name".to_owned(),
                     fpp: 0.01,
                     ndv: None,
                 }]),
-                star_tree: Some(rust_olap::star_tree::StarTreeConfig {
+                star_tree: Some(flaredb_engine::star_tree::StarTreeConfig {
                     dimensions_split_order: vec!["name".to_owned()],
-                    metric_aggregations: vec![rust_olap::star_tree::config::MetricAggregation {
-                        column: "id".to_owned(),
-                        functions: vec![rust_olap::star_tree::config::AggregationFunction::Sum],
-                    }],
+                    metric_aggregations: vec![
+                        flaredb_engine::star_tree::config::MetricAggregation {
+                            column: "id".to_owned(),
+                            functions: vec![
+                                flaredb_engine::star_tree::config::AggregationFunction::Sum,
+                            ],
+                        },
+                    ],
                     max_leaf_records: 2,
                 }),
                 ..Default::default()
@@ -211,7 +215,7 @@ mod tests {
         // Restart: reopen the data directory and look for index recovery work.
         let reopened = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         let restarted_sink = local_sink(&data_dir).await;
-        rust_olap::committed_recovery::load_catalog_from_iceberg(&reopened, &restarted_sink)
+        flaredb_engine::committed_recovery::load_catalog_from_iceberg(&reopened, &restarted_sink)
             .await
             .expect("rebuild the tables from Iceberg");
         let reopened = reopened.read().unwrap();
@@ -510,9 +514,9 @@ mod tests {
                     Field::new("id", DataType::Int64, true),
                     Field::new("name", DataType::Utf8View, true),
                 ]),
-                rust_olap::table_settings::TableSettings {
-                    upsert: Some(rust_olap::upsert::UpsertConfig {
-                        mode: rust_olap::upsert::UpsertMode::Full,
+                flaredb_engine::table_settings::TableSettings {
+                    upsert: Some(flaredb_engine::upsert::UpsertConfig {
+                        mode: flaredb_engine::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
                     }),
@@ -529,8 +533,8 @@ mod tests {
             .pk_index
             .create_table_index(
                 "keyed",
-                &rust_olap::upsert::UpsertConfig {
-                    mode: rust_olap::upsert::UpsertMode::Full,
+                &flaredb_engine::upsert::UpsertConfig {
+                    mode: flaredb_engine::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
                 },
@@ -561,7 +565,7 @@ mod tests {
         // part-1 (second segment) held keys 2 and 3: key 2 is now invalid there;
         // part-3 (fourth) keeps both of its rows.
         let valid = |segment: &str| -> Vec<u32> {
-            rust_olap::bitmap_registry::get_bitmap(&registries.bitmaps, "keyed", segment)
+            flaredb_engine::bitmap_registry::get_bitmap(&registries.bitmaps, "keyed", segment)
                 .unwrap()
                 .iter()
                 .collect()

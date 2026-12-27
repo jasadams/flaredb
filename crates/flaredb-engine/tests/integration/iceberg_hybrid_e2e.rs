@@ -20,7 +20,7 @@
 //!      catalog.**
 //!
 //! Each registers the committed segment the faithful single-copy way:
-//! [`rust_olap::ingestion::flush::seal_segment`] — one seal that commits to
+//! [`flaredb_engine::ingestion::flush::seal_segment`] — one seal that commits to
 //! Iceberg, builds the local star-tree, and records the S3 `parquet_location`.
 //!
 //! The writer's own file catalog serves them, with an `s3://` warehouse in the
@@ -37,17 +37,19 @@ use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::iceberg_sink::{
+use flaredb_engine::catalog::{Catalog, SegmentMetadata};
+use flaredb_engine::iceberg_sink::{
     IcebergSink, OWNED_CATALOG_NAME, OffsetWatermark, SegmentWriteConfig,
 };
-use rust_olap::iceberg_startree::IcebergStarTreeRegistry;
-use rust_olap::iceberg_startree::build::IcebergStarTreeBuildJob;
-use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::object_storage::ObjectStorageConfig;
-use rust_olap::object_storage::list_object_keys;
-use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::iceberg_startree::IcebergStarTreeRegistry;
+use flaredb_engine::iceberg_startree::build::IcebergStarTreeBuildJob;
+use flaredb_engine::ingestion::flush::{
+    SealIndexConfig, SealInput, seal_segment, streaming_segment_id,
+};
+use flaredb_engine::object_storage::ObjectStorageConfig;
+use flaredb_engine::object_storage::list_object_keys;
+use flaredb_engine::query_path::{QueryPath, QueryPathInfo, extract_query_path};
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 const SEGMENT_ID: &str = "events__p0__o100";
 
@@ -344,10 +346,10 @@ impl Engine {
             "single-copy meta must record the Iceberg data-file URL"
         );
         // The writer built the local star-tree even though the data is in Iceberg.
-        let recorded = rust_olap::index_state::recorded_sidecar(
+        let recorded = flaredb_engine::index_state::recorded_sidecar(
             &self.data_dir.join("tables").join("events").join(&meta.id),
             &meta.indexes,
-            rust_olap::index_state::SidecarKind::StarTree,
+            flaredb_engine::index_state::SidecarKind::StarTree,
             None,
         )
         .expect("the seal records its star-tree");
@@ -487,7 +489,7 @@ async fn a_superseded_build_is_discarded_without_an_object_or_error() {
     );
     assert_eq!(
         registry.status(&qualified, snapshot),
-        Some(rust_olap::iceberg_startree::registry::IcebergStarTreeStatus::Pending),
+        Some(flaredb_engine::iceberg_startree::registry::IcebergStarTreeStatus::Pending),
         "a stale build must not become Ready"
     );
 }

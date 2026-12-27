@@ -20,7 +20,7 @@ async fn fla189_http_managed_streaming_uses_sealed_indexes() {
             start_time: std::time::Instant::now(),
             ingestion_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
             task_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            recovery: rust_olap::health::new_recovery_registry(),
+            recovery: flaredb_engine::health::new_recovery_registry(),
             query_timeout: std::time::Duration::from_secs(30),
             metrics_handle: None,
         };
@@ -75,7 +75,7 @@ async fn fla264_http_returns_the_same_columns_with_and_without_the_index() {
             start_time: std::time::Instant::now(),
             ingestion_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
             task_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            recovery: rust_olap::health::new_recovery_registry(),
+            recovery: flaredb_engine::health::new_recovery_registry(),
             query_timeout: std::time::Duration::from_secs(30),
             metrics_handle: None,
         };

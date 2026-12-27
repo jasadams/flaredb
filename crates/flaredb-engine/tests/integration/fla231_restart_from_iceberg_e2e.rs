@@ -14,22 +14,22 @@ use std::time::Duration;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use iceberg::Catalog as _;
-use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
-use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
-use rust_olap::committed_recovery::{
+use flaredb_engine::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
+use flaredb_engine::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use flaredb_engine::committed_recovery::{
     RecoveryTargets, load_catalog_from_iceberg, recover_committed_table,
 };
-use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
-use rust_olap::index_state::{
+use flaredb_engine::iceberg_sink::{IcebergSink, SegmentWriteConfig};
+use flaredb_engine::index_state::{
     INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind,
 };
-use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::table_settings::TableSettings;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use flaredb_engine::ingestion::flush::SealIndexConfig;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
+use iceberg::Catalog as _;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use tempfile::TempDir;
 
 use common::{OptimizationTestHarness, SealSpec, seal_with};
@@ -223,7 +223,7 @@ struct Restarted {
     catalog: Arc<RwLock<Catalog>>,
     sink: Arc<IcebergSink>,
     bitmaps: BitmapRegistry,
-    pk: rust_olap::upsert::PkIndexRegistry,
+    pk: flaredb_engine::upsert::PkIndexRegistry,
 }
 
 /// Reopen `data_dir` and run the startup step with fresh in-memory state.
@@ -316,7 +316,9 @@ async fn index_recovery(
                         table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
                         action: IndexAction::InvertedIndex {
-                            config_hash: rust_olap::catalog::compute_inverted_index_hash(&columns),
+                            config_hash: flaredb_engine::catalog::compute_inverted_index_hash(
+                                &columns,
+                            ),
                             columns: columns.clone(),
                         },
                     });
@@ -329,7 +331,7 @@ async fn index_recovery(
                         table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
                         action: IndexAction::RangeIndex {
-                            config_hash: rust_olap::catalog::compute_range_index_hash(
+                            config_hash: flaredb_engine::catalog::compute_range_index_hash(
                                 &range_columns,
                             ),
                             columns: range_columns.clone(),
@@ -531,7 +533,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     let source = tmp.path().join("accounts.csv");
     std::fs::write(&source, "id,name\n1,l1\n2,l2\n").unwrap();
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let (schema, _) = rust_olap::segment::read_source_batches(&source, None)
+    let (schema, _) = flaredb_engine::segment::read_source_batches(&source, None)
         .await
         .unwrap();
     let setup = RwLock::new(Catalog::new(&data_dir));
@@ -638,7 +640,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
         catalog: Arc::clone(&restarted.catalog),
         mutable_provider: None,
         mutable_segment: None,
-        inverted_cache: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        inverted_cache: Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
         bitmaps: Arc::clone(&restarted.bitmaps),
         tmp_dir: tmp,
     };
@@ -772,7 +774,7 @@ async fn a_table_with_the_legacy_reader_policy_identity_still_loads_and_serves()
     // policy id and the retirement hold are still in the table properties.
     let file_io =
         iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory)).build();
-    let catalog = rust_olap::iceberg_file_catalog::FileCatalog::open(
+    let catalog = flaredb_engine::iceberg_file_catalog::FileCatalog::open(
         &data_dir.join("iceberg_catalog"),
         data_dir
             .join("warehouse")
@@ -953,7 +955,7 @@ async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
     let sink = common::local_warehouse_sink(&data_dir).await;
     let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps = new_bitmap_registry();
-    let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
+    let pk = flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap();
     let caches = common::RecoveryCaches::new();
     let failures = load_catalog_from_iceberg(&catalog, &sink)
         .await
@@ -1163,7 +1165,7 @@ async fn a_corrupt_index_record_is_retired_like_before() {
     std::fs::write(directory.join(INDEXES_FILENAME), b"{not json").unwrap();
     assert!(matches!(
         IndexRecord::read_state(&directory).unwrap(),
-        rust_olap::index_state::IndexRecordState::Unreadable
+        flaredb_engine::index_state::IndexRecordState::Unreadable
     ));
 
     let restarted = restart(&data_dir).await;
@@ -1199,10 +1201,10 @@ fn metrics_base_schema() -> Schema {
     ])
 }
 
-fn initial_transform(length: usize) -> Vec<rust_olap::ingestion::transform::TransformConfig> {
-    vec![rust_olap::ingestion::transform::TransformConfig {
+fn initial_transform(length: usize) -> Vec<flaredb_engine::ingestion::transform::TransformConfig> {
+    vec![flaredb_engine::ingestion::transform::TransformConfig {
         derived_column: "initial".to_owned(),
-        expression: rust_olap::ingestion::transform::TransformExpression::Substr {
+        expression: flaredb_engine::ingestion::transform::TransformExpression::Substr {
             column: "country".to_owned(),
             start: 0,
             length,
@@ -1210,8 +1212,11 @@ fn initial_transform(length: usize) -> Vec<rust_olap::ingestion::transform::Tran
     }]
 }
 
-fn metrics_ingestion(topic: &str, rows: usize) -> rust_olap::ingestion::config::IngestionConfig {
-    let mut config = rust_olap::ingestion::config::IngestionConfig::new(
+fn metrics_ingestion(
+    topic: &str,
+    rows: usize,
+) -> flaredb_engine::ingestion::config::IngestionConfig {
+    let mut config = flaredb_engine::ingestion::config::IngestionConfig::new(
         "broker:9092".to_owned(),
         topic.to_owned(),
         "metrics".to_owned(),
@@ -1241,7 +1246,8 @@ fn metrics_settings() -> TableSettings {
 
 fn metrics_batch(rows: &[(&str, &str, i64, i64)]) -> RecordBatch {
     let base = metrics_base_schema();
-    let full = rust_olap::catalog::runtime_schema("metrics", &base, &metrics_settings()).unwrap();
+    let full =
+        flaredb_engine::catalog::runtime_schema("metrics", &base, &metrics_settings()).unwrap();
     RecordBatch::try_new(
         full,
         vec![
@@ -1497,14 +1503,16 @@ async fn an_invalid_change_is_rejected_and_commits_nothing() {
     // Transforms that would change the table's columns.
     let error = sink
         .update_table_config(&catalog, "metrics", |s| {
-            s.transforms = Some(vec![rust_olap::ingestion::transform::TransformConfig {
-                derived_column: "another".to_owned(),
-                expression: rust_olap::ingestion::transform::TransformExpression::Substr {
-                    column: "country".to_owned(),
-                    start: 0,
-                    length: 1,
+            s.transforms = Some(vec![
+                flaredb_engine::ingestion::transform::TransformConfig {
+                    derived_column: "another".to_owned(),
+                    expression: flaredb_engine::ingestion::transform::TransformExpression::Substr {
+                        column: "country".to_owned(),
+                        start: 0,
+                        length: 1,
+                    },
                 },
-            }]);
+            ]);
         })
         .await
         .unwrap_err();
@@ -1619,19 +1627,19 @@ async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
     let (first, second) = (tmp.path().join("a.parquet"), tmp.path().join("b.parquet"));
     write_parquet(&first, &[("a", 1), ("b", 2)]);
     write_parquet(&second, &[("c", 3)]);
-    let (loaded_schema, _) = rust_olap::segment::read_source_batches(&first, None)
+    let (loaded_schema, _) = flaredb_engine::segment::read_source_batches(&first, None)
         .await
         .unwrap();
     {
         let sink = common::local_warehouse_sink(&data_dir).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-        rust_olap::file_load::load_file(
+        flaredb_engine::file_load::load_file(
             &catalog,
             &data_dir,
             &first,
             "t",
             &sink,
-            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+            &flaredb_engine::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap();
@@ -1649,13 +1657,13 @@ async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
         loaded_schema.fields(),
         "the schema the first load declared is the schema after the restart"
     );
-    let loaded = rust_olap::file_load::load_file(
+    let loaded = flaredb_engine::file_load::load_file(
         &restarted.catalog,
         &data_dir,
         &second,
         "t",
         &restarted.sink,
-        &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+        &flaredb_engine::file_load::LoadRegistries::temporary().expect("temporary key store"),
     )
     .await
     .unwrap();

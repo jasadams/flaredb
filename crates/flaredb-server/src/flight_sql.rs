@@ -239,14 +239,14 @@ impl FlightSqlService for FlareFlightSqlService {
         // Schema discovery is planned on the one session under the same budget.
         let entry = tokio::time::timeout(
             self.query_timeout,
-            rust_olap::bounded_query::plan_entry_query(&self.ctx, sql),
+            flaredb_engine::bounded_query::plan_entry_query(&self.ctx, sql),
         )
         .await
         .map_err(|_| deadline_status())?
         .map_err(|error| query_status(&anyhow::Error::new(error)))?;
         let schema = match entry {
-            rust_olap::bounded_query::EntryQuery::NoopStatement => Arc::new(Schema::empty()),
-            rust_olap::bounded_query::EntryQuery::Query(df) => df.schema().inner().clone(),
+            flaredb_engine::bounded_query::EntryQuery::NoopStatement => Arc::new(Schema::empty()),
+            flaredb_engine::bounded_query::EntryQuery::Query(df) => df.schema().inner().clone(),
         };
 
         // Encode the SQL directly into the ticket so do_get_statement can
@@ -287,19 +287,19 @@ impl FlightSqlService for FlareFlightSqlService {
         let deadline = tokio::time::Instant::now() + self.query_timeout;
         let entry = tokio::time::timeout_at(
             deadline,
-            rust_olap::bounded_query::plan_entry_query(&self.ctx, &sql),
+            flaredb_engine::bounded_query::plan_entry_query(&self.ctx, &sql),
         )
         .await
         .map_err(|_| deadline_status())?
         .map_err(|error| query_status(&anyhow::Error::new(error)))?;
         let df = match entry {
-            rust_olap::bounded_query::EntryQuery::NoopStatement => {
+            flaredb_engine::bounded_query::EntryQuery::NoopStatement => {
                 return Ok(Self::batches_to_flight_stream(
                     Arc::new(Schema::empty()),
                     Vec::new(),
                 ));
             }
-            rust_olap::bounded_query::EntryQuery::Query(df) => df,
+            flaredb_engine::bounded_query::EntryQuery::Query(df) => df,
         };
         let schema = df.schema().inner().clone();
         let plan = tokio::time::timeout_at(deadline, df.create_physical_plan())
@@ -309,11 +309,9 @@ impl FlightSqlService for FlareFlightSqlService {
         let batch_stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx())
             .map_err(|error| query_status(&anyhow::Error::new(error)))?;
         let (sender, receiver) = tokio::sync::mpsc::channel::<RecordBatch>(2);
-        let producer = rust_olap::bounded_query::QueryTask::new(tokio::spawn(run_flight_producer(
-            batch_stream,
-            sender,
-            deadline,
-        )));
+        let producer = flaredb_engine::bounded_query::QueryTask::new(tokio::spawn(
+            run_flight_producer(batch_stream, sender, deadline),
+        ));
         let batches = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
         let flight_data_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)

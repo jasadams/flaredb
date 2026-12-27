@@ -5,13 +5,15 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
+use flaredb_engine::column_cache::DecodedColumnCache;
+use flaredb_engine::index_cache::StarTreeIndexCache;
+use flaredb_engine::parquet_segment::ParquetSegment;
+use flaredb_engine::query_exec::ScanExecutionContext;
+use flaredb_engine::segment_query::{
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate,
+};
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
-use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::index_cache::StarTreeIndexCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::query_exec::ScanExecutionContext;
-use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate};
 
 use crate::common;
 
@@ -49,7 +51,7 @@ async fn fixture(
 ) -> (
     tempfile::TempDir,
     ParquetSegment,
-    Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    Option<Arc<flaredb_engine::object_storage::ObjectStorageConfig>>,
 ) {
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path as ObjectPath;
@@ -75,7 +77,7 @@ async fn fixture(
     let config = common::in_memory_s3_config(&format!("selective-cache-{}", ulid::Ulid::new()));
     let bytes = std::fs::read(temporary.path().join("data.parquet")).unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
-    rust_olap::object_storage::build_object_store(&config)
+    flaredb_engine::object_storage::build_object_store(&config)
         .unwrap()
         .put(&ObjectPath::from("immutable.parquet"), bytes.into())
         .await
@@ -154,20 +156,20 @@ async fn verify_selective_cache(remote: bool, partial: bool) {
     let cache = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
     let cached = source.clone().with_column_cache(Arc::clone(&cache));
     let ctx = SessionContext::new_with_config(
-        rust_olap::default_session_config()
+        flaredb_engine::default_session_config()
             .with_batch_size(1)
             .with_target_partitions(1)
             .with_extension(Arc::clone(&cache)),
     );
     if let Some(store) = &store {
-        rust_olap::register_s3_object_store(&ctx, store).unwrap();
+        flaredb_engine::register_s3_object_store(&ctx, store).unwrap();
     }
     let execution = ScanExecutionContext {
         config: ctx.copied_config(),
         runtime: ctx.runtime_env(),
     };
     let baseline = ScanExecutionContext {
-        config: rust_olap::default_session_config().with_batch_size(1),
+        config: flaredb_engine::default_session_config().with_batch_size(1),
         runtime: ctx.runtime_env(),
     };
     let request = selective_request();
