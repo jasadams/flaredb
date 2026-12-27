@@ -16,8 +16,8 @@ use flaredb_engine::table_settings::TableSettings;
 const QUERY: &str = "SELECT city, SUM(amount) AS total FROM sales GROUP BY city ORDER BY city";
 
 /// The query's answer, after checking it comes from the star-tree alone.
-async fn totals_from_the_star_tree(engine: &Engine) -> Vec<(String, i64)> {
-    let frame = engine.session().sql(QUERY).await.expect("plan the query");
+pub async fn totals_from_the_star_tree(engine: &Engine, query: &str) -> Vec<(String, i64)> {
+    let frame = engine.session().sql(query).await.expect("plan the query");
     let plan = frame
         .clone()
         .create_physical_plan()
@@ -96,7 +96,7 @@ async fn an_embedding_program_loads_indexes_and_reopens_a_table() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let expected = vec![("Oslo".to_owned(), 4), ("Perth".to_owned(), 2)];
-    assert_eq!(totals_from_the_star_tree(&engine).await, expected);
+    assert_eq!(totals_from_the_star_tree(&engine, QUERY).await, expected);
 
     engine.shutdown().await;
     drop(engine);
@@ -108,7 +108,7 @@ async fn an_embedding_program_loads_indexes_and_reopens_a_table() {
         .await
         .expect("open the database again");
     engine.resume();
-    assert_eq!(totals_from_the_star_tree(&engine).await, expected);
+    assert_eq!(totals_from_the_star_tree(&engine, QUERY).await, expected);
     engine.drop_table("sales").await.expect("drop the table");
     let dropped = Notice::Info("Dropped table 'sales'".to_owned());
     assert!(notices.lock().unwrap().contains(&dropped), "{notices:?}");

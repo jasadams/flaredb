@@ -8,67 +8,38 @@
 //! the health registry), not a failure of startup, and never affects another
 //! table. The topic itself is never created from here.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use datafusion::arrow::datatypes::SchemaRef;
 use tokio::sync::Notify;
 
-use crate::catalog::Catalog;
-use crate::health::{HealthRegistry, TableHealth};
-use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
-use crate::ingestion::config::IngestionConfig;
-use crate::ingestion::live_table::LiveTable;
-use crate::ingestion::mutable_segment::MutableSegment;
-use crate::ingestion::reservation::{IngestMemoryReservation, IngestReservationError};
-use crate::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
-use crate::ingestion::transform::TransformConfig;
-use crate::upsert::manager::PartitionUpsertManager;
-
-/// Health status of a table whose topic does not exist yet.
-pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
+use crate::task::{IngestionRuntime, IngestionTask, TopicMetadata};
+use flaredb_engine::health::{HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::ingestion::reservation::IngestReservationError;
+use flaredb_engine::write::{PartitionWriter, TableWriter};
 
 /// Everything needed to add a partition to a running table.
 #[derive(Debug)]
 pub(crate) struct TableSource {
-    pub notices: crate::engine::notice::Notices,
+    pub notices: flaredb_engine::engine::notice::Notices,
     pub config: IngestionConfig,
-    pub schema: SchemaRef,
-    pub upsert: bool,
-    pub transforms: Option<Vec<TransformConfig>>,
-    pub catalog: Arc<RwLock<Catalog>>,
-    pub data_dir: PathBuf,
-    pub provider: Arc<LiveTable>,
-    pub(crate) upsert_manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
     pub health_registry: HealthRegistry,
-    pub bitmap_registry: crate::bitmap_registry::BitmapRegistry,
-    pub iceberg_sink: Arc<IcebergSink>,
     pub runtime: Arc<IngestionRuntime>,
-    /// The offsets Iceberg recorded for partitions this table already had.
-    /// A partition without a recorded offset starts at the configured offset.
-    pub watermark: Option<OffsetWatermark>,
 }
 
 /// A running table source: its partition tasks and its metadata watcher.
 pub struct LiveSource {
     spec: TableSource,
-    /// The table's worst-case memory, reserved once on the shared pool. Every
-    /// partition context shares this slot, so dropping the source releases the
-    /// reservation only after the last running task drops its context.
-    reservation: Arc<Mutex<Option<IngestMemoryReservation>>>,
+    /// Where the table's rows go. It holds the table's memory reservation, which
+    /// every partition context keeps alive until it drops.
+    writer: TableWriter,
     shutdown: Arc<AtomicBool>,
     stop_signal: Notify,
     tasks: Mutex<Vec<Arc<IngestionTask>>>,
     partitions: AtomicI32,
-}
-
-impl crate::file_load::TableStreams for LiveSource {
-    fn tasks(&self) -> Vec<Arc<IngestionTask>> {
-        Self::tasks(self)
-    }
 }
 
 impl std::fmt::Debug for LiveSource {
@@ -82,10 +53,10 @@ impl std::fmt::Debug for LiveSource {
 
 impl LiveSource {
     #[must_use]
-    pub(crate) fn new(spec: TableSource, reservation: IngestMemoryReservation) -> Arc<Self> {
+    pub(crate) fn new(spec: TableSource, writer: TableWriter) -> Arc<Self> {
         Arc::new(Self {
             spec,
-            reservation: Arc::new(Mutex::new(Some(reservation))),
+            writer,
             shutdown: Arc::new(AtomicBool::new(false)),
             stop_signal: Notify::new(),
             tasks: Mutex::new(Vec::new()),
@@ -117,14 +88,14 @@ impl LiveSource {
             .unregister_pending_source(&self.spec.config);
     }
 
-    /// Return the table's worst-case reservation to the pool. Called once every
-    /// partition task has ended.
-    pub fn release_memory(&self) {
-        let reservation = match self.reservation.lock() {
-            Ok(mut reservation) => reservation.take(),
-            Err(poison) => poison.into_inner().take(),
-        };
-        drop(reservation);
+    /// Undo a start that failed: stop what registered and give back the
+    /// partitions that never activated.
+    pub fn abandon_start(&self) {
+        self.request_shutdown();
+        self.release_pending();
+        for task in self.tasks() {
+            task.request_shutdown();
+        }
     }
 
     /// Ask the watcher and every partition task to stop, without waiting.
@@ -232,109 +203,33 @@ impl LiveSource {
     }
 
     fn register_new_partitions(&self, count: i32) -> Result<()> {
-        let spec = &self.spec;
         let have = self.partition_count();
         if count <= have {
             return Ok(());
         }
-        let added = usize::try_from(count - have).context("partition count")?;
         // One reservation for the whole growth, so a refusal names the full
         // figure for all requested partitions before anything registers.
-        self.grow_reservation(added)?;
-        for partition in have..count {
-            let registered = self.register_partition(spec, partition);
-            if let Err(error) = registered {
-                // Give back the failed partition and every one not attempted;
-                // the ones that did register keep their share.
-                self.shrink_reservation(
-                    usize::try_from(count - partition).context("partition count")?,
-                );
-                return Err(error);
-            }
+        for writer in self.writer.open_partitions(have..count)? {
+            self.register_partition(writer)?;
         }
         Ok(())
     }
 
-    fn grow_reservation(&self, partitions: usize) -> Result<()> {
-        self.reservation
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion reservation poisoned: {e}"))?
-            .as_mut()
-            .context("ingestion reservation already released")?
-            .grow(partitions)
-    }
-
-    fn shrink_reservation(&self, partitions: usize) {
-        let result = self
-            .reservation
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion reservation poisoned: {e}"))
-            .and_then(|mut slot| {
-                slot.as_mut()
-                    .context("ingestion reservation already released")?
-                    .shrink(partitions)
-            });
-        if let Err(error) = result {
-            tracing::warn!(
-                table = %self.spec.config.table_name,
-                "ingestion reservation accounting out of step: {error:#}"
-            );
-        }
-    }
-
-    fn register_partition(&self, spec: &TableSource, partition: i32) -> Result<()> {
-        let committed = spec
-            .watermark
-            .as_ref()
-            .and_then(|mark| mark.offset(partition));
-        let offset = committed.map_or(0, |offset| offset + 1);
-        let segment = Arc::new(
-            if spec.upsert {
-                MutableSegment::try_new_with_upsert(Arc::clone(&spec.schema), partition, offset)
-            } else {
-                MutableSegment::try_new(Arc::clone(&spec.schema), partition, offset)
-            }
-            .with_context(|| {
-                format!(
-                    "table '{}' cannot buffer partition {partition}",
-                    spec.config.table_name
-                )
-            })?,
-        );
+    fn register_partition(&self, writer: PartitionWriter) -> Result<()> {
+        let spec = &self.spec;
+        let partition = writer.partition();
+        let start = writer.saved_offset().map_or(0, |offset| offset + 1);
         let task = IngestionTask::start(
             spec.config.clone(),
-            Arc::clone(&spec.schema),
-            Arc::clone(&segment),
-            Arc::clone(&spec.catalog),
-            spec.data_dir.clone(),
-            committed,
-            partition,
-            Arc::clone(&spec.provider),
-            spec.transforms.clone(),
-            spec.upsert_manager.as_ref().map(Arc::clone),
+            writer,
             Arc::clone(&spec.health_registry),
-            Arc::clone(&spec.bitmap_registry),
-            Arc::clone(&spec.iceberg_sink),
             &self.shutdown,
             &spec.runtime,
-            Arc::clone(&self.reservation),
         )
         .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
-        if let Err(error) = spec
-            .provider
-            .add_partition(&spec.config.table_name, &segment)
-        {
-            // The partition is registered but readers cannot see it: take it
-            // back so a retry builds it afresh.
-            spec.runtime
-                .unregister_pending_partition(&spec.config, partition);
-            return Err(error);
-        }
         spec.notices.info(format_args!(
-            "  Ingesting '{}' from {} partition {partition} offset {}",
-            spec.config.table_name,
-            spec.config.topic,
-            segment.start_offset()
+            "  Ingesting '{}' from {} partition {partition} offset {start}",
+            spec.config.table_name, spec.config.topic,
         ));
         self.tasks
             .lock()

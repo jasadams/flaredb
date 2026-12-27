@@ -42,6 +42,7 @@ repl = ["dep:iceberg", "dep:rustyline"]
 
 [dependencies]
 flaredb-engine = { workspace = true }
+flaredb-kafka = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 datafusion = { workspace = true }

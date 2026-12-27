@@ -26,7 +26,6 @@ imbl = { workspace = true }
 metrics = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
-rdkafka = { workspace = true }
 roaring = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }

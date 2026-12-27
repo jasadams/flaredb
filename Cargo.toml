@@ -1,6 +1,11 @@
 [workspace]
-# The engine library and the server that runs it (FLA-275).
-members = ["crates/flaredb-engine", "crates/flaredb-server"]
+# The engine library, the server that runs it (FLA-275), and Kafka ingestion
+# for it (FLA-153).
+members = [
+    "crates/flaredb-engine",
+    "crates/flaredb-kafka",
+    "crates/flaredb-server",
+]
 resolver = "3"
 exclude = ["vendor"]
 
@@ -31,6 +36,7 @@ strip = true
 # Every dependency's version lives here; each crate names the ones it uses.
 [workspace.dependencies]
 flaredb-engine = { path = "crates/flaredb-engine" }
+flaredb-kafka = { path = "crates/flaredb-kafka" }
 anyhow = "1"
 arrow-flight = { version = "60.1", features = ["flight-sql"] }
 async-trait = "0.1"

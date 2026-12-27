@@ -13,12 +13,14 @@ mod test_support;
 
 #[cfg(feature = "repl")]
 use std::io::IsTerminal;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use flaredb_engine::engine::notice::{Notice, Notices};
 use flaredb_engine::engine::{Engine, EngineOptions, IcebergCatalog};
+use flaredb_kafka::connector::KafkaConnector;
 
 use cli::{
     Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
@@ -42,7 +44,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("flaredb_engine=info,rust_olap=info")
+                tracing_subscriber::EnvFilter::new(
+                    "flaredb_engine=info,flaredb_kafka=info,rust_olap=info",
+                )
             }),
         )
         .with_target(false)
@@ -251,8 +255,10 @@ fn engine_options(cli: &Cli, kafka_read_ahead_bytes: usize) -> Result<EngineOpti
     }
     options.load_tables.clone_from(&cli.load_tables);
     options.brokers.clone_from(&cli.brokers);
-    options.kafka_read_ahead_bytes = kafka_read_ahead_bytes;
-    options.metadata_refresh_interval = Duration::from_secs(cli.ingestion_metadata_refresh_secs);
+    options.stream_connector = Some(Arc::new(KafkaConnector::new(
+        kafka_read_ahead_bytes,
+        Duration::from_secs(cli.ingestion_metadata_refresh_secs),
+    )));
     options.notices = Notices::new(|notice| match notice {
         Notice::Info(message) => println!("{message}"),
         Notice::Warning(message) => eprintln!("{message}"),
@@ -284,7 +290,9 @@ fn iceberg_catalog(cli: &Cli, has_object_store: bool) -> Result<IcebergCatalog> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Parser as _, Result, build_object_store_config, iceberg_catalog};
+    use super::{
+        Cli, KafkaConnector, Parser as _, Result, build_object_store_config, iceberg_catalog,
+    };
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Arc, RwLock};
@@ -368,6 +376,7 @@ mod tests {
                 range: None,
             },
         );
+        state.stream_connector = Some(Arc::new(KafkaConnector::default()));
         state.indexer.start();
         state
     }

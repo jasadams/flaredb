@@ -14,6 +14,10 @@
 //! progress, `indexer`'s status, the `health` registries, `query_path` and
 //! `DataFusion`'s `SessionContext`.
 //!
+//! [`write`] is how a program streams its own rows into a table:
+//! [`Engine::open_writer`](engine::Engine::open_writer) returns its
+//! [`write::TableWriter`].
+//!
 //! Every other public item, [`engine::EngineState`] and
 //! [`Engine::parts`](engine::Engine::parts) included, is open only for this
 //! repository's server and tests, and may change at any time.
@@ -73,6 +77,7 @@ pub mod table_settings;
 mod table_snapshot;
 pub mod udaf;
 pub mod upsert;
+pub mod write;
 
 // Fails the build when a workspace lacks FlareDB's [patch] entries (README.md).
 const _: ((), ()) = (

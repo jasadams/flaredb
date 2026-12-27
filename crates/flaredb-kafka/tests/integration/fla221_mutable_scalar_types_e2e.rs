@@ -18,9 +18,9 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::parquet::arrow::ArrowWriter;
-use flaredb_engine::ingestion::deserialize::deserialize_json_batch;
 use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use flaredb_kafka::deserialize::deserialize_json_batch;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 

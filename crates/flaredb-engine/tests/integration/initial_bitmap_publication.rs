@@ -346,7 +346,7 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         providers: Default::default(),
         memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
         index_queue: flaredb_engine::indexer::IndexQueue::default(),
-        streams: None,
+        writer: None,
     };
     registries.pk_index.create_table_index(
         "events",

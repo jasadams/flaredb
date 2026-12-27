@@ -1,16 +1,10 @@
 //! What `Engine` must refuse or leave alone, as the server's prompt does
 //! (FLA-275).
 
-use std::sync::Arc;
-
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use flaredb_engine::engine::streaming::{IngestionRequest, ReadAheadArg};
 use flaredb_engine::engine::{Engine, EngineOptions};
-use flaredb_engine::health::{RecoveryStatus, mark, status_nonblocking};
 use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
-
-use crate::common::redpanda;
 
 fn schema() -> Schema {
     Schema::new(vec![
@@ -86,50 +80,5 @@ async fn a_table_without_columns_is_refused() {
             .get_table("empty")
             .is_none()
     );
-    engine.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resume_leaves_a_table_that_is_already_ingesting_alone() {
-    let broker = redpanda::Broker::start().await;
-    broker.create_topic("cities", 1).await;
-    let dir = tempfile::tempdir().expect("temp dir");
-    let options = EngineOptions::new(dir.path().join("data"));
-    let ingest = || IngestionRequest {
-        topic: "cities",
-        table_name: "cities",
-        brokers: Some(broker.brokers().to_owned()),
-        read_ahead: ReadAheadArg::Keep,
-    };
-
-    let mut engine = Engine::open(options).await.expect("open");
-    engine
-        .create_table("cities", &schema(), upsert_on_city())
-        .await
-        .expect("create the table");
-    engine.start_ingestion(ingest()).await.expect("ingest");
-    let source = Arc::clone(&engine.parts().3.active_ingestions["cities"].source);
-    assert_eq!(source.tasks().len(), 1, "consuming the broker's partition");
-
-    // A table still marked as recovering when its turn comes ends up ready.
-    mark(
-        engine.recovery_status(),
-        "cities",
-        RecoveryStatus::Recovering,
-    )
-    .expect("mark");
-    engine.resume_tracked();
-    let status = status_nonblocking(engine.recovery_status(), "cities");
-    assert_eq!(status, Some(RecoveryStatus::Ready));
-    assert!(Arc::ptr_eq(
-        &source,
-        &engine.parts().3.active_ingestions["cities"].source
-    ));
-
-    engine.resume();
-    assert!(Arc::ptr_eq(
-        &source,
-        &engine.parts().3.active_ingestions["cities"].source
-    ));
     engine.shutdown().await;
 }

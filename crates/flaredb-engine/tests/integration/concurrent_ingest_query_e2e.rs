@@ -1,8 +1,8 @@
 //! FLA-237: concurrent ingest and query never double-count, dip or ask for a retry.
 //!
 //! One writer appends rows to a live mutable segment and seals it into a local
-//! file-backed Iceberg warehouse many times, in the order the Kafka task's flush
-//! uses (`IngestionTask::flush_segment_locked`): take the table's seal lock,
+//! file-backed Iceberg warehouse many times, in the order a writer's save uses
+//! (`src/write/save.rs`): take the table's seal lock,
 //! `freeze_capture`, `seal_segment`, then publish the sealed segment, which
 //! retires the flushed mutable rows in the same snapshot. Several readers query
 //! the table through the plain session the HTTP API uses, the whole time.

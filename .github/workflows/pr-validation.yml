@@ -62,6 +62,12 @@ jobs:
       - name: Lint production targets strictly
         run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
 
+      # FLA-153: a program that embeds the engine compiles no Kafka client.
+      - name: Check the engine depends on no Kafka client
+        run: |
+          tree=$(cargo tree --locked -p flaredb-engine --target all -e normal,build,dev --prefix none)
+          ! grep rdkafka <<<"$tree"
+
       # The server's HTTP API, Flight SQL and prompt are Cargo features
       # (FLA-275): it must build with each one left out.
       - name: Check the server with each of http, flight and repl left out

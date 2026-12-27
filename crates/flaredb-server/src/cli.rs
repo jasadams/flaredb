@@ -3,8 +3,8 @@ use clap::Parser;
 use std::fmt;
 use std::path::PathBuf;
 
-pub use flaredb_engine::engine::DEFAULT_INGESTION_METADATA_REFRESH_SECS;
 use flaredb_engine::engine::{MemoryBudget, default_column_cache_bytes};
+pub use flaredb_kafka::connector::DEFAULT_INGESTION_METADATA_REFRESH_SECS;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -309,12 +309,10 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<MemoryBudg
 
 /// Resolve `--kafka-read-ahead`: the node's default per-partition read-ahead,
 /// validated by the same derivation every table's setting goes through.
-pub fn resolve_kafka_read_ahead(
-    value: &str,
-) -> Result<flaredb_engine::ingestion::read_ahead::KafkaReadAhead> {
+pub fn resolve_kafka_read_ahead(value: &str) -> Result<flaredb_kafka::read_ahead::KafkaReadAhead> {
     let bytes = parse_memory_size(value)
         .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))?;
-    flaredb_engine::ingestion::read_ahead::KafkaReadAhead::new(bytes)
+    flaredb_kafka::read_ahead::KafkaReadAhead::new(bytes)
         .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))
 }
 
@@ -361,7 +359,7 @@ mod tests {
         let default = resolve(&["flaredb"]).unwrap();
         assert_eq!(
             default.bytes(),
-            flaredb_engine::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES
+            flaredb_kafka::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES
         );
         let one_mib = resolve(&["flaredb", "--kafka-read-ahead", "1M"]).unwrap();
         assert_eq!(one_mib.bytes(), 1024 * 1024);

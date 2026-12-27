@@ -1,6 +1,6 @@
 //! One table's worst-case ingestion memory, reserved from the shared pool.
 //!
-//! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`].
+//! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`](super::config::IngestionConfig::max_segment_bytes).
 //! The dispatcher seals inline, so no successor fills during a seal: what
 //! coexists is the segment being sealed and its dictionary-encoded capture (plus
 //! the sorted chunks taken from that capture when the sort column is unordered).
@@ -9,7 +9,7 @@
 //! The Kafka client's own buffers (the per-partition read-ahead and any
 //! compressed batch librdkafka unpacks whole, which can be much larger) are not
 //! in this figure and live in the headroom `--memory-limit` leaves outside the
-//! pool (`src/ingestion/read_ahead.rs` has the measurements).
+//! pool (`flaredb-kafka`'s `src/read_ahead.rs` has the measurements).
 //! An out-of-order sort column adds its sort key and sort scratch on top of the
 //! figure during the seal: the merged key, `sort_to_indices`' temporary
 //! (value, index) array, and the 4 B/row sorted indices. That matters for a
@@ -32,8 +32,6 @@ use anyhow::{Context, Result};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
-
-use super::config::IngestionConfig;
 
 /// Human-readable pool limit used by reservation errors and diagnostics.
 pub(crate) fn format_memory_limit(limit: &MemoryLimit) -> String {
@@ -62,8 +60,8 @@ pub(crate) fn format_memory_limit(limit: &MemoryLimit) -> String {
 ///
 /// # Errors
 /// The byte limit does not fit `usize`.
-pub fn per_partition_bytes(config: &IngestionConfig) -> Result<usize> {
-    usize::try_from(config.max_segment_bytes)
+pub fn per_partition_bytes(max_segment_bytes: u64) -> Result<usize> {
+    usize::try_from(max_segment_bytes)
         .context("max_segment_bytes exceeds usize")?
         .checked_mul(2)
         .context("2 x max_segment_bytes exceeds usize")
@@ -83,17 +81,21 @@ pub struct IngestMemoryReservation {
 }
 
 impl IngestMemoryReservation {
-    /// Register one consumer for `config.table_name` and reserve nothing yet.
+    /// Register one consumer for `table` and reserve nothing yet.
     ///
     /// # Errors
     /// The table's per-partition figure cannot be computed.
-    pub fn register(pool: &Arc<dyn MemoryPool>, config: &IngestionConfig) -> Result<Self> {
-        let per_partition_bytes = per_partition_bytes(config)?;
-        let reservation = MemoryConsumer::new(format!("ingest:{}", config.table_name))
+    pub fn register(
+        pool: &Arc<dyn MemoryPool>,
+        table: &str,
+        max_segment_bytes: u64,
+    ) -> Result<Self> {
+        let per_partition_bytes = per_partition_bytes(max_segment_bytes)?;
+        let reservation = MemoryConsumer::new(format!("ingest:{table}"))
             .with_can_spill(false)
             .register(pool);
         Ok(Self {
-            table: config.table_name.clone(),
+            table: table.to_owned(),
             per_partition_bytes,
             partitions: 0,
             reservation,
@@ -190,6 +192,7 @@ impl std::error::Error for IngestReservationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingestion::config::IngestionConfig;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     fn config(table: &str, max_segment_bytes: u64) -> IngestionConfig {
@@ -201,6 +204,13 @@ mod tests {
         );
         config.max_segment_bytes = max_segment_bytes;
         config
+    }
+
+    fn register(
+        pool: &Arc<dyn MemoryPool>,
+        config: &IngestionConfig,
+    ) -> Result<IngestMemoryReservation> {
+        IngestMemoryReservation::register(pool, &config.table_name, config.max_segment_bytes)
     }
 
     fn pool(limit: usize) -> Arc<dyn MemoryPool> {
@@ -216,9 +226,12 @@ mod tests {
             "events-group".to_owned(),
         );
         let default = usize::try_from(crate::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES).unwrap();
-        assert_eq!(per_partition_bytes(&config).unwrap(), 2 * default);
+        assert_eq!(
+            per_partition_bytes(config.max_segment_bytes).unwrap(),
+            2 * default
+        );
         let pool = pool(2 * default);
-        let mut reservation = IngestMemoryReservation::register(&pool, &config).unwrap();
+        let mut reservation = register(&pool, &config).unwrap();
         reservation.grow(1).unwrap();
         assert_eq!(reservation.bytes(), 2 * default);
     }
@@ -226,16 +239,18 @@ mod tests {
     #[test]
     fn the_figure_is_two_segments() {
         let config = config("events", 1_048_576);
-        assert_eq!(per_partition_bytes(&config).unwrap(), 2 * 1_048_576);
+        assert_eq!(
+            per_partition_bytes(config.max_segment_bytes).unwrap(),
+            2 * 1_048_576
+        );
     }
 
     #[test]
     fn two_tables_only_fit_one_and_the_second_is_refused_clearly() {
         let pool = pool(5 * 1024 * 1024);
-        let mut first =
-            IngestMemoryReservation::register(&pool, &config("first", 1_048_576)).unwrap();
+        let mut first = register(&pool, &config("first", 1_048_576)).unwrap();
         first.grow(1).unwrap();
-        let error = IngestMemoryReservation::register(&pool, &config("second", 2 * 1024 * 1024))
+        let error = register(&pool, &config("second", 2 * 1024 * 1024))
             .unwrap()
             .grow(1)
             .unwrap_err()
@@ -256,8 +271,7 @@ mod tests {
     #[test]
     fn partition_growth_that_does_not_fit_names_table_and_the_pool() {
         let pool = pool(3 * 1024 * 1024);
-        let mut reservation =
-            IngestMemoryReservation::register(&pool, &config("events", 1_048_576)).unwrap();
+        let mut reservation = register(&pool, &config("events", 1_048_576)).unwrap();
         reservation.grow(1).unwrap();
         let error = reservation.grow(1).unwrap_err().to_string();
         assert!(error.contains("table 'events'"), "{error}");
@@ -273,8 +287,7 @@ mod tests {
     #[test]
     fn a_failed_partition_registration_gives_exactly_its_share_back() {
         let pool = pool(5 * 1024 * 1024);
-        let mut reservation =
-            IngestMemoryReservation::register(&pool, &config("events", 1_048_576)).unwrap();
+        let mut reservation = register(&pool, &config("events", 1_048_576)).unwrap();
         reservation.grow(2).unwrap();
         reservation.shrink(1).unwrap();
         assert_eq!(reservation.partitions(), 1);
@@ -285,8 +298,7 @@ mod tests {
     #[test]
     fn dropping_the_reservation_returns_its_bytes() {
         let pool = pool(5 * 1024 * 1024);
-        let mut reservation =
-            IngestMemoryReservation::register(&pool, &config("events", 1_048_576)).unwrap();
+        let mut reservation = register(&pool, &config("events", 1_048_576)).unwrap();
         reservation.grow(2).unwrap();
         assert!(pool.reserved() > 0);
         drop(reservation);

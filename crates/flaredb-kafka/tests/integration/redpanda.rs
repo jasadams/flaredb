@@ -1,16 +1,17 @@
 //! A private Redpanda broker for the tests that ingest from real Kafka
 //! (`kafka_ingest_e2e`).
 //!
-//! Declared in `common/mod.rs`; a test that needs it writes
-//! `use crate::common::redpanda;`.
+//! The server's tests include this file too, by path.
 //!
 //! Each test starts its own broker and owns it: dropping it removes the container.
 //! At most two run at once in a test binary (see [`Broker`]).
 
+#![allow(dead_code, reason = "the server's tests use part of this file")]
+
 use std::time::Duration;
 
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use testcontainers::core::{ContainerPort, WaitFor};
@@ -96,6 +97,53 @@ impl Broker {
             )
             .await
             .expect("create topic");
+    }
+
+    /// Delete `topic` and create it again, empty, as an operator would.
+    pub async fn recreate_topic(&self, topic: &str, partitions: i32) {
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("admin client");
+        admin
+            .delete_topics(&[topic], &AdminOptions::new())
+            .await
+            .expect("delete topic")[0]
+            .as_ref()
+            .expect("delete topic");
+        // The deletion is applied after it is acknowledged.
+        let started = std::time::Instant::now();
+        loop {
+            let created = admin
+                .create_topics(
+                    &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
+                    &AdminOptions::new(),
+                )
+                .await
+                .expect("create topic");
+            if created[0].is_ok() {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "could not create '{topic}' again: {created:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Give `topic` more partitions, `total` in all.
+    pub async fn add_partitions(&self, topic: &str, total: usize) {
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("admin client");
+        admin
+            .create_partitions(&[NewPartitions::new(topic, total)], &AdminOptions::new())
+            .await
+            .expect("add partitions")[0]
+            .as_ref()
+            .expect("add partitions");
     }
 
     /// A producer for this broker.

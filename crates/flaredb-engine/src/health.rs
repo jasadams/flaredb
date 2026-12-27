@@ -7,6 +7,9 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+/// Health status of a table whose topic does not exist yet.
+pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
+
 /// Per-table ingestion health snapshot, exposed via the `/health` endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct TableHealth {

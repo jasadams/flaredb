@@ -61,7 +61,11 @@ minimum `rust-version` of 1.95) with rustfmt and clippy, then runs these gates i
 cargo fmt --check
 scripts/dev-build cargo check --locked --tests
 scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
-scripts/dev-build cargo test --locked
+# fails if `rdkafka` appears in the engine's dependency tree
+cargo tree --locked -p flaredb-engine --target all -e normal,build,dev --prefix none
+# once each with http, flight and repl left out
+scripts/dev-build cargo check --locked -p flaredb-server --no-default-features --features <two of the three>
+scripts/dev-build cargo insta test --workspace --unreferenced=reject --no-quiet
 ```
 
 The CI toolchain matches the locally validated compiler. Rolling stable selected
@@ -75,7 +79,8 @@ compiler and one build folder. Do not add `+<version>` to cargo commands. Changi
 version is a reviewed change to that file; the pin does not establish compatibility with
 newer Rust.
 
-The repository is a workspace of `crates/flaredb-engine` and `crates/flaredb-server`. Each
+The repository is a workspace of `crates/flaredb-engine`, `crates/flaredb-kafka` and
+`crates/flaredb-server`. Each
 crate's integration tests are one binary (`crates/<crate>/tests/integration/main.rs`, every
 file a module), so linking DataFusion, Arrow and Iceberg happens once per crate. Add a test
 file as a `mod` line in that crate's `main.rs`; put it in the crate whose behaviour it tests.

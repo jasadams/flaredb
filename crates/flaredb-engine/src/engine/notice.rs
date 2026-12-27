@@ -22,7 +22,7 @@ impl Notices {
         Self(Arc::new(receive))
     }
 
-    pub(crate) fn info(&self, message: fmt::Arguments<'_>) {
+    pub fn info(&self, message: fmt::Arguments<'_>) {
         (self.0)(Notice::Info(message.to_string()));
     }
 

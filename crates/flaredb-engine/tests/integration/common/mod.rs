@@ -46,7 +46,6 @@
 pub mod fla264;
 pub mod iceberg_rest_stack;
 pub mod pyiceberg_interop;
-pub mod redpanda;
 pub mod step_catalog;
 
 use std::collections::HashMap;

@@ -26,52 +26,63 @@ use crate::catalog::Catalog;
 use crate::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use crate::indexer::BackgroundIndexer;
 use crate::ingestion::mutable_segment::MutableSegment;
+use crate::write::{RunningStream, StreamConnector, StreamStats, TableWriter};
 
-/// How often an ingestion source asks the brokers about its topic.
-pub const DEFAULT_INGESTION_METADATA_REFRESH_SECS: u64 = 10;
-
-/// Tracks the state of an active streaming ingestion pipeline.
+/// A table something is writing into: a stream the connector runs, or a program
+/// holding the writer itself.
 ///
-/// A table may have one task per Kafka partition, added as the topic and its
-/// partitions appear. All partition tasks share the same `mutable_segments` vec
-/// (one entry per partition) so query-time reads see all in-flight data.
+/// A stream adds partitions as the source and its partitions appear. All of a
+/// table's partitions share the same `mutable_segments` vec (one entry per
+/// partition) so query-time reads see all in-flight data.
 #[derive(Debug)]
 pub struct ActiveIngestion {
-    pub source: Arc<crate::ingestion::source::LiveSource>,
-    /// The metadata watcher; ended by [`ActiveIngestion::stop`].
-    pub(crate) watcher: Option<tokio::task::JoinHandle<()>>,
+    pub writer: TableWriter,
+    pub stream: Option<Box<dyn RunningStream>>,
     pub mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+    /// The replay source saved positions are recorded against: the topic.
     pub topic: String,
 }
 
 impl ActiveIngestion {
-    /// Partitions that have a source now (zero while the topic is missing).
+    /// Partitions being written now (zero while the topic is missing).
     #[must_use]
     pub fn partition_count(&self) -> i32 {
-        self.source.partition_count()
+        self.stream
+            .as_ref()
+            .map_or(0, |stream| stream.partition_count())
     }
 
-    /// Stop the watcher and every partition task, and wait for them to finish.
+    /// Each partition's counters, in partition order.
+    #[must_use]
+    pub fn stats(&self) -> Vec<StreamStats> {
+        self.stream
+            .as_ref()
+            .map_or_else(Vec::new, |stream| stream.stats())
+    }
+
+    /// Stop the stream, then save what it wrote.
     ///
     /// # Errors
-    /// A partition task failed to persist admitted input or panicked.
+    /// A partition had stopped on an error, or its rows could not be saved.
     pub async fn stop(&mut self) -> anyhow::Result<()> {
-        let (tasks, source_error) = self.release_source().await;
         let mut failures = Vec::new();
-        if let Some(error) = source_error {
+        if let Some(stream) = self.stream.as_mut()
+            && let Err(error) = stream.stop().await
+        {
             failures.push(format!("{error:#}"));
         }
-        for (i, task) in tasks.iter().enumerate() {
-            if let Err(error) = task.shutdown().await {
-                failures.push(format!("partition {i}: {error:#}"));
-            }
+        // Before the save, so that no row is accepted that it does not cover.
+        self.writer.refuse_writes().keep();
+        if let Err(error) = self.writer.flush().await {
+            failures.push(format!("{error:#}"));
         }
+        // Whatever the outcome, nothing more is written.
+        self.writer.abort();
+        self.writer.settle().await;
         // A failed stop leaves unsealed rows in the provider: keep the table's
         // worst-case reservation until they leave memory.
         if failures.is_empty() {
-            self.source.release_memory();
-        }
-        if failures.is_empty() {
+            self.writer.release_memory();
             Ok(())
         } else {
             Err(anyhow::anyhow!(
@@ -81,75 +92,25 @@ impl ActiveIngestion {
         }
     }
 
-    /// Abort every partition task for a DROP and wait, without a deadline, for
-    /// each to finish. Unsaved input belongs to the table being dropped; a seal
-    /// already inside an Iceberg commit finishes that commit first.
+    /// Stop for a DROP and wait, without a deadline, for the stream to end.
+    /// Unsaved input belongs to the table being dropped; a seal already inside
+    /// an Iceberg commit finishes that commit first.
     ///
-    /// A DROP's stop step does not fail: a panicked watcher or task and a
-    /// release error count as ended, are logged with their causes, and the
-    /// caller continues to the Iceberg drop. Every task is abortable and
-    /// awaitable because the task list recovers its poisoned lock.
+    /// A DROP's stop step does not fail: what did not end cleanly is logged and
+    /// the caller continues to the Iceberg drop.
     pub async fn stop_for_drop(&mut self) {
-        let initial = self.source.tasks();
-        // Set abort before the shutdown flag, so a partition that notices the
-        // shutdown skips its final drain instead of sealing once more.
-        for task in &initial {
-            task.abort();
-        }
-        let (tasks, source_error) = self.release_source().await;
-        if let Some(error) = source_error {
+        // First the writer, so a save that is waiting to retry gives up.
+        self.writer.abort();
+        if let Some(stream) = self.stream.as_mut()
+            && let Err(error) = stream.stop().await
+        {
             tracing::error!(
                 topic = %self.topic,
                 "ingestion did not stop cleanly before a DROP; its tasks have ended and the DROP continues: {error:#}"
             );
         }
-        for task in &tasks {
-            task.abort();
-        }
-        for task in &tasks {
-            task.abort_and_wait().await;
-        }
-        // A task added while the watcher was stopping may not be in the second
-        // listing; the initial list is still aborted and awaited.
-        for task in &initial {
-            if !tasks.iter().any(|listed| Arc::ptr_eq(listed, task)) {
-                task.abort_and_wait().await;
-            }
-        }
-        self.source.release_memory();
-    }
-
-    /// Ask the source and its watcher to stop, release partitions that never
-    /// activated, and return the partition tasks plus any watcher/release
-    /// error. Pending partitions are released even when the watcher join fails,
-    /// and the tasks are returned so the caller can abort them.
-    async fn release_source(
-        &mut self,
-    ) -> (
-        Vec<Arc<crate::ingestion::task::IngestionTask>>,
-        Option<anyhow::Error>,
-    ) {
-        self.source.request_shutdown();
-        let watcher_error = if let Some(watcher) = self.watcher.take() {
-            watcher
-                .await
-                .err()
-                .map(|error| anyhow::anyhow!("ingestion watcher panicked: {error}"))
-        } else {
-            None
-        };
-        self.source.release_pending();
-        let tasks = self.source.tasks();
-        let mut causes = Vec::new();
-        if let Some(error) = watcher_error {
-            causes.push(format!("{error:#}"));
-        }
-        let error = if causes.is_empty() {
-            None
-        } else {
-            Some(anyhow::anyhow!(causes.join("; ")))
-        };
-        (tasks, error)
+        self.writer.settle().await;
+        self.writer.release_memory();
     }
 }
 
@@ -196,16 +157,9 @@ pub struct EngineState {
     pub ingestion_memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     /// The shared pool index builds are counted in.
     pub memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    pub ingestion_runtime: Option<Arc<crate::ingestion::task::IngestionRuntime>>,
+    /// What runs the streams tables declare; without one, no table streams.
+    pub stream_connector: Option<Arc<dyn StreamConnector>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
-    /// How often each ingestion source asks the brokers whether its topic or
-    /// partition count changed.
-    pub(crate) source_refresh_interval: std::time::Duration,
-    /// How long one topic metadata request may take before it fails.
-    pub(crate) source_metadata_timeout: std::time::Duration,
-    /// Node default per-partition Kafka read-ahead for tables without their own
-    /// setting, from `--kafka-read-ahead`.
-    pub kafka_read_ahead_bytes: usize,
     pub indexer: BackgroundIndexer,
     pub(crate) mutable_segments_registry: crate::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
@@ -262,6 +216,26 @@ pub struct EngineState {
 }
 
 impl EngineState {
+    /// One line about the streams running, when any table is being written.
+    #[must_use]
+    pub fn stream_diagnostics(&self) -> Option<String> {
+        if self.active_ingestions.is_empty() {
+            return None;
+        }
+        let pool = self.ingestion_memory_pool.as_ref()?;
+        let limit = crate::ingestion::reservation::format_memory_limit(&pool.memory_limit());
+        Some(format!(
+            "Ingestion memory pool limit={limit} reserved={}{}",
+            pool.reserved(),
+            self.stream_connector
+                .as_ref()
+                .map_or_else(String::new, |connector| format!(
+                    " {}",
+                    connector.diagnostics()
+                ))
+        ))
+    }
+
     /// Refuse to add rows to a table that a failed stop left unbuilt. `remedy`
     /// names the caller's way to rebuild it.
     ///
@@ -283,9 +257,10 @@ impl EngineState {
             providers: Arc::clone(&self.table_provider_registry),
             memory_pool: Arc::clone(&self.memory_pool),
             index_queue: self.indexer.queue(),
-            streams: self.active_ingestions.get(table_name).map(|active| {
-                Arc::clone(&active.source) as Arc<dyn crate::file_load::TableStreams>
-            }),
+            writer: self
+                .active_ingestions
+                .get(table_name)
+                .map(|active| active.writer.clone()),
         }
     }
 
@@ -323,14 +298,9 @@ impl EngineState {
         Self {
             notices: notice::Notices::default(),
             ingestion_memory_pool: None,
-            ingestion_runtime: None,
+            stream_connector: None,
             active_ingestions: HashMap::new(),
             stop_recovery_pending: HashSet::new(),
-            source_refresh_interval: std::time::Duration::from_secs(
-                DEFAULT_INGESTION_METADATA_REFRESH_SECS,
-            ),
-            source_metadata_timeout: crate::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
-            kafka_read_ahead_bytes: crate::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone())

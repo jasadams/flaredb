@@ -2486,7 +2486,6 @@ dependencies = [
  "parquet",
  "rand 0.9.4",
  "rayon",
- "rdkafka",
  "reqwest 0.12.28",
  "roaring",
  "rustix",
@@ -2506,6 +2505,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "flaredb-kafka"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "datafusion",
+ "flaredb-engine",
+ "futures",
+ "iceberg",
+ "iceberg-catalog-rest",
+ "insta",
+ "object_store",
+ "parquet",
+ "rdkafka",
+ "reqwest 0.12.28",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "testcontainers",
+ "tokio",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "flaredb-server"
 version = "0.1.0"
 dependencies = [
@@ -2519,6 +2545,7 @@ dependencies = [
  "datafusion",
  "expectrl",
  "flaredb-engine",
+ "flaredb-kafka",
  "futures",
  "iceberg",
  "iceberg-catalog-rest",

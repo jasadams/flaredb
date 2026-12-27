@@ -1,5 +1,5 @@
 //! FLA-248 measurement harness: the reproducible source of the numbers in
-//! `src/ingestion/read_ahead.rs`.
+//! `src/read_ahead.rs`.
 //!
 //! Measures the RSS a bare librdkafka consumer holds for a fixed backlog under
 //! the limits `KafkaReadAhead::settings` derives from a read-ahead, and produces
@@ -113,7 +113,7 @@ fn rss_kib() -> u64 {
 /// that replace one derived limit to try another.
 fn offsets(read_ahead: usize) -> Vec<(&'static str, String)> {
     let mut settings: Vec<(&'static str, String)> =
-        flaredb_engine::ingestion::read_ahead::KafkaReadAhead::new(read_ahead)
+        flaredb_kafka::read_ahead::KafkaReadAhead::new(read_ahead)
             .expect("read-ahead in the accepted range")
             .settings()
             .into();
