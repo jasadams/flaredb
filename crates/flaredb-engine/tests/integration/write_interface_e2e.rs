@@ -1,7 +1,9 @@
 //! A program writing its own rows through `flaredb_engine::write`, with no
 //! stream connector and no broker.
 
+use crate::common::query_rows;
 use crate::common::step_catalog::StepCatalog;
+use crate::embedding_e2e::totals_from_the_star_tree;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,10 +11,14 @@ use std::time::Duration;
 
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use flaredb_engine::engine::streaming::{IngestionRequest, ReadAheadArg};
 use flaredb_engine::engine::{Engine, EngineOptions};
-use flaredb_engine::health::{RecoveryStatus, mark};
+use flaredb_engine::health::{RecoveryStatus, mark, status_nonblocking};
 use flaredb_engine::iceberg_file_catalog::FileCatalog;
 use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::star_tree::StarTreeConfig;
+use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
 use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use flaredb_engine::write::{PartitionWriter, SegmentLimits, TableWriter, WriteError};
@@ -326,4 +332,266 @@ async fn open_writer_checks_its_source_limits_and_table() {
         .await
         .unwrap();
     database.engine.shutdown().await;
+}
+
+async fn open(data_dir: &std::path::Path) -> Engine {
+    let mut engine = Engine::open(EngineOptions::new(data_dir)).await.unwrap();
+    engine.resume();
+    engine
+}
+
+async fn rows(engine: &Engine, table: &str) -> Vec<String> {
+    let sql = format!("SELECT city, population FROM {table} ORDER BY city, population");
+    query_rows(engine.session(), &sql).await
+}
+
+fn keyed_on_city() -> TableSettings {
+    TableSettings {
+        upsert: Some(UpsertConfig {
+            mode: UpsertMode::Full,
+            primary_key_columns: vec!["city".to_owned()],
+            comparison_column: None,
+        }),
+        ..TableSettings::default()
+    }
+}
+
+/// Rows are queried as soon as they are written, the same after they are saved,
+/// and after a restart, which also reads back where the source was saved to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn written_rows_are_visible_saved_and_resumed_after_a_restart() {
+    for (table, settings, first, last) in [
+        (
+            "appended",
+            TableSettings::default(),
+            &["a,1", "a,2", "b,1"][..],
+            &["a,1", "a,2", "b,1", "c,1"][..],
+        ),
+        (
+            "upserted",
+            keyed_on_city(),
+            &["a,2", "b,1"][..],
+            &["a,2", "b,1", "c,1"][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let mut engine = open(&data_dir).await;
+        engine
+            .create_table(table, &schema(), settings)
+            .await
+            .unwrap();
+        let writer = engine
+            .open_writer(table, SOURCE, SegmentLimits::default())
+            .await
+            .unwrap();
+        let partition = partitions(&writer, 1).remove(0);
+
+        partition
+            .write(&batch(&[("a", 1), ("b", 1)]), 0)
+            .await
+            .unwrap();
+        partition.write(&batch(&[("a", 2)]), 1).await.unwrap();
+        assert_eq!(partition.saved_offset(), None);
+        assert_eq!(rows(&engine, table).await, first);
+
+        writer.flush().await.unwrap();
+        assert_eq!(partition.saved_offset(), Some(1));
+        assert_eq!(rows(&engine, table).await, first);
+
+        // Not flushed: shutting down saves it.
+        partition.write(&batch(&[("c", 1)]), 2).await.unwrap();
+        engine.shutdown().await;
+        // A writer keeps the database open, so it goes with the engine.
+        drop((partition, writer, engine));
+
+        let mut engine = open(&data_dir).await;
+        assert_eq!(rows(&engine, table).await, last);
+        let writer = engine
+            .open_writer(table, SOURCE, SegmentLimits::default())
+            .await
+            .unwrap();
+        let partition = partitions(&writer, 1).remove(0);
+        assert_eq!(partition.saved_offset(), Some(2));
+        let again = partition.write(&batch(&[("c", 9)]), 2).await;
+        assert!(
+            matches!(
+                again,
+                Err(WriteError::OffsetNotIncreasing { offset: 2, last: 2 })
+            ),
+            "{again:?}"
+        );
+        assert_eq!(rows(&engine, table).await, last);
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_star_tree_answers_for_saved_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(&dir.path().join("data")).await;
+    let settings = TableSettings {
+        star_tree: Some(StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        }),
+        ..TableSettings::default()
+    };
+    engine
+        .create_table("sizes", &schema(), settings)
+        .await
+        .unwrap();
+    let writer = engine
+        .open_writer("sizes", SOURCE, SegmentLimits::default())
+        .await
+        .unwrap();
+    partitions(&writer, 1)
+        .remove(0)
+        .write(&batch(&[("a", 1), ("b", 2), ("a", 3)]), 2)
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    let query = "SELECT city, SUM(population) AS total FROM sizes GROUP BY city ORDER BY city";
+    assert_eq!(
+        totals_from_the_star_tree(&engine, query).await,
+        [("a".to_owned(), 4), ("b".to_owned(), 2)]
+    );
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_save_leaves_the_saved_position_where_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut engine = open(&data_dir).await;
+    engine
+        .create_table("kept", &schema(), TableSettings::default())
+        .await
+        .unwrap();
+    let writer = engine
+        .open_writer("kept", SOURCE, SegmentLimits::default())
+        .await
+        .unwrap();
+    let partition = partitions(&writer, 1).remove(0);
+    partition.write(&batch(&[("a", 1)]), 0).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let warehouse = data_dir.join("warehouse");
+    let access = |mode| {
+        std::fs::set_permissions(&warehouse, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    partition.write(&batch(&[("b", 1)]), 1).await.unwrap();
+    access(0o000);
+    let flushed = writer.flush().await;
+    access(0o755);
+    assert!(flushed.is_err());
+    assert_eq!(partition.saved_offset(), Some(0));
+    let refused = partition.write(&batch(&[("c", 1)]), 2).await;
+    assert!(matches!(refused, Err(WriteError::Failed(_))), "{refused:?}");
+    engine.shutdown().await;
+    drop((partition, writer, engine));
+
+    let mut engine = open(&data_dir).await;
+    assert_eq!(rows(&engine, "kept").await, ["a,1"]);
+    let writer = engine
+        .open_writer("kept", SOURCE, SegmentLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(partitions(&writer, 1)[0].saved_offset(), Some(0));
+    engine.shutdown().await;
+}
+
+/// A full segment being saved takes no more rows until the commit is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_waits_while_the_full_segment_is_saved() {
+    let cities: Vec<String> = (0..1_000).map(|row| row.to_string()).collect();
+    let full: Vec<(&str, i64)> = cities.iter().map(|city| (city.as_str(), 1)).collect();
+    let limits = SegmentLimits {
+        max_rows: full.len(),
+        ..SegmentLimits::default()
+    };
+    let mut database = Database::new().await;
+    database.create("full", false).await;
+    let writer = database.writer("full", limits).await;
+    let partition = partitions(&writer, 1).remove(0);
+
+    let (held, release) = database.commits.hold_after_next_update();
+    let (filling, next) = (batch(&full), batch(&[("next", 1)]));
+    let ((), ()) = tokio::join!(
+        async { partition.write(&filling, 0).await.unwrap() },
+        async {
+            held.await.unwrap();
+            let waiting = partition.write(&next, 1);
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                    .await
+                    .is_err(),
+                "the write did not wait"
+            );
+            release.send(()).unwrap();
+            waiting.await.unwrap();
+        }
+    );
+    writer.flush().await.unwrap();
+    assert_eq!(database.saved("full").await.len(), full.len() + 1);
+    database.engine.shutdown().await;
+}
+
+/// Without a stream connector a table that declares a stream still opens and
+/// answers queries; its health says why nothing arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streaming_table_opens_without_a_connector() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut engine = open(&data_dir).await;
+    let settings = TableSettings {
+        ingestion: Some(IngestionConfig::new(
+            "localhost:9092".to_owned(),
+            "cities".to_owned(),
+            "cities".to_owned(),
+            "flaredb".to_owned(),
+        )),
+        ..TableSettings::default()
+    };
+    engine
+        .create_table("cities", &schema(), settings)
+        .await
+        .unwrap();
+    engine.shutdown().await;
+    drop(engine);
+
+    let mut engine = open(&data_dir).await;
+    assert_eq!(
+        status_nonblocking(engine.recovery_status(), "cities"),
+        Some(RecoveryStatus::Ready)
+    );
+    assert!(rows(&engine, "cities").await.is_empty());
+    let health = engine.parts().3.health_registry.read().unwrap()["cities"].clone();
+    assert_eq!(health.status, "error");
+    let error = health.error.unwrap();
+    assert!(error.contains("no stream connector"), "{error}");
+    assert!(error.contains("saved rows can be queried"), "{error}");
+    let refused = engine
+        .start_ingestion(IngestionRequest {
+            topic: "cities",
+            table_name: "cities",
+            brokers: None,
+            read_ahead: ReadAheadArg::Keep,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("no stream connector"),
+        "{refused:#}"
+    );
+    engine.shutdown().await;
 }
