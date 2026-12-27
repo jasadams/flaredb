@@ -7,8 +7,10 @@
 # reports rows/min and CPU from first record to the last offset.
 #
 #   benchmarks/ingest_throughput.sh [--rows N] [--bin PATH] [--segment-rows N]
-#                                   [--copy-from NETWORK:BROKERS] [--no-indexes] [--reverse]
+#                                   [--copy-from NETWORK:BROKERS] [--no-indexes] [--upsert] [--reverse]
 #                                   [--read-ahead SIZE]
+#
+# --upsert makes `events` an upsert table keyed on event_id, without the star-tree.
 #
 # --copy-from reads the first N records of topic `unified-events` from another
 # Redpanda (read-only, no consumer group, through a throwaway container on that
@@ -26,6 +28,7 @@ SEGMENT_ROWS=100000
 COPY_FROM=
 NO_INDEXES=0
 REVERSE=0
+UPSERT=0
 KAFKA_READ_AHEAD=4M
 RT=${CONTAINER_RT:-docker}
 PORT_KAFKA=29192
@@ -39,6 +42,7 @@ while [ $# -gt 0 ]; do
     --copy-from) COPY_FROM=$2; shift 2 ;;
     --no-indexes) NO_INDEXES=1; shift ;;
     --reverse) REVERSE=1; shift ;;
+    --upsert) UPSERT=1; shift ;;
     --read-ahead) KAFKA_READ_AHEAD=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -88,14 +92,18 @@ END=$($RT exec "$NAME" rpk topic describe unified-events -p | awk 'NR>1 {print $
 [ "$END" = "$ROWS" ] || { echo "topic holds $END records, expected $ROWS" >&2; exit 1; }
 
 mkdir -p "$WORK/tables" "$WORK/data"
-python3 - "$ROOT/deploy/config/events.json" "$WORK/tables/events.json" "$PORT_KAFKA" "$SEGMENT_ROWS" "$NO_INDEXES" <<'PY'
+python3 - "$ROOT/deploy/config/events.json" "$WORK/tables/events.json" "$PORT_KAFKA" "$SEGMENT_ROWS" "$NO_INDEXES" "$UPSERT" <<'PY'
 import json, sys
-src, dst, port, seg, no_indexes = sys.argv[1:6]
+src, dst, port, seg, no_indexes, upsert = sys.argv[1:7]
 cfg = json.load(open(src))
 cfg["ingestionConfig"]["brokers"] = f"localhost:{port}"
 cfg["ingestionConfig"]["maxRowsPerSegment"] = int(seg)
 if no_indexes == "1":
     cfg.pop("indexConfig", None)
+if upsert == "1":
+    cfg["upsertConfig"] = {"mode": "FULL", "primary_key_columns": ["event_id"]}
+    # A star-tree and upsert are mutually exclusive; the other indexes stay.
+    cfg.get("indexConfig", {}).pop("starTreeConfig", None)
 json.dump(cfg, open(dst, "w"))
 PY
 
