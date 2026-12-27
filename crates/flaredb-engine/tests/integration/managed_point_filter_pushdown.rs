@@ -633,10 +633,20 @@ async fn fla193_empty_hot_and_direct_filtered_limit_keep_late_cold_match() {
         .scan(&h.ctx.state(), None, &filters, Some(1))
         .await
         .unwrap();
-    assert_eq!(
-        candidate_ids(plan.as_ref(), &h.cold, &["event_id", "event_date"]),
-        vec![h.cold[1].id.clone()]
-    );
+    // No optimizer has run, so the scan carries no predicate yet: the caller
+    // filters its rows. It must then not stop at the limit.
+    let mut scans = Vec::new();
+    cold_scans(plan.as_ref(), &mut scans);
+    assert!(!scans.is_empty());
+    let mut ids = Vec::new();
+    for scan in scans {
+        assert_eq!(scan.limit, None, "a limit would apply before the filter");
+        for file in scan.file_groups.iter().flat_map(|group| group.iter()) {
+            let location = file.object_meta.location.as_ref();
+            ids.push(sealed_segment_id(location, &h.cold).unwrap().to_owned());
+        }
+    }
+    assert_eq!(ids, vec![h.cold[1].id.clone()]);
     let plan = h.plan(&point("m500")).await;
     assert_eq!(
         rows(&collect(&h.ctx, plan).await),
