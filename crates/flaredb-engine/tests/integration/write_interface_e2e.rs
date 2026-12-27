@@ -216,6 +216,81 @@ async fn a_write_during_close_is_refused_or_saved() {
     database.engine.shutdown().await;
 }
 
+/// A close that is given up on does not reopen a writer another close is still
+/// saving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_close_leaves_another_close_refusing_writes() {
+    let mut database = Database::new().await;
+    database.create("closed_twice", false).await;
+    let writer = database
+        .writer("closed_twice", SegmentLimits::default())
+        .await;
+    let parts = partitions(&writer, 2);
+    parts[1].write(&batch(&[("before", 1)]), 0).await.unwrap();
+
+    let (held, release) = database.commits.hold_after_next_update();
+    let mut first = Box::pin(writer.close());
+    tokio::select! {
+        result = &mut first => panic!("the commit is held: {result:?}"),
+        reached = held => reached.unwrap(),
+    }
+    let second = writer.clone();
+    let second = tokio::spawn(async move { second.close().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The second is waiting behind the held save; the first gives up.
+    drop(first);
+    // Partition 0 has been passed over by the close still running.
+    let during = parts[0].write(&batch(&[("during", 2)]), 0).await;
+    release.send(()).unwrap();
+    second.await.unwrap().unwrap();
+    assert!(matches!(during, Err(WriteError::Closed)), "{during:?}");
+    assert_eq!(database.saved("closed_twice").await, ["before=1"]);
+    database.engine.shutdown().await;
+}
+
+/// A save whose caller stopped waiting is still running: stopping or dropping
+/// its table waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_and_a_drop_wait_for_a_save_nobody_is_waiting_for() {
+    for drop_the_table in [false, true] {
+        let mut database = Database::new().await;
+        database.create("saving", false).await;
+        let writer = database.writer("saving", SegmentLimits::default()).await;
+        partitions(&writer, 1)[0]
+            .write(&batch(&[("a", 1)]), 0)
+            .await
+            .unwrap();
+
+        let (held, release) = database.commits.hold_after_next_update();
+        tokio::select! {
+            result = writer.flush() => panic!("the commit is held: {result:?}"),
+            reached = held => reached.unwrap(),
+        }
+        {
+            let engine = &mut database.engine;
+            let mut ending = Box::pin(async move {
+                if drop_the_table {
+                    engine.drop_table("saving").await
+                } else {
+                    engine.stop_ingestion("saving").await
+                }
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut ending)
+                    .await
+                    .is_err(),
+                "did not wait for the save, drop: {drop_the_table}"
+            );
+            release.send(()).unwrap();
+            ending.await.unwrap();
+        }
+        if !drop_the_table {
+            assert_eq!(database.saved("saving").await, ["a=1"]);
+        }
+        database.engine.shutdown().await;
+    }
+}
+
 /// The same for the engine's shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_during_shutdown_is_refused_or_saved() {

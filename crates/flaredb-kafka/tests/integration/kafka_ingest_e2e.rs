@@ -1,12 +1,12 @@
 //! FLA-246: the Kafka ingestion task, driven through its public entry points
 //! against a real Redpanda broker.
 //!
-//! These tests started life inside `src/ingestion/task.rs`, calling the private
+//! These tests started life inside `src/task.rs`, calling the private
 //! per-record and per-seal steps. They now produce real records and observe what
 //! a user can: the rows a query returns, the offsets Iceberg has committed, the
 //! health the table reports, and the counters the task exposes.
 //!
-//! Each test starts a private Redpanda broker (`common/redpanda.rs`) and a data
+//! Each test starts a private Redpanda broker (`redpanda.rs`) and a data
 //! directory of its own.
 
 use crate::common;

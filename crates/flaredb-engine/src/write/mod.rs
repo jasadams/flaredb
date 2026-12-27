@@ -19,7 +19,7 @@ pub use stream::{RunningStream, StreamConnector, StreamStart, StreamStats};
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -194,9 +194,10 @@ struct TableCore {
     /// The table's worst-case memory, grown as partitions open.
     reservation: Mutex<Option<IngestMemoryReservation>>,
     aborted: AtomicBool,
-    /// Set while the writer is being closed: no more rows are taken, and what
-    /// was taken is still saved.
-    refusing: AtomicBool,
+    /// How many closes and stops are refusing writes: no more rows are taken,
+    /// and what was taken is still saved. Counted, so that one giving up leaves
+    /// the others' refusal in place.
+    refusals: AtomicUsize,
     /// Set by [`TableWriter::close`], once everything was saved.
     saved_at_close: AtomicBool,
     /// Why saving failed, once it has.
@@ -258,7 +259,7 @@ impl TableWriter {
                 input_schema,
                 reservation: Mutex::new(Some(reservation)),
                 aborted: AtomicBool::new(false),
-                refusing: AtomicBool::new(false),
+                refusals: AtomicUsize::new(0),
                 saved_at_close: AtomicBool::new(false),
                 failure: Mutex::new(None),
                 partitions: Mutex::new(Vec::new()),
@@ -283,10 +284,7 @@ impl TableWriter {
     pub fn open_partitions(&self, partitions: Range<i32>) -> Result<Vec<PartitionWriter>> {
         let mut open = self.core.partitions();
         // Looked at under the list's lock, so a close sees every partition.
-        anyhow::ensure!(
-            !self.core.refusing.load(Ordering::Acquire),
-            "the writer is closed"
-        );
+        anyhow::ensure!(!self.core.refusing(), "the writer is closed");
         let added: Vec<i32> = partitions
             .clone()
             .filter(|id| !open.iter().any(|partition| partition.id == *id))
@@ -356,7 +354,13 @@ impl TableWriter {
     /// call is dropped before it returns.
     pub async fn close(&self) -> Result<(), WriteError> {
         let refusal = self.refuse_writes();
-        self.flush().await?;
+        if let Err(error) = self.flush().await {
+            // Another close that saved everything closes the writer under this
+            // one's feet.
+            if !self.core.saved_at_close.load(Ordering::Acquire) {
+                return Err(error);
+            }
+        }
         self.core.saved_at_close.store(true, Ordering::Release);
         refusal.keep();
         self.abort();
@@ -368,7 +372,7 @@ impl TableWriter {
     /// it is kept. Every row accepted before is in a segment by the time the
     /// partition it went to can be locked.
     pub(crate) fn refuse_writes(&self) -> Refusal<'_> {
-        self.core.refusing.store(true, Ordering::Release);
+        self.core.refusals.fetch_add(1, Ordering::AcqRel);
         Refusal {
             core: &self.core,
             kept: false,
@@ -414,7 +418,7 @@ impl Refusal<'_> {
 impl Drop for Refusal<'_> {
     fn drop(&mut self) {
         if !self.kept {
-            self.core.refusing.store(false, Ordering::Release);
+            self.core.refusals.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -425,6 +429,10 @@ impl TableCore {
         self.partitions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn refusing(&self) -> bool {
+        self.refusals.load(Ordering::Acquire) > 0
     }
 
     fn reserve(&self, partitions: usize) -> Result<()> {
@@ -508,7 +516,7 @@ impl TableCore {
 
     /// Whether rows may still be taken.
     fn check_takes_rows(&self, partition: &Partition) -> Result<(), WriteError> {
-        if self.refusing.load(Ordering::Acquire) {
+        if self.refusing() {
             return Err(WriteError::Closed);
         }
         self.check_open(partition)

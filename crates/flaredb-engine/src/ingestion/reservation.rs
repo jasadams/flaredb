@@ -9,7 +9,7 @@
 //! The Kafka client's own buffers (the per-partition read-ahead and any
 //! compressed batch librdkafka unpacks whole, which can be much larger) are not
 //! in this figure and live in the headroom `--memory-limit` leaves outside the
-//! pool (`src/ingestion/read_ahead.rs` has the measurements).
+//! pool (`flaredb-kafka`'s `src/read_ahead.rs` has the measurements).
 //! An out-of-order sort column adds its sort key and sort scratch on top of the
 //! figure during the seal: the merged key, `sort_to_indices`' temporary
 //! (value, index) array, and the 4 B/row sorted indices. That matters for a

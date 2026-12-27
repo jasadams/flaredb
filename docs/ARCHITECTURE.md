@@ -307,9 +307,10 @@ files are removed. The segment is then published without the star-tree and retri
   can hand out offsets the table has already taken. When a partition returns one, the table saves
   what it had accepted, stops streaming and reports `offset_went_back` in `/health`, `.status`,
   `.describe` and the log; dropping and creating the table streams the topic as it is then. This is
-  seen only when such an offset arrives: a recreated topic that already holds more than the last
-  offset taken from it, whether that happened while the server was running or stopped, is read on
-  from there and is not detected.
+  seen only when such an offset arrives. A recreated topic that already holds as many records as
+  were taken from the partition, or more, can be read on from there, and its earlier records are
+  then never read or reported. The stop is not remembered across a restart: a restarted table that
+  had stopped shows as running and resumes after its saved offset.
 - **Read-ahead.** Each partition holds one fixed Kafka read-ahead: `--kafka-read-ahead`
   (default 4 MiB, env `FLAREDB_KAFKA_READ_AHEAD`), or the table's `kafkaReadAheadBytes`
   setting when it has one. `KafkaReadAhead` (`crates/flaredb-kafka/src/read_ahead.rs`) is the one place

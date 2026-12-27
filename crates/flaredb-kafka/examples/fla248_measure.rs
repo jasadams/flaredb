@@ -1,5 +1,5 @@
 //! FLA-248 measurement harness: the reproducible source of the numbers in
-//! `src/ingestion/read_ahead.rs`.
+//! `src/read_ahead.rs`.
 //!
 //! Measures the RSS a bare librdkafka consumer holds for a fixed backlog under
 //! the limits `KafkaReadAhead::settings` derives from a read-ahead, and produces
