@@ -94,12 +94,11 @@ async fn resume_leaves_a_table_that_is_already_ingesting_alone() {
     let broker = redpanda::Broker::start().await;
     broker.create_topic("cities", 1).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut options = EngineOptions::new(dir.path().join("data"));
-    options.brokers = Some(broker.brokers().to_owned());
+    let options = EngineOptions::new(dir.path().join("data"));
     let ingest = || IngestionRequest {
         topic: "cities",
         table_name: "cities",
-        brokers: None,
+        brokers: Some(broker.brokers().to_owned()),
         read_ahead: ReadAheadArg::Keep,
     };
 
@@ -110,6 +109,7 @@ async fn resume_leaves_a_table_that_is_already_ingesting_alone() {
         .expect("create the table");
     engine.start_ingestion(ingest()).await.expect("ingest");
     let source = Arc::clone(&engine.parts().3.active_ingestions["cities"].source);
+    assert_eq!(source.tasks().len(), 1, "consuming the broker's partition");
 
     // A table still marked as recovering when its turn comes ends up ready.
     mark(
