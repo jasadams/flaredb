@@ -2520,7 +2520,6 @@ dependencies = [
  "expectrl",
  "flaredb-engine",
  "futures",
- "glob",
  "iceberg",
  "iceberg-catalog-rest",
  "insta",
@@ -2546,7 +2545,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
- "uuid",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ pub struct Cli {
     #[arg(long, default_value = "./data")]
     pub data_dir: PathBuf,
 
+    #[cfg(feature = "http")]
     /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099).
     /// Default: no HTTP listener, unless the environment variable
     /// `FLAREDB_DEFAULT_HTTP` names the HTTP address used when neither --http nor
@@ -21,10 +22,12 @@ pub struct Cli {
     #[arg(long)]
     pub http: Option<String>,
 
+    #[cfg(feature = "flight")]
     /// Start Arrow Flight SQL server on the given address (e.g. 0.0.0.0:8815)
     #[arg(long)]
     pub flight: Option<String>,
 
+    #[cfg(feature = "flight")]
     /// Bearer token for Flight SQL authentication (env: `FLARE_FLIGHT_TOKEN`)
     #[arg(long, env = "FLARE_FLIGHT_TOKEN")]
     pub flight_token: Option<String>,
@@ -181,11 +184,24 @@ pub struct Cli {
 
 /// The environment variable naming the HTTP address used when neither `--http`
 /// nor `--flight` is given.
+#[cfg(feature = "http")]
 pub const DEFAULT_HTTP_ENV: &str = "FLAREDB_DEFAULT_HTTP";
+
+impl Cli {
+    /// The `--flight` address; none in a build without Flight SQL.
+    #[cfg(feature = "http")]
+    pub fn flight_address(&self) -> Option<&str> {
+        #[cfg(feature = "flight")]
+        return self.flight.as_deref();
+        #[cfg(not(feature = "flight"))]
+        None
+    }
+}
 
 /// The address the HTTP server listens on: `--http`, or `default_http` when no
 /// listener was asked for. A run with only `--flight` gets no HTTP listener, which
 /// has no authentication.
+#[cfg(feature = "http")]
 pub fn http_address<'a>(
     http: Option<&'a str>,
     flight: Option<&str>,

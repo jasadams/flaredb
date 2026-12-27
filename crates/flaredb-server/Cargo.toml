@@ -15,40 +15,65 @@ path = "src/main.rs"
 name = "integration"
 path = "tests/integration/main.rs"
 
+# The transports and the prompt are each optional; the binary has all three by
+# default (FLA-275).
+[features]
+default = ["http", "flight", "repl"]
+# The HTTP query API and Prometheus metrics (--http).
+http = [
+    "dep:axum",
+    "dep:chrono",
+    "dep:metrics",
+    "dep:metrics-exporter-prometheus",
+    "dep:serde",
+]
+# Arrow Flight SQL (--flight).
+flight = [
+    "dep:arrow-flight",
+    "dep:bytes",
+    "dep:futures",
+    "dep:prost",
+    "dep:subtle",
+    "dep:tokio-stream",
+    "dep:tonic",
+]
+# The interactive prompt and its dot-commands.
+repl = ["dep:iceberg", "dep:rustyline"]
+
 [dependencies]
 flaredb-engine = { workspace = true }
 anyhow = { workspace = true }
-arrow-flight = { workspace = true }
-async-trait = { workspace = true }
-axum = { workspace = true }
-bytes = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 datafusion = { workspace = true }
-futures = { workspace = true }
-glob = { workspace = true }
-metrics = { workspace = true }
-metrics-exporter-prometheus = { workspace = true }
-object_store = { workspace = true }
-prost = { workspace = true }
-rustyline = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-subtle = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
-tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-ulid = { workspace = true }
-uuid = { workspace = true }
-iceberg = { workspace = true }
+arrow-flight = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+iceberg = { workspace = true, optional = true }
+metrics = { workspace = true, optional = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+rustyline = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
 
 # FLA-262: jemalloc, the second approved FFI dependency, on Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+iceberg = { workspace = true }
+object_store = { workspace = true }
+ulid = { workspace = true }
 iceberg-catalog-rest = { workspace = true }
 expectrl = { workspace = true }
 insta = { workspace = true }

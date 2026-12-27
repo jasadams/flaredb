@@ -1,36 +1,43 @@
 mod cli;
 #[cfg(test)]
 mod config_file_tests;
+#[cfg(feature = "flight")]
 mod flight_sql;
+#[cfg(feature = "http")]
 mod http_api;
+mod listeners;
+#[cfg(feature = "repl")]
 mod repl;
 #[cfg(test)]
 mod test_support;
 
+#[cfg(feature = "repl")]
 use std::io::IsTerminal;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use flaredb_engine::engine::notice::{Notice, Notices};
 use flaredb_engine::engine::{Engine, EngineOptions, IcebergCatalog};
-use tokio::net::TcpListener;
 
 use cli::{
     Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
     resolve_upsert_key_memory,
 };
-use repl::repl_loop;
+use listeners::Listeners;
 
 // FLA-262: glibc's per-thread arenas keep freed memory, so ingest memory climbs.
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(feature = "repl")]
+const NOTHING_TO_DO: &str =
+    "stdin is not a terminal and neither --http nor --flight was specified. Nothing to do.";
+#[cfg(not(feature = "repl"))]
+const NOTHING_TO_DO: &str = "no listener was asked for. Nothing to do.";
+
 #[tokio::main]
-#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -44,196 +51,112 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let kafka_read_ahead_bytes = cli::resolve_kafka_read_ahead(&cli.kafka_read_ahead)?.bytes();
-    let start_time = Instant::now();
+    #[cfg(feature = "http")]
+    let process = process_stats();
 
-    let metrics_handle = {
-        let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
-        match builder.install_recorder() {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                tracing::warn!("failed to install Prometheus recorder: {e}");
-                None
-            }
-        }
-    };
-
-    let mut engine = Engine::open(engine_options(&cli, kafka_read_ahead_bytes)?).await?;
-    let ctx = engine.session().clone();
-    let data_dir = engine.data_dir().to_path_buf();
-    let catalog_arc = Arc::clone(engine.catalog());
-    let health_registry = Arc::clone(engine.ingestion_health());
-    let task_health = Arc::clone(engine.task_health());
-    let recovery_registry = Arc::clone(engine.recovery_status());
+    let engine = Engine::open(engine_options(&cli, kafka_read_ahead_bytes)?).await?;
 
     // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
     // listener bound — so the whole DB was connection-refused for the entire
     // recovery window (the upsert PK-index rebuild streams every S3 segment,
-    // which scales with data). The listener is now bound first (below) and
-    // recovery runs afterwards: in the server/no-REPL branch it runs in a
-    // background task (serve-during-recovery), in the REPL branch it stays
-    // synchronous but after the listener spawns.
-    let default_http = match std::env::var(cli::DEFAULT_HTTP_ENV) {
-        Ok(address) => Some(address),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => return Err(error).context(cli::DEFAULT_HTTP_ENV),
-    };
-    if cli.flight.is_some() && cli.flight_token.as_deref() == Some("") {
-        bail!("--flight-token must not be empty; omit the flag to disable authentication");
-    }
-    // Both listeners are bound before anything is served, so a taken address
-    // stops the process instead of leaving it running without a listener.
-    let http_listener = bind_listener(
-        "HTTP",
-        cli::http_address(
-            cli.http.as_deref(),
-            cli.flight.as_deref(),
-            default_http.as_deref(),
-        ),
-    )
-    .await?;
-    let flight_listener = bind_listener("Flight SQL", cli.flight.as_deref()).await?;
+    // which scales with data). The listener is now bound first and recovery
+    // runs afterwards: in server mode it runs in a background task
+    // (serve-during-recovery), at the prompt it stays synchronous but after the
+    // listener spawns.
+    let listeners = Listeners::bind(&cli).await?;
 
+    #[cfg(feature = "repl")]
     if std::io::stdin().is_terminal() {
-        if let Some(listener) = http_listener {
-            let http_state = http_api::AppState {
-                ctx: ctx.clone(),
-                catalog: Arc::clone(&catalog_arc),
-                start_time,
-                ingestion_health: Arc::clone(&health_registry),
-                task_health: Arc::clone(&task_health),
-                recovery: Arc::clone(&recovery_registry),
-                query_timeout: Duration::from_secs(cli.query_timeout_secs),
-                metrics_handle: metrics_handle.clone(),
-            };
-            tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(listener, http_state).await {
-                    eprintln!("HTTP server error: {e:#}");
-                }
-            });
-        }
-
-        if let Some(listener) = flight_listener {
-            let flight_ctx = ctx.clone();
-            let flight_token = cli.flight_token.clone();
-            let query_timeout = Duration::from_secs(cli.query_timeout_secs);
-            tokio::spawn(async move {
-                if let Err(e) = flight_sql::start_flight_sql_server(
-                    listener,
-                    flight_ctx,
-                    flight_token,
-                    query_timeout,
-                )
-                .await
-                {
-                    eprintln!("Flight SQL server error: {e:#}");
-                }
-            });
-        }
-
-        // REPL branch asymmetry (FLA-121): the local REPL borrows the engine
-        // via `repl_loop`, so recovery cannot be moved into a task that owns it.
-        // Recovery stays SYNCHRONOUS here — but the listener already spawned
-        // above, so /health and the HTTP API are reachable during recovery.
-        // Every table is `Ready`, so the local REPL itself is never gated; the
-        // production serve-during-recovery target is the server branch below.
-        engine.resume();
-
-        println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
-        println!("Data directory: {}", data_dir.display());
-        println!("{}", repl::help::HELP);
-
-        let (ctx, data_dir, catalog, state) = engine.parts();
-        repl_loop(
-            ctx,
-            data_dir,
-            catalog,
-            state,
-            Duration::from_secs(cli.query_timeout_secs),
-        )
-        .await?;
-        engine.shutdown().await;
-    } else if http_listener.is_some() || flight_listener.is_some() {
-        println!("FlareDB server mode");
-        println!("Data directory: {}", data_dir.display());
-        println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
-        // Installed before anything is served or recovered, so a signal that
-        // arrives from here on ends in the orderly shutdown below.
-        let shutdown = shutdown_signal()?;
-
-        if let Some(listener) = http_listener {
-            let http_state = http_api::AppState {
-                ctx: ctx.clone(),
-                catalog: Arc::clone(&catalog_arc),
-                start_time,
-                ingestion_health: Arc::clone(&health_registry),
-                task_health: Arc::clone(&task_health),
-                recovery: Arc::clone(&recovery_registry),
-                query_timeout: Duration::from_secs(cli.query_timeout_secs),
-                metrics_handle: metrics_handle.clone(),
-            };
-            tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(listener, http_state).await {
-                    eprintln!("HTTP server error: {e:#}");
-                }
-            });
-        }
-
-        if let Some(listener) = flight_listener {
-            let flight_ctx = ctx.clone();
-            let flight_token = cli.flight_token.clone();
-            let query_timeout = Duration::from_secs(cli.query_timeout_secs);
-            tokio::spawn(async move {
-                if let Err(e) = flight_sql::start_flight_sql_server(
-                    listener,
-                    flight_ctx,
-                    flight_token,
-                    query_timeout,
-                )
-                .await
-                {
-                    eprintln!("Flight SQL server error: {e:#}");
-                }
-            });
-        }
-
-        // Serve-during-recovery (FLA-121): the listener is already bound above.
-        // Run recovery in a background task that OWNS the engine, which also
-        // keeps its ingestion tasks alive for the lifetime of the process. The
-        // task marks each table `Ready` as its pipeline resumes (`Failed` on a
-        // per-table error, without aborting the others), then awaits Ctrl+C or
-        // SIGTERM and performs the orderly shutdown.
-        let recovery_handle = tokio::spawn(async move {
-            engine.resume_tracked();
-
-            shutdown.await;
-            println!("Shutting down...");
-            engine.shutdown().await;
-        });
-
-        if let Err(e) = recovery_handle.await {
-            eprintln!("background recovery/shutdown task failed: {e}");
-        }
-    } else {
-        bail!(
-            "stdin is not a terminal and neither --http nor --flight was specified. Nothing to do."
+        listeners.serve(
+            &engine,
+            &cli,
+            #[cfg(feature = "http")]
+            process,
         );
+        return run_prompt(engine, &cli).await;
     }
 
+    if !listeners.any() {
+        bail!(NOTHING_TO_DO);
+    }
+    println!("FlareDB server mode");
+    println!("Data directory: {}", engine.data_dir().display());
+    println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
+    // Installed before anything is served or recovered, so a signal that
+    // arrives from here on ends in the orderly shutdown below.
+    let shutdown = shutdown_signal()?;
+    listeners.serve(
+        &engine,
+        &cli,
+        #[cfg(feature = "http")]
+        process,
+    );
+    run_server(engine, shutdown).await;
     Ok(())
 }
 
-/// Bind a listener for `address`, when one was given.
-async fn bind_listener(name: &str, address: Option<&str>) -> Result<Option<TcpListener>> {
-    let Some(address) = address else {
-        return Ok(None);
+#[cfg(feature = "http")]
+fn process_stats() -> listeners::ProcessStats {
+    let start_time = std::time::Instant::now();
+    let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
+    let metrics_handle = match builder.install_recorder() {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            tracing::warn!("failed to install Prometheus recorder: {e}");
+            None
+        }
     };
-    let socket: SocketAddr = address
-        .parse()
-        .with_context(|| format!("invalid {name} listen address: {address}"))?;
-    let listener = TcpListener::bind(socket)
-        .await
-        .with_context(|| format!("failed to bind {name} server to {address}"))?;
-    Ok(Some(listener))
+    listeners::ProcessStats {
+        start_time,
+        metrics_handle,
+    }
+}
+
+/// The interactive prompt. REPL branch asymmetry (FLA-121): the prompt borrows
+/// the engine, so recovery cannot be moved into a task that owns it. It stays
+/// synchronous here, but the listeners are already served, so `/health` and the
+/// HTTP API are reachable during recovery. Every table is `Ready`, so the prompt
+/// is never gated; the production serve-during-recovery target is
+/// [`run_server`].
+#[cfg(feature = "repl")]
+async fn run_prompt(mut engine: Engine, cli: &Cli) -> Result<()> {
+    engine.resume();
+
+    println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
+    println!("Data directory: {}", engine.data_dir().display());
+    println!("{}", repl::help::HELP);
+
+    let (ctx, data_dir, catalog, state) = engine.parts();
+    repl::repl_loop(
+        ctx,
+        data_dir,
+        catalog,
+        state,
+        Duration::from_secs(cli.query_timeout_secs),
+    )
+    .await?;
+    engine.shutdown().await;
+    Ok(())
+}
+
+/// Serve-during-recovery (FLA-121): the listeners are already bound. Recovery
+/// runs in a background task that owns the engine, which also keeps its
+/// ingestion tasks alive for the lifetime of the process. The task marks each
+/// table `Ready` as its pipeline resumes (`Failed` on a per-table error, without
+/// aborting the others), then awaits Ctrl+C or SIGTERM and performs the orderly
+/// shutdown.
+async fn run_server(mut engine: Engine, shutdown: impl Future<Output = ()> + Send + 'static) {
+    let recovery_handle = tokio::spawn(async move {
+        engine.resume_tracked();
+
+        shutdown.await;
+        println!("Shutting down...");
+        engine.shutdown().await;
+    });
+
+    if let Err(e) = recovery_handle.await {
+        eprintln!("background recovery/shutdown task failed: {e}");
+    }
 }
 
 /// Resolves on the first Ctrl+C (SIGINT) or SIGTERM (`docker stop`, Kubernetes).
