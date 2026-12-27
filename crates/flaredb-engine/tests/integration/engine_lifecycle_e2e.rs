@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use flaredb_engine::engine::streaming::{IngestionRequest, ReadAheadArg};
 use flaredb_engine::engine::{Engine, EngineOptions};
 use flaredb_engine::health::{RecoveryStatus, mark, status_nonblocking};
+use flaredb_engine::ingestion::connector::KafkaConnector;
 use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 
@@ -94,7 +95,8 @@ async fn resume_leaves_a_table_that_is_already_ingesting_alone() {
     let broker = redpanda::Broker::start().await;
     broker.create_topic("cities", 1).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    let options = EngineOptions::new(dir.path().join("data"));
+    let mut options = EngineOptions::new(dir.path().join("data"));
+    options.stream_connector = Some(Arc::new(KafkaConnector::default()));
     let ingest = || IngestionRequest {
         topic: "cities",
         table_name: "cities",
@@ -108,8 +110,14 @@ async fn resume_leaves_a_table_that_is_already_ingesting_alone() {
         .await
         .expect("create the table");
     engine.start_ingestion(ingest()).await.expect("ingest");
-    let source = Arc::clone(&engine.parts().3.active_ingestions["cities"].source);
-    assert_eq!(source.tasks().len(), 1, "consuming the broker's partition");
+    let active = &engine.parts().3.active_ingestions["cities"];
+    assert_eq!(
+        active.partition_count(),
+        1,
+        "consuming the broker's partition"
+    );
+    // Each pipeline has a segment list of its own.
+    let segments = Arc::clone(&active.mutable_segments);
 
     // A table still marked as recovering when its turn comes ends up ready.
     mark(
@@ -122,14 +130,14 @@ async fn resume_leaves_a_table_that_is_already_ingesting_alone() {
     let status = status_nonblocking(engine.recovery_status(), "cities");
     assert_eq!(status, Some(RecoveryStatus::Ready));
     assert!(Arc::ptr_eq(
-        &source,
-        &engine.parts().3.active_ingestions["cities"].source
+        &segments,
+        &engine.parts().3.active_ingestions["cities"].mutable_segments
     ));
 
     engine.resume();
     assert!(Arc::ptr_eq(
-        &source,
-        &engine.parts().3.active_ingestions["cities"].source
+        &segments,
+        &engine.parts().3.active_ingestions["cities"].mutable_segments
     ));
     engine.shutdown().await;
 }

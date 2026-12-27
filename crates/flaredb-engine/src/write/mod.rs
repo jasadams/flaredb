@@ -9,6 +9,9 @@
 //! reports, also after a restart: resend everything after it.
 
 mod save;
+mod stream;
+
+pub use stream::{RunningStream, StreamConnector, StreamStart, StreamStats};
 
 use std::fmt;
 use std::ops::Range;
@@ -167,6 +170,8 @@ struct TableCore {
     /// The table's worst-case memory, grown as partitions open.
     reservation: Mutex<Option<IngestMemoryReservation>>,
     aborted: AtomicBool,
+    /// Set by [`TableWriter::close`], once everything was saved.
+    saved_at_close: AtomicBool,
     /// Why saving failed, once it has.
     failure: Mutex<Option<String>>,
     partitions: Mutex<Vec<Arc<Partition>>>,
@@ -226,6 +231,7 @@ impl TableWriter {
                 input_schema,
                 reservation: Mutex::new(Some(reservation)),
                 aborted: AtomicBool::new(false),
+                saved_at_close: AtomicBool::new(false),
                 failure: Mutex::new(None),
                 partitions: Mutex::new(Vec::new()),
             }),
@@ -270,6 +276,54 @@ impl TableWriter {
                 partition: Arc::clone(partition),
             })
             .collect())
+    }
+
+    /// Save every partition's unsaved rows and position.
+    ///
+    /// # Errors
+    /// A save failed, or a partition had stopped with rows it could not save;
+    /// the others are saved first.
+    pub async fn flush(&self) -> Result<(), WriteError> {
+        // [`Self::close`] left nothing unsaved.
+        if self.core.saved_at_close.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let partitions = self.core.partitions().clone();
+        let mut abandoned = None;
+        for partition in partitions {
+            if partition.abandoned.load(Ordering::Acquire) {
+                abandoned = Some(partition.id);
+                continue;
+            }
+            PartitionWriter {
+                core: Arc::clone(&self.core),
+                partition,
+            }
+            .flush()
+            .await?;
+        }
+        abandoned.map_or(Ok(()), |id| {
+            Err(WriteError::Failed(anyhow::anyhow!(
+                "partition {id} stopped after an error"
+            )))
+        })
+    }
+
+    /// Whether the writer takes no more rows.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.core.aborted.load(Ordering::Acquire)
+    }
+
+    /// Save everything, then close the writer and give its memory back.
+    ///
+    /// # Errors
+    /// As [`Self::flush`]; the writer is then left open.
+    pub async fn close(&self) -> Result<(), WriteError> {
+        self.flush().await?;
+        self.core.saved_at_close.store(true, Ordering::Release);
+        self.abort();
+        self.release_memory();
+        Ok(())
     }
 
     /// Stop taking and saving rows, for a table that is being dropped. A save

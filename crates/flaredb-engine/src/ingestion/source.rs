@@ -15,14 +15,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::Notify;
 
-use crate::health::{HealthRegistry, TableHealth};
+use crate::health::{HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::reservation::IngestReservationError;
 use crate::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
 use crate::write::{PartitionWriter, TableWriter};
-
-/// Health status of a table whose topic does not exist yet.
-pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
 
 /// Everything needed to add a partition to a running table.
 #[derive(Debug)]
@@ -43,12 +40,6 @@ pub struct LiveSource {
     stop_signal: Notify,
     tasks: Mutex<Vec<Arc<IngestionTask>>>,
     partitions: AtomicI32,
-}
-
-impl crate::file_load::TableStreams for LiveSource {
-    fn tasks(&self) -> Vec<Arc<IngestionTask>> {
-        Self::tasks(self)
-    }
 }
 
 impl std::fmt::Debug for LiveSource {
@@ -97,15 +88,14 @@ impl LiveSource {
             .unregister_pending_source(&self.spec.config);
     }
 
-    /// Stop the writer taking and saving rows, for a DROP.
-    pub(crate) fn abort_writer(&self) {
-        self.writer.abort();
-    }
-
-    /// Return the table's worst-case reservation to the pool. Called once every
-    /// partition task has ended.
-    pub fn release_memory(&self) {
-        self.writer.release_memory();
+    /// Undo a start that failed: stop what registered and give back the
+    /// partitions that never activated.
+    pub fn abandon_start(&self) {
+        self.request_shutdown();
+        self.release_pending();
+        for task in self.tasks() {
+            task.request_shutdown();
+        }
     }
 
     /// Ask the watcher and every partition task to stop, without waiting.

@@ -32,7 +32,6 @@ use crate::ingestion::flush::{
 };
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::publish::{LOOKUP_CHUNK, ReplacedRows, collect_committed_rows};
-use crate::ingestion::task::IngestionTask;
 use crate::ingestion::transform::TransformConfig;
 use crate::load_reader::{LoadReader, Piece};
 use crate::load_source::align_to_table;
@@ -41,6 +40,7 @@ use crate::table_settings::TableSettings;
 use crate::upsert::PkIndexRegistry;
 use crate::upsert::key_store::StoredLocation;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
+use crate::write::TableWriter;
 
 /// The in-memory state a load into an upsert table updates: the primary-key
 /// index and the validity registry, the same ones the streaming seal updates.
@@ -57,16 +57,9 @@ pub struct LoadRegistries {
     pub memory_pool: Arc<dyn MemoryPool>,
     /// Where an index a load could not build is queued.
     pub index_queue: IndexQueue,
-    /// The running ingestion of the table loaded into, if it has one: after a
-    /// load replaces unsaved rows, its tasks save the stream.
-    pub streams: Option<Arc<dyn TableStreams>>,
-}
-
-/// A table's running ingestion.
-pub trait TableStreams: std::fmt::Debug + Send + Sync {
-    /// Its tasks, one a partition. A partition can be added at any time, so
-    /// these are the ones that exist now.
-    fn tasks(&self) -> Vec<Arc<IngestionTask>>;
+    /// The writer of the table loaded into, if something is writing it: after a
+    /// load replaces unsaved rows, the writer is saved.
+    pub writer: Option<TableWriter>,
 }
 
 impl LoadRegistries {
@@ -82,7 +75,7 @@ impl LoadRegistries {
             providers: crate::ingestion::live_table::new_live_table_registry(),
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
             index_queue: IndexQueue::default(),
-            streams: None,
+            writer: None,
         })
     }
 }
@@ -292,7 +285,7 @@ async fn load_one(
     if !outcome.replaced_unsaved_rows {
         return loaded.map(|()| outcome);
     }
-    let Err(save) = save_stream(registries.streams.as_deref()).await else {
+    let Err(save) = save_stream(registries.writer.as_ref()).await else {
         return loaded.map(|()| outcome);
     };
     let file = source_path.display();
@@ -308,9 +301,9 @@ async fn load_one(
 }
 
 /// Save every partition's unsaved rows and position.
-async fn save_stream(streams: Option<&dyn TableStreams>) -> Result<()> {
-    for task in streams.map(TableStreams::tasks).unwrap_or_default() {
-        task.flush().await?;
+async fn save_stream(writer: Option<&TableWriter>) -> Result<()> {
+    if let Some(writer) = writer {
+        writer.flush().await?;
     }
     Ok(())
 }

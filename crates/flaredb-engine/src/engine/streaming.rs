@@ -6,12 +6,13 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
-use super::recovery::start_ingestion_pipeline;
+use super::recovery::{NO_STREAM_CONNECTOR, open_table_writer, start_ingestion_pipeline};
 use super::{ActiveIngestion, EngineState};
 use crate::catalog::Catalog;
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
+use crate::write::{SegmentLimits, TableWriter};
 
 /// What to ingest: a topic into a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub async fn start_ingestion(
         brokers,
         read_ahead,
     } = request;
+    anyhow::ensure!(state.stream_connector.is_some(), NO_STREAM_CONNECTOR);
+    release_closed_writer(table_name, data_dir, catalog, state).await?;
     if state.active_ingestions.contains_key(table_name) {
         bail!("ingestion is already active for table '{table_name}'");
     }
@@ -74,7 +77,6 @@ pub async fn start_ingestion(
         .validate()
         .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
 
-    let previous_runtime = state.ingestion_runtime.clone();
     let restore_registrations = capture_table_registrations(ctx, state, table_name)?;
     let started = async {
         state
@@ -90,7 +92,6 @@ pub async fn start_ingestion(
     .await;
     if let Err(error) = started {
         state.active_ingestions.remove(table_name);
-        state.ingestion_runtime = previous_runtime;
         let restored = restore_registrations();
         state
             .iceberg_sink
@@ -136,6 +137,55 @@ pub async fn start_ingestion(
         ));
     }
 
+    Ok(())
+}
+
+/// Open a table for a program that writes its own rows: the engine saves what
+/// the writer holds on `.flush`, `.stop` and shutdown, as for a stream.
+///
+/// `source` names what the rows are replayed from; saved positions are recorded
+/// against it, and a table that has one saved under another name is refused.
+///
+/// # Errors
+/// The table does not exist, is being written, is unavailable or does not fit
+/// the memory limit.
+pub async fn open_writer(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    state: &mut EngineState,
+    table_name: &str,
+    source: &str,
+    limits: SegmentLimits,
+) -> Result<TableWriter> {
+    release_closed_writer(table_name, data_dir, catalog, state).await?;
+    anyhow::ensure!(
+        !state.active_ingestions.contains_key(table_name),
+        "table '{table_name}' is already being written"
+    );
+    state.ensure_rebuilt(table_name, "stop its ingestion")?;
+    let active = open_table_writer(ctx, data_dir, catalog, state, table_name, source, limits)?;
+    let writer = active.writer.clone();
+    state
+        .active_ingestions
+        .insert(table_name.to_owned(), active);
+    Ok(writer)
+}
+
+/// Forget a writer its holder has closed, so the table can be opened again.
+async fn release_closed_writer(
+    table_name: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    state: &mut EngineState,
+) -> Result<()> {
+    if state
+        .active_ingestions
+        .get(table_name)
+        .is_some_and(|active| active.stream.is_none() && active.writer.is_closed())
+    {
+        handle_stop(table_name, data_dir, catalog, state).await?;
+    }
     Ok(())
 }
 
@@ -293,7 +343,7 @@ pub async fn handle_stop(
         // because the dropped source would release anyway, and the error names
         // both failures. The table can be ingested again.
         let cleared = clear_stopped_table(table_name, data_dir, catalog, state).await;
-        active.source.release_memory();
+        active.writer.release_memory();
         return Err(match cleared {
             Ok(()) => stop_error,
             Err(error) => anyhow::anyhow!(
@@ -336,20 +386,17 @@ pub async fn handle_stop(
     // the stop: a failure is reported after the table is marked stopped.
     let forgotten = forget_discarded(table_name, state, &discarded);
 
-    state
-        .iceberg_sink
-        .update_table_config(catalog, table_name, |settings| {
-            if let Some(ingestion) = settings.ingestion.as_mut() {
-                ingestion.stopped = true;
-            }
-        })
-        .await
-        .context("failed to mark the table's ingestion stopped in Iceberg")?;
-
-    if state.active_ingestions.is_empty()
-        && let Some(runtime) = state.ingestion_runtime.take()
-    {
-        runtime.shutdown().await?;
+    // A program's own writer says nothing about the table's stream settings.
+    if active.stream.is_some() {
+        state
+            .iceberg_sink
+            .update_table_config(catalog, table_name, |settings| {
+                if let Some(ingestion) = settings.ingestion.as_mut() {
+                    ingestion.stopped = true;
+                }
+            })
+            .await
+            .context("failed to mark the table's ingestion stopped in Iceberg")?;
     }
 
     state
@@ -481,9 +528,7 @@ pub async fn handle_flush(
         .active_ingestions
         .get(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-    for task in active.source.tasks() {
-        task.flush().await?;
-    }
+    active.writer.flush().await?;
     state
         .notices
         .info(format_args!("Flushed admitted rows for '{table_name}'"));

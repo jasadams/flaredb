@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::Schema;
@@ -15,8 +14,8 @@ use super::indexes::{self, StarTreeSet};
 use super::notice::Notices;
 use super::streaming::{self, IngestionRequest};
 use super::{
-    DEFAULT_INGESTION_METADATA_REFRESH_SECS, EngineState, IndexCaches, StorageWiring, config_files,
-    drop, recovery, spawn_task_monitor, startup, tables,
+    EngineState, IndexCaches, StorageWiring, config_files, drop, recovery, spawn_task_monitor,
+    startup, tables,
 };
 use crate::catalog::Catalog;
 use crate::file_load::{LoadProgress, load_files};
@@ -29,6 +28,7 @@ use crate::schema_provider::OlapSchema;
 use crate::star_tree::StarTreeConfig;
 use crate::table_config::TableConfig;
 use crate::table_settings::TableSettings;
+use crate::write::{SegmentLimits, StreamConnector, TableWriter};
 
 /// The most the Parquet footer cache starts with.
 const MAX_FOOTER_CACHE_BYTES: usize = 512 * 1024 * 1024;
@@ -105,10 +105,9 @@ pub struct EngineOptions {
     pub load_tables: Option<PathBuf>,
     /// Replaces the Kafka brokers of every table config in `load_tables`.
     pub brokers: Option<String>,
-    /// Per-partition Kafka read-ahead for tables without their own setting.
-    pub kafka_read_ahead_bytes: usize,
-    /// How often each ingestion source asks the brokers about its topic.
-    pub metadata_refresh_interval: Duration,
+    /// What runs the streams tables declare. Without one, no table streams:
+    /// a program writes its own rows with [`Engine::open_writer`].
+    pub stream_connector: Option<Arc<dyn StreamConnector>>,
     pub notices: Notices,
 }
 
@@ -129,8 +128,7 @@ impl EngineOptions {
             iceberg_index_prefix: "flaredb-iceberg-startree".to_owned(),
             load_tables: None,
             brokers: None,
-            kafka_read_ahead_bytes: crate::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
-            metadata_refresh_interval: Duration::from_secs(DEFAULT_INGESTION_METADATA_REFRESH_SECS),
+            stream_connector: None,
             notices: Notices::default(),
         }
     }
@@ -241,8 +239,7 @@ impl Engine {
             iceberg_index_prefix,
             load_tables,
             brokers,
-            kafka_read_ahead_bytes,
-            metadata_refresh_interval,
+            stream_connector,
             notices,
         } = options;
 
@@ -376,8 +373,7 @@ impl Engine {
             },
         );
         state.notices = notices;
-        state.kafka_read_ahead_bytes = kafka_read_ahead_bytes;
-        state.source_refresh_interval = metadata_refresh_interval;
+        state.stream_connector = stream_connector;
         state.ingestion_memory_pool = Some(Arc::clone(&memory_pool));
         tracing::info!(
             "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; what the upsert primary-key store holds (limited by --upsert-key-memory) and the validity bitmaps are counted as they grow; segments kept alive by readers' snapshots after a seal, the inverted/range index builders' working memory and the plain-text copy built for the indexes are unaccounted; a star-tree build counts what it holds while it runs"
@@ -737,6 +733,35 @@ impl Engine {
         .await;
         self.state.indexer.cancel_stale_jobs();
         dropped
+    }
+
+    /// Open a table to write rows into it directly. The engine saves them on
+    /// [`Engine::flush`], [`Engine::stop_ingestion`] and [`Engine::shutdown`],
+    /// and whenever a write fills a segment; a segment's age limit is only
+    /// acted on by a write.
+    ///
+    /// # Errors
+    /// The table does not exist, is being written, is unavailable or does not
+    /// fit the memory limit.
+    pub async fn open_writer(
+        &mut self,
+        table: &str,
+        source: &str,
+        limits: SegmentLimits,
+    ) -> Result<TableWriter> {
+        let opened = streaming::open_writer(
+            &self.ctx.0,
+            &self.data_dir,
+            &self.catalog,
+            &mut self.state,
+            table,
+            source,
+            limits,
+        )
+        .await;
+        // It may first rebuild a table that a failed stop left unbuilt.
+        self.state.indexer.cancel_stale_jobs();
+        opened
     }
 
     /// Start, or resume, ingesting a Kafka topic into a table.

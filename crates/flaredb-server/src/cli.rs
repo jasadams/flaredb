@@ -3,8 +3,8 @@ use clap::Parser;
 use std::fmt;
 use std::path::PathBuf;
 
-pub use flaredb_engine::engine::DEFAULT_INGESTION_METADATA_REFRESH_SECS;
 use flaredb_engine::engine::{MemoryBudget, default_column_cache_bytes};
+pub use flaredb_engine::ingestion::connector::DEFAULT_INGESTION_METADATA_REFRESH_SECS;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]

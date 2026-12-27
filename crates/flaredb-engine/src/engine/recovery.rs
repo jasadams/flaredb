@@ -14,8 +14,9 @@ pub use crate::indexer::{
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
+use crate::ingestion::reservation::IngestMemoryReservation;
 use crate::upsert::manager::PartitionUpsertManager;
-use crate::write::{SegmentLimits, TableWriter, WriterParts};
+use crate::write::{SegmentLimits, StreamStart, TableWriter, WriterParts};
 
 use super::notice::Notices;
 use super::{ActiveIngestion, EngineState};
@@ -341,6 +342,15 @@ pub(crate) fn recover_ingestions_tracked(
         .notices
         .info(format_args!("Recovering {total} ingestion(s)..."));
 
+    // Without a connector nothing can stream. What was saved is all there is,
+    // so the tables are queryable; their settings are left as they are.
+    if state.stream_connector.is_none() {
+        for (table_name, config) in tables_to_recover {
+            record_no_connector(state, &table_name, &config.topic)?;
+        }
+        return Ok(());
+    }
+
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
         match resume_ingestion(ctx, data_dir, catalog, state, &table_name, &config) {
@@ -372,6 +382,27 @@ pub(crate) fn recover_ingestions_tracked(
     }
 
     Ok(())
+}
+
+/// What `.ingest` and a table config with ingestion are refused with.
+pub(crate) const NO_STREAM_CONNECTOR: &str =
+    "this program has no stream connector, so no table can stream";
+
+fn record_no_connector(state: &EngineState, table_name: &str, topic: &str) -> Result<()> {
+    let message = format!(
+        "table '{table_name}' declares a stream from topic '{topic}', but {NO_STREAM_CONNECTOR}; its saved rows can be queried"
+    );
+    state.notices.warn(format_args!("Warning: {message}"));
+    crate::health::mark(
+        &state.recovery,
+        table_name,
+        crate::health::RecoveryStatus::Ready,
+    )?;
+    record_ingestion_failure(
+        &state.health_registry,
+        table_name,
+        &anyhow::anyhow!(message),
+    )
 }
 
 /// Mark a table whose committed state cannot be rebuilt `Unavailable` and
@@ -503,47 +534,27 @@ fn unregister_started_table(ctx: &SessionContext, state: &EngineState, table_nam
     }
 }
 
-/// Stop a source whose start failed after registration and give back the
-/// partitions that never activated.
-///
-/// Registration succeeded before this runs. A partition registration failure is
-/// recorded in the table's health and does not fail activation; the failure
-/// that reaches here after activation is the health report itself (a poisoned
-/// health registry lock). Every partition context shares the source's
-/// reservation slot, so dropping the source on return releases the reservation
-/// only after the last context drops: a running task keeps it alive until the
-/// dispatcher retires it, and pending contexts release it immediately. A
-/// reservation refusal happens before any partition registers and leaves
-/// nothing to retire.
-fn stop_unregistered_source(source: &crate::ingestion::source::LiveSource) {
-    source.request_shutdown();
-    source.release_pending();
-    for task in source.tasks() {
-        task.request_shutdown();
-    }
-}
-
-/// Start the pipeline of one ingestion table: one mutable segment and task per
-/// source partition, resuming one past the offset each partition last committed
-/// to Iceberg.
+/// Make a table ready to be written: reserve its memory, build its live
+/// provider and register it, so what is written is visible to queries.
 ///
 /// The table's sealed segments, and for an upsert table its primary-key index and
 /// validity, are the ones the startup step ([`crate::committed_recovery`]) built
-/// from Iceberg; a table first started here has none.
-pub fn start_ingestion_pipeline(
+/// from Iceberg; a table first written here has none.
+pub(crate) fn open_table_writer(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    state: &mut EngineState,
+    state: &EngineState,
     table_name: &str,
-    config: &IngestionConfig,
-) -> Result<()> {
+    source: &str,
+    limits: SegmentLimits,
+) -> Result<ActiveIngestion> {
     anyhow::ensure!(
         crate::health::status_nonblocking(&state.recovery, table_name)
             != Some(crate::health::RecoveryStatus::Unavailable),
         "table '{table_name}' is unavailable: its committed state could not be rebuilt from Iceberg, so ingestion will not start"
     );
-    let watermark = committed_watermark(state, table_name, config)?;
+    let watermark = committed_watermark(state, table_name, source)?;
     let PipelineInputs {
         schema,
         transforms: transform_configs,
@@ -552,28 +563,27 @@ pub fn start_ingestion_pipeline(
     // A schema ingestion cannot buffer never reserves memory or probes a topic.
     MutableSegment::validate_schema(&schema)
         .with_context(|| format!("table '{table_name}' cannot be ingested"))?;
-    let runtime = ensure_runtime(state)?;
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
     let mutable_provider = live_provider(catalog, state, table_name, &schema, &mutable_segments)?;
 
     let shared_upsert_manager = shared_upsert_manager(state, table_name, upsert_config.as_ref())?;
 
-    // The table reserves its worst case and probes its topic before it becomes
-    // query-visible: a table that does not fit the shared pool does not start.
-    let metadata = Arc::new(crate::ingestion::task::TopicMetadata::new(
-        config,
-        state.source_metadata_timeout,
-    )?);
-    let reservation = runtime.reserve_table(config)?;
-    // A new source reports its own health: what an earlier run of this table
+    // The table reserves its worst case before it becomes query-visible: a
+    // table that does not fit the shared pool is not written.
+    let memory_pool = state
+        .ingestion_memory_pool
+        .clone()
+        .context("writer ingestion memory pool missing")?;
+    let reservation =
+        IngestMemoryReservation::register(&memory_pool, table_name, limits.max_bytes)?;
+    // A new writer reports its own health: what an earlier run of this table
     // recorded is not about it.
     crate::health::clear_table_health(&state.health_registry, table_name)?;
-    let (memory_pool, index_queue) = runtime.writer_resources();
     let writer = TableWriter::new(
         WriterParts {
             table_name: table_name.to_owned(),
-            source: config.topic.clone(),
-            limits: segment_limits(config),
+            source: source.to_owned(),
+            limits,
             schema,
             transforms: transform_configs,
             upsert_manager: shared_upsert_manager,
@@ -583,20 +593,11 @@ pub fn start_ingestion_pipeline(
             bitmap_registry: Arc::clone(&state.bitmap_registry),
             iceberg_sink: Arc::clone(&state.iceberg_sink),
             memory_pool,
-            index_queue,
+            index_queue: state.indexer.queue(),
             watermark,
         },
         reservation,
     )?;
-    let source = crate::ingestion::source::LiveSource::new(
-        crate::ingestion::source::TableSource {
-            notices: state.notices.clone(),
-            config: config.clone(),
-            health_registry: Arc::clone(&state.health_registry),
-            runtime,
-        },
-        writer,
-    );
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
     // its immutable snapshot has been refreshed in `live_provider`. The HTTP
     // server serves during background recovery, and `seed_recovery_registry`
@@ -641,24 +642,54 @@ pub fn start_ingestion_pipeline(
         unregister_started_table(ctx, state, table_name);
         return Err(error);
     }
-    // Register before activating: on a registration failure nothing was
-    // started, and on an activation failure the registrations are undone.
-    if let Err(error) = source.refresh_now(&metadata) {
-        stop_unregistered_source(&source);
-        unregister_started_table(ctx, state, table_name);
-        return Err(error);
-    }
+    Ok(ActiveIngestion {
+        writer,
+        stream: None,
+        mutable_segments,
+        topic: source.to_owned(),
+    })
+}
 
-    let watcher = tokio::spawn(Arc::clone(&source).watch(metadata, state.source_refresh_interval));
-    state.active_ingestions.insert(
-        table_name.to_owned(),
-        ActiveIngestion {
-            source,
-            watcher: Some(watcher),
-            mutable_segments,
-            topic: config.topic.clone(),
-        },
-    );
+/// Start streaming into one ingestion table: open its writer and hand it to the
+/// stream connector, which resumes each partition one past the offset it last
+/// committed to Iceberg.
+pub fn start_ingestion_pipeline(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    state: &mut EngineState,
+    table_name: &str,
+    config: &IngestionConfig,
+) -> Result<()> {
+    let connector = state
+        .stream_connector
+        .clone()
+        .context(NO_STREAM_CONNECTOR)?;
+    let mut active = open_table_writer(
+        ctx,
+        data_dir,
+        catalog,
+        state,
+        table_name,
+        &config.topic,
+        segment_limits(config),
+    )?;
+    let started = connector.start(StreamStart {
+        config: config.clone(),
+        writer: active.writer.clone(),
+        health: Arc::clone(&state.health_registry),
+        notices: state.notices.clone(),
+    });
+    active.stream = match started {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            unregister_started_table(ctx, state, table_name);
+            return Err(error);
+        }
+    };
+    state
+        .active_ingestions
+        .insert(table_name.to_owned(), active);
     Ok(())
 }
 
@@ -716,7 +747,7 @@ fn shared_upsert_manager(
 fn committed_watermark(
     state: &EngineState,
     table_name: &str,
-    config: &IngestionConfig,
+    source: &str,
 ) -> Result<Option<OffsetWatermark>> {
     let watermark = tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current()
@@ -724,34 +755,11 @@ fn committed_watermark(
     })?;
     if let Some(watermark) = watermark.as_ref() {
         anyhow::ensure!(
-            watermark.topic == config.topic,
+            watermark.topic == source,
             "committed watermark topic differs from configured replay source"
         );
     }
     Ok(watermark)
-}
-
-/// The shared ingestion runtime, created on first use. Its dispatcher starts
-/// when the first table's partitions are activated.
-fn ensure_runtime(
-    state: &mut EngineState,
-) -> Result<Arc<crate::ingestion::task::IngestionRuntime>> {
-    if state.ingestion_runtime.is_none() {
-        let memory_pool = state
-            .ingestion_memory_pool
-            .as_ref()
-            .context("writer ingestion memory pool missing")?
-            .clone();
-        state.ingestion_runtime = Some(Arc::new(
-            crate::ingestion::task::IngestionRuntime::new(memory_pool, state.indexer.queue())
-                .with_kafka_read_ahead(state.kafka_read_ahead_bytes),
-        ));
-    }
-    state
-        .ingestion_runtime
-        .as_ref()
-        .map(Arc::clone)
-        .context("ingestion runtime missing")
 }
 
 /// The queryable provider of an ingestion table: the sealed segments the

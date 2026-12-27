@@ -157,7 +157,9 @@ pub(crate) fn run_background_recovery(
 /// `state`.
 pub(crate) async fn shutdown_state(state: &mut EngineState) {
     for ingestion in state.active_ingestions.values() {
-        ingestion.source.request_shutdown();
+        if let Some(stream) = &ingestion.stream {
+            stream.request_stop();
+        }
     }
     for (table_name, mut ingestion) in state.active_ingestions.drain() {
         if let Err(e) = ingestion.stop().await {
@@ -166,8 +168,8 @@ pub(crate) async fn shutdown_state(state: &mut EngineState) {
             ));
         }
     }
-    if let Some(runtime) = &state.ingestion_runtime
-        && let Err(error) = runtime.shutdown().await
+    if let Some(connector) = &state.stream_connector
+        && let Err(error) = connector.shutdown().await
     {
         state.notices.warn(format_args!(
             "Warning: ingestion runtime shutdown failed: {error:#}"

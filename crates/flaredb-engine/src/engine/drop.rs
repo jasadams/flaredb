@@ -22,7 +22,10 @@ pub async fn drop_table_command(
     table_name: &str,
     state: &mut EngineState,
 ) -> Result<()> {
-    let had_ingestion = state.active_ingestions.contains_key(table_name);
+    let written = state
+        .active_ingestions
+        .get(table_name)
+        .map(|active| active.stream.is_some());
     // What a refused DROP puts back: the published provider (session and
     // registry) and the partition mutable-segment list.
     let provider_handle =
@@ -76,7 +79,7 @@ pub async fn drop_table_command(
                 session_provider,
                 provider_handle,
                 mutable_segments,
-                had_ingestion,
+                written,
                 refusal: &refusal,
             },
             state,
@@ -105,15 +108,17 @@ struct RefusedDropRestore<'a> {
     provider_handle: Option<Arc<crate::ingestion::live_table::LiveTable>>,
     mutable_segments:
         Option<Arc<RwLock<Vec<Arc<crate::ingestion::mutable_segment::MutableSegment>>>>>,
-    had_ingestion: bool,
+    /// Whether the table had a writer, and if so whether a stream held it.
+    written: Option<bool>,
     /// The refusal, so a restart failure reports both causes.
     refusal: &'a str,
 }
 
 /// Put back what [`drop_table_command`] stopped before a refused Iceberg drop.
 ///
-/// Ingestion was aborted, so memory may lag a seal that committed before the
-/// abort: rebuild the table from Iceberg first. An ingesting table then restarts
+/// A writer was aborted, so memory may lag a seal that committed before the
+/// abort: rebuild the table from Iceberg first. A program's own writer stays
+/// closed, its unsaved rows discarded. A streaming table restarts
 /// through the normal start path and the DROP checks that all its partitions
 /// registered; a failed restart stops its new source, restores the captured
 /// provider and mutable segments, and records the failure like a normal start.
@@ -121,7 +126,7 @@ async fn restore_after_refused_drop(
     restore: RefusedDropRestore<'_>,
     state: &mut EngineState,
 ) -> Result<()> {
-    if !restore.had_ingestion {
+    let Some(streaming) = restore.written else {
         restore_captured_provider(
             restore.ctx,
             restore.table_name,
@@ -137,7 +142,7 @@ async fn restore_after_refused_drop(
             restore.data_dir,
             restore.table_name,
         );
-    }
+    };
     if let Err(error) =
         rebuild_table_from_iceberg(restore.catalog, restore.data_dir, state, restore.table_name)
             .await
@@ -178,7 +183,20 @@ async fn restore_after_refused_drop(
             )),
         };
     }
-    restart_refused_drop(restore, state).await
+    if streaming {
+        return restart_refused_drop(restore, state).await;
+    }
+    if let Some(provider) = &restore.provider_handle {
+        provider.clear_mutable(restore.table_name)?;
+    }
+    restore_captured_provider(
+        restore.ctx,
+        restore.table_name,
+        restore.session_provider,
+        restore.provider_handle,
+        None,
+        state,
+    )
 }
 
 /// Restart a refused drop's ingestion from Iceberg and verify every broker
@@ -195,7 +213,7 @@ async fn restart_refused_drop(
         session_provider,
         provider_handle,
         mutable_segments,
-        had_ingestion: _,
+        written: _,
         refusal,
     } = restore;
     let config = catalog
@@ -325,9 +343,11 @@ pub(crate) fn all_partitions_registered(
     table_name: &str,
     config: &crate::ingestion::config::IngestionConfig,
 ) -> Result<()> {
-    let metadata =
-        crate::ingestion::task::TopicMetadata::new(config, state.source_metadata_timeout)?;
-    let expected = tokio::task::block_in_place(|| metadata.partitions())?;
+    let expected = state
+        .stream_connector
+        .as_ref()
+        .context(super::recovery::NO_STREAM_CONNECTOR)?
+        .source_partitions(config)?;
     let Some(expected) = expected else {
         return Ok(());
     };
@@ -336,9 +356,9 @@ pub(crate) fn all_partitions_registered(
         .get(table_name)
         .with_context(|| format!("restarted ingestion for '{table_name}' is missing"))?;
     anyhow::ensure!(
-        active.source.partition_count() >= expected,
+        active.partition_count() >= expected,
         "registered {} of {expected} partitions",
-        active.source.partition_count()
+        active.partition_count()
     );
     Ok(())
 }
@@ -387,15 +407,6 @@ pub(crate) async fn stop_ingestion_for_drop(table_name: &str, state: &mut Engine
         return;
     };
     active.stop_for_drop().await;
-    if state.active_ingestions.is_empty()
-        && let Some(runtime) = state.ingestion_runtime.take()
-        && let Err(error) = runtime.shutdown().await
-    {
-        tracing::error!(
-            table = %table_name,
-            "ingestion runtime did not shut down cleanly before a DROP; the DROP continues: {error:#}"
-        );
-    }
 }
 
 /// Point the captured provider at the rebuilt catalog: its mutable rows belong

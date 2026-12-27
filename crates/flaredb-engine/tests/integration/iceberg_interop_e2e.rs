@@ -1290,7 +1290,7 @@ impl UpsertWriter {
                 providers,
                 memory_pool: pool,
                 index_queue: flaredb_engine::indexer::IndexQueue::default(),
-                streams: None,
+                writer: None,
             },
             |progress| match progress {
                 LoadProgress::Piece { .. } => pieces += 1,

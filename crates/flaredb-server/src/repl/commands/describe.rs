@@ -13,7 +13,7 @@ use iceberg::writer::file_writer::location_generator::{
 use flaredb_engine::catalog::{Catalog, SegmentMetadata, TableMetadata};
 use flaredb_engine::engine::indexes::{configured_index_hash, indexed_segments};
 use flaredb_engine::engine::tables::{Rows, published_contents, saved_data_bytes};
-use flaredb_engine::health::{is_table_entry, unavailable_tables};
+use flaredb_engine::health::{WAITING_FOR_TOPIC, is_table_entry, unavailable_tables};
 use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::index_state::SidecarKind;
 use flaredb_engine::inverted_index::is_indexable_type;
@@ -21,7 +21,6 @@ use flaredb_engine::star_tree::config::AggregationFunction;
 use flaredb_engine::upsert::UpsertMode;
 
 use flaredb_engine::engine::EngineState;
-use flaredb_engine::ingestion::source::WAITING_FOR_TOPIC;
 
 pub async fn handle_describe(
     table_name: &str,

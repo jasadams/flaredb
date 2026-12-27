@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::execution::memory_pool::MemoryPool;
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
@@ -45,9 +44,7 @@ use polling::{Probe, ReceiverProbe};
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
 use super::read_ahead::KafkaReadAhead;
-use super::reservation::IngestMemoryReservation;
 use crate::health::HealthRegistry;
-use crate::indexer::IndexQueue;
 use crate::write::{PartitionStats, PartitionWriter, Permit, WriteError};
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
@@ -60,7 +57,6 @@ pub struct IngestionStats {
     errors: AtomicU64,
     /// Whether an error stopped consumption.
     failed: AtomicBool,
-    manual_flush_completed: AtomicU64,
 }
 
 impl IngestionStats {
@@ -77,7 +73,6 @@ impl IngestionStats {
             source_offset: AtomicI64::new(source_offset),
             errors: AtomicU64::new(0),
             failed: AtomicBool::new(false),
-            manual_flush_completed: AtomicU64::new(0),
         }
     }
 
@@ -106,12 +101,8 @@ impl IngestionStats {
 /// Shared state for the ingestion loop, bundled to keep function signatures
 /// clean (avoids `clippy::too_many_arguments`).
 struct LoopContext {
-    manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
-    /// Set by a DROP: the dispatcher retires this partition without its final
-    /// drain or another seal.
-    abort: Arc<AtomicBool>,
     /// A seal is due but the table's seal lock is held (a `.load`, or another
     /// partition sealing). This partition stays paused until its seal succeeds;
     /// other tables and partitions keep flowing.
@@ -260,13 +251,6 @@ impl TopicMetadata {
 
 /// One finite node-wide processing and persistence lane.
 pub struct IngestionRuntime {
-    /// The session's shared memory pool: every table reserves its worst-case
-    /// ingestion segment memory here once, when it starts. Kafka client buffers
-    /// are outside the pool, covered by the headroom `--memory-limit` leaves.
-    memory_pool: Arc<dyn MemoryPool>,
-    /// Where an index a seal could not build is queued, handed to each
-    /// table's writer.
-    index_queue: IndexQueue,
     /// Node default per-partition Kafka read-ahead. A table's explicit setting
     /// overrides it; both are resolved when a consumer is built.
     kafka_read_ahead_bytes: usize,
@@ -292,23 +276,24 @@ pub struct IngestionRuntime {
 
 impl std::fmt::Debug for IngestionRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IngestionRuntime")
-            .field("memory_pool", &self.memory_pool.name())
-            .finish_non_exhaustive()
+        f.debug_struct("IngestionRuntime").finish_non_exhaustive()
+    }
+}
+
+impl Default for IngestionRuntime {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl IngestionRuntime {
-    /// Create the node-wide runtime over the session's shared memory pool.
-    ///
-    /// Indexes a seal could not build are queued on `index_queue`, which the
-    /// background indexer consumes.
-    pub fn new(memory_pool: Arc<dyn MemoryPool>, index_queue: IndexQueue) -> Self {
+    /// Create the node-wide runtime. Kafka client buffers are outside the
+    /// shared memory pool, covered by the headroom `--memory-limit` leaves.
+    #[must_use]
+    pub fn new() -> Self {
         let pending = Vec::new();
         let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            memory_pool,
-            index_queue,
             kafka_read_ahead_bytes: super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
@@ -347,21 +332,6 @@ impl IngestionRuntime {
         )
     }
 
-    /// Register `config.table_name`'s consumer on the shared pool. The caller
-    /// reserves its partitions' figure before they start.
-    ///
-    /// # Errors
-    /// The table's byte limit cannot be expressed in `usize`.
-    pub fn reserve_table(&self, config: &IngestionConfig) -> Result<IngestMemoryReservation> {
-        IngestMemoryReservation::register(&self.memory_pool, config)
-    }
-
-    /// The shared pool and index queue a table's writer saves with.
-    #[must_use]
-    pub fn writer_resources(&self) -> (Arc<dyn MemoryPool>, IndexQueue) {
-        (Arc::clone(&self.memory_pool), self.index_queue.clone())
-    }
-
     /// Set the node default per-partition Kafka read-ahead (`--kafka-read-ahead`)
     /// that tables without their own setting use. The default is
     /// [`super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES`].
@@ -371,13 +341,10 @@ impl IngestionRuntime {
         self
     }
 
-    /// Report the partition counts and the pool the tables reserve from.
+    /// Report the partition and consumer counts.
     pub fn diagnostics(&self) -> String {
-        let limit = super::reservation::format_memory_limit(&self.memory_pool.memory_limit());
         format!(
-            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing and runtime control metadata are unaccounted",
-            limit,
-            self.memory_pool.reserved(),
+            "partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing and runtime control metadata are unaccounted",
             self.registered_partitions.load(Ordering::Acquire),
             self.active_consumers.load(Ordering::Acquire),
             self.active_partition_queues.load(Ordering::Acquire),
@@ -742,11 +709,9 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
 /// [`IngestionTask::shutdown`] is called.
 #[derive(Debug)]
 pub struct IngestionTask {
-    manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
     completed: Arc<AtomicBool>,
-    abort: Arc<AtomicBool>,
 }
 
 impl IngestionTask {
@@ -774,14 +739,10 @@ impl IngestionTask {
             writer.saved_offset().unwrap_or(-1),
         ));
         let completed = Arc::new(AtomicBool::new(false));
-        let abort = Arc::new(AtomicBool::new(false));
-        let manual_flush_requested = Arc::new(AtomicU64::new(0));
 
         let ctx = LoopContext {
-            manual_flush_requested: Arc::clone(&manual_flush_requested),
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
-            abort: Arc::clone(&abort),
             seal_hold: AtomicBool::new(false),
             consumer_slot: 0,
             stats: Arc::clone(&stats),
@@ -795,11 +756,9 @@ impl IngestionTask {
         runtime.register(ctx)?;
 
         Ok(Self {
-            manual_flush_requested,
             shutdown,
             stats,
             completed,
-            abort,
         })
     }
 
@@ -807,14 +766,6 @@ impl IngestionTask {
     /// the task to complete.
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-    }
-
-    /// Abort this partition for a DROP: the dispatcher retires it without its
-    /// final drain or another seal. A seal already in flight may still commit;
-    /// the DROP waits for the task and, if it is refused, rebuilds memory from
-    /// Iceberg.
-    pub fn abort(&self) {
-        self.abort.store(true, Ordering::Release);
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -832,40 +783,6 @@ impl IngestionTask {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(self.stats.flush_failed())
-    }
-
-    /// Abort for a DROP and wait, without a deadline, until the dispatcher has
-    /// retired the task. Unsaved input belongs to the table being dropped; a
-    /// seal already inside an Iceberg commit finishes that commit first.
-    pub async fn abort_and_wait(&self) {
-        self.request_shutdown();
-        self.abort();
-        while !self.completed.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Whether a DROP has aborted this task.
-    #[must_use]
-    pub fn is_aborted(&self) -> bool {
-        self.abort.load(Ordering::Acquire)
-    }
-
-    /// Request a seal on the same bounded lane as automatic persistence.
-    ///
-    /// # Errors
-    /// The replay source stopped or persistence failed before completion.
-    pub async fn flush(&self) -> Result<()> {
-        anyhow::ensure!(!self.is_shutdown(), "ingestion source has stopped");
-        let request = self.manual_flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
-        while self.stats.manual_flush_completed.load(Ordering::Acquire) < request {
-            anyhow::ensure!(
-                !self.completed.load(Ordering::Acquire) && !self.stats.flush_failed(),
-                "ingestion stopped before manual flush completed"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok(())
     }
 
     /// Whether the partition task has finished (after a shutdown request).
@@ -936,11 +853,6 @@ impl IngestionTask {
                 )
                 .await;
             }
-            for (index, ctx) in contexts.iter().enumerate() {
-                if ctx.abort.load(Ordering::Acquire) {
-                    stopped[index] = true;
-                }
-            }
             release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
             retire_released_sources(
                 runtime,
@@ -1005,10 +917,6 @@ impl IngestionTask {
                 continue;
             }
             let ctx = &contexts[index];
-            if ctx.abort.load(Ordering::Acquire) {
-                stopped[index] = true;
-                continue;
-            }
             let Some((consumer, queue)) = &queues[index] else {
                 continue;
             };
@@ -1117,7 +1025,7 @@ impl IngestionTask {
                 Self::stop_for_offset(contexts, index, stopped, offset, last).await;
             }
         }
-        if stopped[index] || ctx.abort.load(Ordering::Acquire) {
+        if stopped[index] {
             Self::pause(ctx, consumer, true);
             return;
         }
@@ -1329,33 +1237,12 @@ impl IngestionTask {
         stopped: &mut [bool],
     ) -> bool {
         let ctx = &contexts[index];
-        let table = ctx.config.table_name.as_str();
-        if ctx.seal_hold.load(Ordering::Acquire)
-            && !ctx.shutdown.load(Ordering::Acquire)
-            && !ctx.abort.load(Ordering::Acquire)
-        {
-            return Self::service_held(contexts, index, consumer, stopped).await;
-        }
         if ctx.shutdown.load(Ordering::Acquire) {
-            if !ctx.abort.load(Ordering::Acquire)
-                && let Err((failed, error)) = Self::drain_table(contexts, table).await
-            {
-                Self::fail(&contexts[failed], "persistence_failed", &error);
-                stop_table(contexts, stopped, &contexts[failed].config.table_name);
-            }
             stopped[index] = true;
             return false;
         }
-        let requested = ctx.manual_flush_requested.load(Ordering::Acquire);
-        if requested > ctx.stats.manual_flush_completed.load(Ordering::Acquire) {
-            if let Err((failed, error)) = Self::drain_table(contexts, table).await {
-                Self::fail(&contexts[failed], "persistence_failed", &error);
-                stop_table(contexts, stopped, &contexts[failed].config.table_name);
-                return false;
-            }
-            ctx.stats
-                .manual_flush_completed
-                .store(requested, Ordering::Release);
+        if ctx.seal_hold.load(Ordering::Acquire) {
+            return Self::service_held(contexts, index, consumer, stopped).await;
         }
         Self::pause(ctx, consumer, false);
         // Time-triggered drain must not depend on another Kafka record.
@@ -1424,18 +1311,14 @@ impl IngestionTask {
         Delivery::Stopped
     }
 
-    /// Persist the admitted rows of every partition of one table, and only that
-    /// table: a stop or manual flush of one table never seals another table's
-    /// mutable segment.
+    /// Persist the admitted rows of every healthy partition of one table, and
+    /// only that table.
     async fn drain_table(
         contexts: &[LoopContext],
         table: &str,
     ) -> std::result::Result<(), (usize, anyhow::Error)> {
         for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.config.table_name != table
-                || ctx.stats.flush_failed()
-                || ctx.abort.load(Ordering::Acquire)
-            {
+            if ctx.config.table_name != table || ctx.stats.flush_failed() {
                 continue;
             }
             match ctx.writer.flush().await {
@@ -1617,38 +1500,5 @@ mod tests {
             result.unwrap(),
             "inner value should be true for successful processing",
         );
-    }
-
-    fn task_stub(completed: bool, flush_failed: bool) -> Arc<IngestionTask> {
-        let stats = new_stats();
-        if flush_failed {
-            stats.failed.store(true, Ordering::Relaxed);
-        }
-        Arc::new(IngestionTask {
-            manual_flush_requested: Arc::new(AtomicU64::new(0)),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            stats: Arc::new(stats),
-            completed: Arc::new(AtomicBool::new(completed)),
-            abort: Arc::new(AtomicBool::new(false)),
-        })
-    }
-
-    /// Aborting a task returns once the dispatcher marks it completed, without
-    /// a deadline.
-    #[tokio::test]
-    async fn abort_and_wait_returns_once_the_task_completes() {
-        let task = task_stub(false, false);
-        let observed = Arc::clone(&task);
-        let dispatcher = tokio::spawn(async move {
-            while !observed.is_aborted() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            observed.completed.store(true, Ordering::Release);
-        });
-        tokio::time::timeout(Duration::from_secs(1), task.abort_and_wait())
-            .await
-            .expect("an aborted task ends");
-        dispatcher.await.unwrap();
-        assert!(task.is_completed());
     }
 }

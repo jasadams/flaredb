@@ -20,8 +20,8 @@ pub async fn handle_ingest(
 }
 
 pub fn handle_status(repl_state: &EngineState) {
-    if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
-        println!("  {}", runtime.diagnostics());
+    if let Some(diagnostics) = repl_state.stream_diagnostics() {
+        println!("  {diagnostics}");
     }
 
     if repl_state.active_ingestions.is_empty() {
@@ -33,12 +33,11 @@ pub fn handle_status(repl_state: &EngineState) {
         let mut total_rows: u64 = 0;
         let mut total_errors: u64 = 0;
         let mut total_flushes: u64 = 0;
-        let tasks = active.source.tasks();
-        for task in &tasks {
-            let stats = task.stats();
-            total_rows += stats.rows_ingested();
-            total_errors += stats.errors();
-            total_flushes += stats.flushes();
+        let partitions = active.stats();
+        for stats in &partitions {
+            total_rows += stats.rows_written;
+            total_errors += stats.rejected;
+            total_flushes += stats.saves;
         }
 
         let (seg_rows, seg_age_secs) = {
@@ -80,11 +79,8 @@ pub fn handle_status(repl_state: &EngineState) {
         }
         println!("{}", run_counts(total_rows, total_errors, total_flushes));
         println!("    in memory, not yet saved: {seg_rows} rows ({seg_age_secs:.1}s old)");
-        for task in &tasks {
-            println!(
-                "{}",
-                offsets_line(task.stats().source_offset(), task.stats().durable_offset())
-            );
+        for stats in &partitions {
+            println!("{}", offsets_line(stats.read_offset, stats.saved_offset));
         }
     }
 }
