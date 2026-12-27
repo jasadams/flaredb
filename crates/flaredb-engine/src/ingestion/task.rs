@@ -22,15 +22,13 @@
 use rdkafka::consumer::DefaultConsumerContext;
 use rdkafka::consumer::stream_consumer::StreamPartitionQueue;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryPool;
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
@@ -46,32 +44,22 @@ use polling::{Probe, ReceiverProbe};
 
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
-use super::mutable_segment::MutableSegment;
 use super::read_ahead::KafkaReadAhead;
 use super::reservation::IngestMemoryReservation;
-use super::transform::{TransformConfig, apply_transforms};
-use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
 use crate::indexer::IndexQueue;
-use crate::upsert::manager::PartitionUpsertManager;
-
-/// Maximum number of attempts for `seal_segment()` (initial + retries).
-/// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
-const MAX_FLUSH_RETRIES: u32 = 4;
+use crate::write::{PartitionStats, PartitionWriter, Permit, WriteError};
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
 pub struct IngestionStats {
-    /// Total rows successfully ingested.
-    rows_ingested: AtomicU64,
+    /// What the writer has accepted and saved.
+    writer: Arc<PartitionStats>,
     source_offset: AtomicI64,
-    durable_offset: AtomicI64,
     /// Total rows that failed deserialization.
     errors: AtomicU64,
-    /// Number of flushes completed.
-    flushes: AtomicU64,
-    /// Whether a flush failed after all retries, causing consumption to stop.
-    flush_failed: AtomicBool,
+    /// Whether an error stopped consumption.
+    failed: AtomicBool,
     manual_flush_completed: AtomicU64,
 }
 
@@ -80,24 +68,22 @@ impl IngestionStats {
         self.source_offset.load(Ordering::Relaxed)
     }
     pub fn durable_offset(&self) -> i64 {
-        self.durable_offset.load(Ordering::Relaxed)
+        self.writer.saved_offset().unwrap_or(-1)
     }
 
-    const fn new() -> Self {
+    const fn new(writer: Arc<PartitionStats>, source_offset: i64) -> Self {
         Self {
-            rows_ingested: AtomicU64::new(0),
-            source_offset: AtomicI64::new(-1),
-            durable_offset: AtomicI64::new(-1),
+            writer,
+            source_offset: AtomicI64::new(source_offset),
             errors: AtomicU64::new(0),
-            flushes: AtomicU64::new(0),
-            flush_failed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             manual_flush_completed: AtomicU64::new(0),
         }
     }
 
     /// Total rows successfully ingested (relaxed read).
     pub fn rows_ingested(&self) -> u64 {
-        self.rows_ingested.load(Ordering::Relaxed)
+        self.writer.rows_written()
     }
 
     /// Total rows that failed deserialization (relaxed read).
@@ -107,35 +93,14 @@ impl IngestionStats {
 
     /// Number of segment flushes completed (relaxed read).
     pub fn flushes(&self) -> u64 {
-        self.flushes.load(Ordering::Relaxed)
+        self.writer.saves()
     }
 
-    /// Whether a flush failed after all retries, causing consumption to stop (relaxed read).
+    /// Whether an error stopped consumption, a failed flush among them
+    /// (relaxed read).
     pub fn flush_failed(&self) -> bool {
-        self.flush_failed.load(Ordering::Relaxed)
+        self.failed.load(Ordering::Relaxed)
     }
-}
-
-/// What one seal commits, the same on every attempt.
-struct SealRequest<'a> {
-    frozen: &'a [RecordBatch],
-    indexes: super::flush::SealIndexConfig<'a>,
-    watermark: &'a crate::iceberg_sink::OffsetWatermark,
-    write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
-    latest_offset: i64,
-    deletes: &'a [crate::iceberg_sink::PositionDeletes],
-}
-
-/// The table's index/write config read from the catalog at flush time (star-tree,
-/// inverted, bloom, range, sorted, no-dictionary). Bundled so `flush_segment` reads it in
-/// one helper call.
-struct FlushIndexConfig {
-    star_tree_config: Option<crate::star_tree::StarTreeConfig>,
-    inverted_index_columns: Option<Vec<String>>,
-    bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
-    range_index_columns: Option<Vec<String>>,
-    sorted_column: Option<String>,
-    no_dictionary_columns: Option<Vec<String>>,
 }
 
 /// Shared state for the ingestion loop, bundled to keep function signatures
@@ -155,59 +120,19 @@ struct LoopContext {
     consumer_slot: usize,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
-    native_uuid: String,
-    schema: SchemaRef,
     deser_schema: SchemaRef,
-    /// The live partition source. A seal switches this to a fresh empty
-    /// successor and retires the old segment from the published snapshot.
-    segment: RwLock<Arc<MutableSegment>>,
-    catalog: Arc<std::sync::RwLock<Catalog>>,
-    data_dir: PathBuf,
+    /// Where this partition's rows go.
+    writer: PartitionWriter,
     partition: i32,
-    table_provider: Arc<super::live_table::LiveTable>,
-    /// Optional transform configs for deriving columns during ingestion.
-    transforms: Option<Vec<TransformConfig>>,
-    /// Optional upsert manager for primary-key deduplication. `None` for
-    /// append-only tables. Wrapped in `Arc<Mutex<>>` so the same manager can
-    /// be shared with the PK index registry for query-time lookups.
-    upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
-    /// In-memory bitmap registry for upsert invalidation: the one validity store.
-    /// Bitmaps are flipped in memory during upsert processing; nothing is
-    /// persisted, and startup rebuilds them from Iceberg.
-    bitmap_registry: crate::bitmap_registry::BitmapRegistry,
-    /// The Iceberg sink every seal commits through: the one durable copy of a
-    /// sealed segment.
-    iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
-    /// The shared pool a seal's star-tree build is counted in.
-    memory_pool: Arc<dyn MemoryPool>,
-    /// Where an index a seal could not build is queued.
-    index_queue: IndexQueue,
-    /// The table's reservation slot, shared with every partition context. It
-    /// keeps the reservation alive until the last running context drops, so a
-    /// failed start cannot release memory while its tasks still run.
-    _reservation: Arc<std::sync::Mutex<Option<IngestMemoryReservation>>>,
 }
 
 impl LoopContext {
-    /// The partition's current mutable source.
-    fn mutable_segment(&self) -> Result<Arc<MutableSegment>> {
-        self.segment
-            .read()
-            .map(|segment| Arc::clone(&segment))
-            .map_err(|error| anyhow::anyhow!("mutable segment slot poisoned: {error}"))
-    }
-
-    /// Continue the partition with an empty successor after a seal retired the
-    /// previous segment from the published snapshot.
-    fn set_mutable_segment(&self, next: Arc<MutableSegment>) -> Result<()> {
-        *self
-            .segment
-            .write()
-            .map_err(|error| anyhow::anyhow!("mutable segment slot poisoned: {error}"))? = next;
-        Ok(())
+    /// The first offset to read: one past what is saved.
+    fn start_offset(&self) -> i64 {
+        self.writer.saved_offset().map_or(0, |offset| offset + 1)
     }
 }
 
@@ -225,6 +150,15 @@ impl std::fmt::Display for MalformedInput {
     }
 }
 impl std::error::Error for MalformedInput {}
+
+/// What to do with the partition after one of its records.
+enum Delivery {
+    Continue,
+    /// It was stopped.
+    Stopped,
+    /// The source went back: save what was accepted, then stop.
+    OffsetWentBack(WriteError),
+}
 
 /// A record batch that cannot fit one segment's byte limit.
 #[derive(Debug)]
@@ -327,7 +261,8 @@ pub struct IngestionRuntime {
     /// ingestion segment memory here once, when it starts. Kafka client buffers
     /// are outside the pool, covered by the headroom `--memory-limit` leaves.
     memory_pool: Arc<dyn MemoryPool>,
-    /// Where an index a seal could not build is queued.
+    /// Where an index a seal could not build is queued, handed to each
+    /// table's writer.
     index_queue: IndexQueue,
     /// Node default per-partition Kafka read-ahead. A table's explicit setting
     /// overrides it; both are resolved when a consumer is built.
@@ -416,6 +351,12 @@ impl IngestionRuntime {
     /// The table's byte limit cannot be expressed in `usize`.
     pub fn reserve_table(&self, config: &IngestionConfig) -> Result<IngestMemoryReservation> {
         IngestMemoryReservation::register(&self.memory_pool, config)
+    }
+
+    /// The shared pool and index queue a table's writer saves with.
+    #[must_use]
+    pub fn writer_resources(&self) -> (Arc<dyn MemoryPool>, IndexQueue) {
+        (Arc::clone(&self.memory_pool), self.index_queue.clone())
     }
 
     /// Set the node default per-partition Kafka read-ahead (`--kafka-read-ahead`)
@@ -677,7 +618,7 @@ fn build_native_group(
             assignment.add_partition_offset(
                 &config.topic,
                 partition.partition,
-                Offset::Offset(partition.mutable_segment()?.start_offset()),
+                Offset::Offset(partition.start_offset()),
             )?;
         }
         consumer.assign(&assignment)?;
@@ -808,73 +749,30 @@ pub struct IngestionTask {
 impl IngestionTask {
     /// Create and start an ingestion task for a single Kafka partition.
     ///
-    /// Registers the source partition and its durable offset in the preadmitted
-    /// node pool. The runtime later creates one consumer per replay source,
-    /// assigns all its partition queues and starts the shared dispatcher.
+    /// Registers the partition's writer in the preadmitted node pool. The
+    /// runtime later creates one consumer per replay source, assigns all its
+    /// partition queues from the writer's saved offsets and starts the shared
+    /// dispatcher.
     ///
-    /// If `shared_upsert_manager` is `Some`, the task uses the provided
-    /// `PartitionUpsertManager` for PK deduplication. The caller is
-    /// responsible for creating one shared manager, rebuilding its index
-    /// from existing segments, and registering it in the PK index registry.
-    /// All partitions for the same table must share the same manager.
-    /// Append-only tables pass `None` and incur zero overhead.
-    #[allow(clippy::too_many_arguments)]
+    /// # Errors
+    /// The runtime has shut down, or the partition already has a source.
     pub fn start(
         config: IngestionConfig,
-        schema: SchemaRef,
-        mutable_segment: Arc<MutableSegment>,
-        catalog: Arc<std::sync::RwLock<Catalog>>,
-        data_dir: PathBuf,
-        committed_offset: Option<i64>,
-        partition: i32,
-        table_provider: Arc<super::live_table::LiveTable>,
-        transforms: Option<Vec<TransformConfig>>,
-        shared_upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
+        writer: PartitionWriter,
         health_registry: HealthRegistry,
-        bitmap_registry: crate::bitmap_registry::BitmapRegistry,
-        iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
         shutdown: &Arc<AtomicBool>,
         runtime: &Arc<IngestionRuntime>,
-        reservation: Arc<std::sync::Mutex<Option<IngestMemoryReservation>>>,
     ) -> Result<Self> {
-        // Retain the generation selected when this task was created. A queued
-        // seal cannot adopt a later DROP/recreate generation at publication.
-        let native_uuid = catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-            .get_table(&config.table_name)
-            .with_context(|| format!("ingestion table '{}' missing", config.table_name))?
-            .table_uuid()
-            .to_owned();
-
         let shutdown = Arc::clone(shutdown);
-        let stats = Arc::new(IngestionStats::new());
-        stats
-            .durable_offset
-            .store(committed_offset.unwrap_or(-1), Ordering::Relaxed);
         // A resumed partition has read up to its commit, so `.status` carries
         // both offsets across a stop or restart.
-        stats
-            .source_offset
-            .store(committed_offset.unwrap_or(-1), Ordering::Relaxed);
+        let stats = Arc::new(IngestionStats::new(
+            writer.stats(),
+            writer.saved_offset().unwrap_or(-1),
+        ));
         let completed = Arc::new(AtomicBool::new(false));
         let abort = Arc::new(AtomicBool::new(false));
         let manual_flush_requested = Arc::new(AtomicU64::new(0));
-
-        let deser_schema = transforms.as_ref().map_or_else(
-            || Arc::clone(&schema),
-            |tcs| {
-                let derived: std::collections::HashSet<&str> =
-                    tcs.iter().map(|tc| tc.derived_column.as_str()).collect();
-                let base: Vec<Arc<datafusion::arrow::datatypes::Field>> = schema
-                    .fields()
-                    .iter()
-                    .filter(|f| !derived.contains(f.name().as_str()))
-                    .cloned()
-                    .collect();
-                Arc::new(datafusion::arrow::datatypes::Schema::new(base))
-            },
-        );
 
         let ctx = LoopContext {
             manual_flush_requested: Arc::clone(&manual_flush_requested),
@@ -885,22 +783,10 @@ impl IngestionTask {
             consumer_slot: 0,
             stats: Arc::clone(&stats),
             config,
-            native_uuid,
-            schema,
-            deser_schema,
-            segment: RwLock::new(mutable_segment),
-            catalog,
-            data_dir,
-            partition,
-            table_provider,
-            transforms,
-            upsert_manager: shared_upsert_manager,
+            deser_schema: Arc::clone(writer.table().input_schema()),
+            partition: writer.partition(),
+            writer,
             health_registry,
-            bitmap_registry,
-            iceberg_sink,
-            memory_pool: Arc::clone(&runtime.memory_pool),
-            index_queue: runtime.index_queue.clone(),
-            _reservation: reservation,
         };
 
         runtime.register(ctx)?;
@@ -1141,6 +1027,9 @@ impl IngestionTask {
             if stopped[index] {
                 continue;
             }
+            let Some(permit) = Self::room(contexts, index, consumer, stopped).await else {
+                continue;
+            };
             let record = match probe.poll(queue.recv()) {
                 Probe::Ready(Ok(record)) => record,
                 Probe::Ready(Err(KafkaError::PartitionEOF(_))) | Probe::Empty | Probe::Retry => {
@@ -1155,39 +1044,87 @@ impl IngestionTask {
             let offset = record.offset();
             ctx.stats.source_offset.store(offset, Ordering::Relaxed);
             Self::update_health(ctx, |h| h.latest_offset = Some(offset));
-            Self::process_delivered_record(
-                contexts,
-                index,
-                stopped,
+            let delivery = Self::process_delivered_record(
+                ctx,
+                permit,
                 record.payload().unwrap_or_default(),
                 offset,
             );
             drop(record);
-            if stopped[index] || ctx.abort.load(Ordering::Acquire) {
-                Self::pause(ctx, consumer, true);
-                continue;
-            }
-            Self::pause(ctx, consumer, false);
-            match Self::flush_due(ctx) {
-                Ok(true) => match Self::try_flush_segment(ctx).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        ctx.seal_hold.store(true, Ordering::Release);
-                        Self::pause(ctx, consumer, true);
-                    }
-                    Err(error) => {
-                        Self::fail(ctx, "persistence_failed", &error);
-                        stop_table(contexts, stopped, &ctx.config.table_name);
-                    }
-                },
-                Ok(false) => {}
-                Err(error) => {
-                    Self::fail(ctx, "internal", &error);
-                    stop_table(contexts, stopped, &ctx.config.table_name);
-                }
-            }
+            Self::after_delivery(contexts, index, consumer, stopped, delivery).await;
         }
         processed_data
+    }
+
+    /// Leave to add the partition's next record. A save that is due runs first;
+    /// `None` when the partition cannot take one now.
+    async fn room<'a>(
+        contexts: &'a [LoopContext],
+        index: usize,
+        consumer: &StreamConsumer,
+        stopped: &mut [bool],
+    ) -> Option<Permit<'a>> {
+        let ctx = &contexts[index];
+        match ctx.writer.try_ready().await {
+            Ok(Some(permit)) => Some(permit),
+            Ok(None) => {
+                ctx.seal_hold.store(true, Ordering::Release);
+                Self::pause(ctx, consumer, true);
+                None
+            }
+            Err(error) => {
+                Self::writer_failed(contexts, index, stopped, error);
+                None
+            }
+        }
+    }
+
+    /// The writer itself cannot continue: stop the whole table. A writer closed
+    /// by a DROP is retired by its abort flag.
+    fn writer_failed(
+        contexts: &[LoopContext],
+        index: usize,
+        stopped: &mut [bool],
+        error: WriteError,
+    ) {
+        let ctx = &contexts[index];
+        let (reason, error) = match error {
+            WriteError::Closed => return,
+            WriteError::Failed(error) => ("persistence_failed", error),
+            other => ("internal", other.into()),
+        };
+        Self::fail(ctx, reason, &error);
+        stop_table(contexts, stopped, &ctx.config.table_name);
+    }
+
+    /// Save a segment the delivered record filled, or pause the partition while
+    /// the table is busy saving.
+    async fn after_delivery(
+        contexts: &[LoopContext],
+        index: usize,
+        consumer: &StreamConsumer,
+        stopped: &mut [bool],
+        delivery: Delivery,
+    ) {
+        let ctx = &contexts[index];
+        match delivery {
+            Delivery::Continue => {}
+            Delivery::Stopped => stopped[index] = true,
+            Delivery::OffsetWentBack(error) => {
+                // What was accepted is good: save it before stopping.
+                if let Err(save) = ctx.writer.flush().await {
+                    Self::writer_failed(contexts, index, stopped, save);
+                }
+                Self::fail(ctx, "offset_not_increasing", &error.into());
+                stopped[index] = true;
+            }
+        }
+        if stopped[index] || ctx.abort.load(Ordering::Acquire) {
+            Self::pause(ctx, consumer, true);
+            return;
+        }
+        Self::pause(ctx, consumer, false);
+        drop(Self::room(contexts, index, consumer, stopped).await);
     }
 
     /// Take over a freshly activated group: serve its pre-split main-queue
@@ -1334,7 +1271,7 @@ impl IngestionTask {
 
     /// Ingest one record already taken from a consumer's main queue. A held
     /// partition still ingests it (at most one over the limit) and then holds
-    /// again if its seal lock is busy.
+    /// again if its table is busy saving.
     async fn process_main_record(
         contexts: &[LoopContext],
         index: usize,
@@ -1346,25 +1283,14 @@ impl IngestionTask {
         let ctx = &contexts[index];
         ctx.stats.source_offset.store(offset, Ordering::Relaxed);
         Self::update_health(ctx, |health| health.latest_offset = Some(offset));
-        Self::process_delivered_record(contexts, index, stopped, payload, offset);
-        match Self::flush_due(ctx) {
-            Ok(true) => match Self::try_flush_segment(ctx).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    ctx.seal_hold.store(true, Ordering::Release);
-                    Self::pause(ctx, consumer, true);
-                }
-                Err(error) => {
-                    Self::fail(ctx, "persistence_failed", &error);
-                    stop_table(contexts, stopped, &ctx.config.table_name);
-                }
-            },
-            Ok(false) => {}
+        let delivery = match ctx.writer.claim().await {
+            Ok(permit) => Self::process_delivered_record(ctx, permit, payload, offset),
             Err(error) => {
-                Self::fail(ctx, "internal", &error);
-                stop_table(contexts, stopped, &ctx.config.table_name);
+                Self::writer_failed(contexts, index, stopped, error);
+                return;
             }
-        }
+        };
+        Self::after_delivery(contexts, index, consumer, stopped, delivery).await;
     }
 
     async fn service_partition(
@@ -1404,33 +1330,13 @@ impl IngestionTask {
         }
         Self::pause(ctx, consumer, false);
         // Time-triggered drain must not depend on another Kafka record.
-        match Self::flush_due(ctx) {
-            Ok(true) => match Self::try_flush_segment(ctx).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    ctx.seal_hold.store(true, Ordering::Release);
-                    Self::pause(ctx, consumer, true);
-                    return false;
-                }
-                Err(error) => {
-                    Self::fail(ctx, "persistence_failed", &error);
-                    stop_table(contexts, stopped, &ctx.config.table_name);
-                    return false;
-                }
-            },
-            Ok(false) => {}
-            Err(error) => {
-                Self::fail(ctx, "internal", &error);
-                stop_table(contexts, stopped, &ctx.config.table_name);
-                return false;
-            }
-        }
-        true
+        Self::room(contexts, index, consumer, stopped)
+            .await
+            .is_some()
     }
 
-    /// A partition waiting for a busy seal lock. It stays paused while the seal
-    /// is still due, and resumes as soon as the lock frees and its rows are
-    /// sealed (or no longer due).
+    /// A partition waiting for a busy save. It stays paused until the writer has
+    /// room again.
     async fn service_held(
         contexts: &[LoopContext],
         index: usize,
@@ -1438,73 +1344,55 @@ impl IngestionTask {
         stopped: &mut [bool],
     ) -> bool {
         let ctx = &contexts[index];
-        match Self::flush_due(ctx) {
-            Ok(true) => match Self::try_flush_segment(ctx).await {
-                Ok(true) => {
-                    ctx.seal_hold.store(false, Ordering::Release);
-                    Self::pause(ctx, consumer, false);
-                    true
-                }
-                Ok(false) => false,
-                Err(error) => {
-                    Self::fail(ctx, "persistence_failed", &error);
-                    stop_table(contexts, stopped, &ctx.config.table_name);
-                    false
-                }
-            },
-            Ok(false) => {
-                ctx.seal_hold.store(false, Ordering::Release);
-                Self::pause(ctx, consumer, false);
-                true
-            }
-            Err(error) => {
-                Self::fail(ctx, "internal", &error);
-                stop_table(contexts, stopped, &ctx.config.table_name);
-                false
-            }
+        if Self::room(contexts, index, consumer, stopped)
+            .await
+            .is_none()
+        {
+            return false;
         }
+        ctx.seal_hold.store(false, Ordering::Release);
+        Self::pause(ctx, consumer, false);
+        true
     }
 
     fn process_delivered_record(
-        contexts: &[LoopContext],
-        index: usize,
-        stopped: &mut [bool],
+        ctx: &LoopContext,
+        permit: Permit<'_>,
         payload: &[u8],
         offset: i64,
-    ) {
-        let ctx = &contexts[index];
+    ) -> Delivery {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if ctx.upsert_manager.is_some() {
-                // An upsert table's admission reads and writes the key index.
-                crate::blocking::in_place(|| Self::process_record(ctx, payload, offset))
-            } else {
-                Self::process_record(ctx, payload, offset)
-            }
+            Self::process_record(ctx, permit, payload, offset)
         }));
-        match result {
-            Ok(Ok(())) => {}
+        let (reason, error) = match result {
+            Ok(Ok(())) => return Delivery::Continue,
             Ok(Err(error)) => {
                 if error.downcast_ref::<RecordCannotFit>().is_some() {
-                    Self::fail(ctx, "record_cannot_fit", &error);
-                    stopped[index] = true;
+                    ("record_cannot_fit", error)
                 } else if error.downcast_ref::<MalformedInput>().is_some() {
                     // Documented malformed-input skipping is not a task failure.
                     ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
                     Self::update_health(ctx, |h| h.error = Some(format!("{error:#}")));
+                    return Delivery::Continue;
                 } else {
-                    Self::fail(ctx, "publication_failed", &error);
-                    stopped[index] = true;
+                    match error.downcast::<WriteError>() {
+                        Ok(error @ WriteError::OffsetNotIncreasing { .. }) => {
+                            return Delivery::OffsetWentBack(error);
+                        }
+                        Ok(error) => ("publication_failed", error.into()),
+                        Err(error) => ("publication_failed", error),
+                    }
                 }
             }
-            Err(_) => {
-                Self::fail(
-                    ctx,
-                    "error",
-                    &anyhow::anyhow!("ingestion processing panic; offset remains replayable"),
-                );
-                stopped[index] = true;
-            }
-        }
+            Err(_) => (
+                "error",
+                anyhow::anyhow!("ingestion processing panic; offset remains replayable"),
+            ),
+        };
+        // What the partition has not saved is left to be read again.
+        ctx.writer.abandon();
+        Self::fail(ctx, reason, &error);
+        Delivery::Stopped
     }
 
     /// Persist the admitted rows of every partition of one table, and only that
@@ -1521,11 +1409,9 @@ impl IngestionTask {
             {
                 continue;
             }
-            let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
-            if segment.num_rows() > 0 {
-                Self::flush_segment(ctx)
-                    .await
-                    .map_err(|error| (index, error))?;
+            match ctx.writer.flush().await {
+                Ok(()) | Err(WriteError::Closed) => {}
+                Err(error) => return Err((index, error.into())),
             }
         }
         Ok(())
@@ -1545,7 +1431,7 @@ impl IngestionTask {
     }
 
     fn fail(ctx: &LoopContext, reason: &str, error: &anyhow::Error) {
-        ctx.stats.flush_failed.store(true, Ordering::Relaxed);
+        ctx.stats.failed.store(true, Ordering::Relaxed);
         Self::update_health(ctx, |h| {
             reason.clone_into(&mut h.status);
             h.error = Some(format!("{error:#}"));
@@ -1553,18 +1439,12 @@ impl IngestionTask {
         tracing::error!(table=%ctx.config.table_name, partition=ctx.partition, reason, "{error:#}");
     }
 
-    fn flush_due(ctx: &LoopContext) -> Result<bool> {
-        let segment = ctx.mutable_segment()?;
-        Ok(segment.num_rows() > 0
-            && (segment.num_rows() >= ctx.config.max_rows_per_segment
-                || ctx
-                    .config
-                    .max_segment_duration
-                    .is_some_and(|d| segment.created_at().elapsed() >= d)
-                || segment.estimated_bytes() >= ctx.config.max_segment_bytes))
-    }
-
-    fn process_record(ctx: &LoopContext, payload: &[u8], offset: i64) -> Result<()> {
+    fn process_record(
+        ctx: &LoopContext,
+        permit: Permit<'_>,
+        payload: &[u8],
+        offset: i64,
+    ) -> Result<()> {
         let (batch, errors) =
             deserialize_json_batch(&[payload], &ctx.deser_schema).map_err(MalformedInput)?;
         ctx.stats
@@ -1573,497 +1453,24 @@ impl IngestionTask {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let batch = ctx
-            .transforms
-            .as_ref()
-            .map_or_else(
-                || Ok(batch.clone()),
-                |transforms| apply_transforms(&batch, transforms),
-            )
-            .map_err(MalformedInput)?;
-        let segment = ctx.mutable_segment()?;
-        let required: u64 = batch
-            .columns()
-            .iter()
-            .map(|column| column.get_array_memory_size() as u64)
-            .sum();
-        if required > ctx.config.max_segment_bytes {
-            return Err(RecordCannotFit {
-                table: ctx.config.table_name.clone(),
-                topic: ctx.config.topic.clone(),
-                partition: ctx.partition,
-                offset,
-                required,
-                limit: ctx.config.max_segment_bytes,
+        match permit.append(&batch, offset) {
+            Ok(()) => {}
+            Err(WriteError::Rejected(error)) => return Err(MalformedInput(error).into()),
+            Err(WriteError::TooLarge { required, limit }) => {
+                return Err(RecordCannotFit {
+                    table: ctx.config.table_name.clone(),
+                    topic: ctx.config.topic.clone(),
+                    partition: ctx.partition,
+                    offset,
+                    required,
+                    limit,
+                }
+                .into());
             }
-            .into());
+            Err(error) => return Err(error.into()),
         }
-        let admission = crate::upsert::manager::Admission::new(
-            &ctx.table_provider,
-            &segment,
-            ctx.upsert_manager.as_deref(),
-            &ctx.bitmap_registry,
-            &ctx.config.table_name,
-        );
-        admission.append(&batch, offset)?;
-        ctx.stats
-            .rows_ingested
-            .fetch_add(u64::try_from(batch.num_rows())?, Ordering::Relaxed);
         Self::update_health(ctx, |h| "consuming".clone_into(&mut h.status));
         Ok(())
-    }
-
-    /// Read the table's index/write config (star-tree, inverted, bloom, sorted,
-    /// no-dictionary) from the catalog under a brief read lock.
-    fn read_flush_index_config(ctx: &LoopContext) -> Result<FlushIndexConfig> {
-        let cat = ctx
-            .catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table = cat.get_table(&ctx.config.table_name);
-        let cfg = FlushIndexConfig {
-            star_tree_config: table.and_then(|t| t.star_tree_config().cloned()),
-            inverted_index_columns: table
-                .and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
-            bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
-            range_index_columns: table.and_then(|t| t.range_index_columns().map(<[_]>::to_vec)),
-            sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
-            no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
-        };
-        drop(cat);
-        Ok(cfg)
-    }
-
-    /// Freeze the mutable segment, flush to Parquet, update the catalog, and
-    /// write the offset checkpoint.
-    /// Flush, waiting for the table's seal lock. Used where the flush must
-    /// happen now: a manual flush and shutdown.
-    async fn flush_segment(ctx: &LoopContext) -> Result<()> {
-        // One seal at a time per table, with `.load`: from the capture through
-        // publication, so the Iceberg commit order is the publication order.
-        let _seal = ctx.table_provider.seal_lock().lock_owned().await;
-        Self::flush_segment_locked(ctx).await
-    }
-
-    /// Flush if the table's seal lock is free; `Ok(false)` when a `.load` (or
-    /// another partition's flush) holds it. The processing lane serves every table
-    /// of the node, so it must not wait: the flush stays due and the next service
-    /// tick tries again.
-    async fn try_flush_segment(ctx: &LoopContext) -> Result<bool> {
-        if ctx.abort.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let Ok(_seal) = ctx.table_provider.seal_lock().try_lock_owned() else {
-            return Ok(false);
-        };
-        match Self::flush_segment_locked(ctx).await {
-            Ok(()) => Ok(true),
-            Err(error) if ctx.abort.load(Ordering::Acquire) => {
-                tracing::debug!(
-                    table = %ctx.config.table_name,
-                    partition = ctx.partition,
-                    "seal error ignored because the task was aborted for a DROP: {error:#}"
-                );
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// The caller holds the table's seal lock.
-    async fn flush_segment_locked(ctx: &LoopContext) -> Result<()> {
-        let segment = ctx.mutable_segment()?;
-        // Capture estimated bytes before the seal retires this segment.
-        let estimated_bytes = segment.estimated_bytes();
-
-        // Capture the rows for the durable write. The segment is never cleared:
-        // after the commit, publication switches the partition to a fresh
-        // successor and the captured segment stays queryable for older
-        // snapshots. On a flush failure the same rows remain live for the retry.
-        // For an upsert table the capture is taken under the table's writer lock, so
-        // it falls between two admissions of any partition and the validity it
-        // sees is one a batch published (never one a failed batch is about to
-        // put back).
-        let capture = crate::blocking::in_place(|| {
-            let capture_writer = ctx
-                .upsert_manager
-                .as_ref()
-                .map(|_| ctx.table_provider.publication_writer())
-                .transpose()?;
-            let capture = segment
-                .begin_capture()
-                .context("failed to capture mutable segment for flush");
-            drop(capture_writer);
-            capture
-        })?;
-        let (frozen, latest_offset) = capture
-            .finish()
-            .context("failed to capture mutable segment for flush")?;
-
-        if frozen.is_empty() && segment.num_rows() > 0 {
-            // Every admitted row was replaced, so there is nothing to commit
-            // but the position: without it a restart reads these records again,
-            // as newer than the rows that replaced them.
-            if latest_offset > ctx.stats.durable_offset() {
-                Self::commit_position(ctx, latest_offset).await?;
-            }
-            return Ok(());
-        }
-
-        if frozen.is_empty() {
-            // A previous attempt may have committed and published this offset
-            // before a later bookkeeping step failed. The catalog's committed
-            // segment is the durable truth: advancing the resume offset from it
-            // makes the retry idempotent instead of replaying the records.
-            Self::complete_published_empty(ctx)?;
-            return Ok(());
-        }
-        let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
-        tracing::info!(
-            table = ctx.config.table_name,
-            rows = flush_rows,
-            estimated_bytes,
-            estimated_mb = estimated_bytes / (1024 * 1024),
-            "flushing segment",
-        );
-
-        // Look up the table's index/write config from the catalog so we can build
-        // indexes inline + tune the Parquet during the flush.
-        let FlushIndexConfig {
-            star_tree_config,
-            inverted_index_columns,
-            bloom_filter_columns,
-            range_index_columns,
-            sorted_column,
-            no_dictionary_columns,
-        } = Self::read_flush_index_config(ctx)?;
-
-        let write_config = crate::iceberg_sink::SegmentWriteConfig {
-            bloom_filter_columns: bloom_filter_columns.as_deref(),
-            sorted_column: sorted_column.as_deref(),
-            no_dictionary_columns: no_dictionary_columns.as_deref(),
-        };
-        let watermark = crate::iceberg_sink::OffsetWatermark::new(
-            ctx.config.topic.clone(),
-            vec![(ctx.partition, latest_offset)],
-        );
-
-        let flush_start = std::time::Instant::now();
-        // What these rows replace, computed once: every retry commits the same
-        // deletes. Reading the key index can wait, so it runs off the runtime.
-        let replaced = crate::blocking::in_place(|| {
-            Self::sealed_publication(ctx, &segment).replaced_rows(&frozen, &ctx.memory_pool)
-        });
-        let replaced = match replaced {
-            Ok(replaced) => replaced,
-            // A failed seal like any other: counted, and the partition stops.
-            Err(error) => return Self::record_flush_outcome(ctx, Err(error)).map(drop),
-        };
-        let segment_meta = Self::seal_with_retry(
-            ctx,
-            SealRequest {
-                frozen: &frozen,
-                indexes: super::flush::SealIndexConfig {
-                    star_tree: star_tree_config.as_ref(),
-                    inverted_index_columns: inverted_index_columns.as_deref(),
-                    range_index_columns: range_index_columns.as_deref(),
-                },
-                watermark: &watermark,
-                write_config,
-                latest_offset,
-                deletes: &replaced.deletes,
-            },
-        )
-        .await;
-        let flush_elapsed = flush_start.elapsed().as_secs_f64();
-
-        metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
-            .record(flush_elapsed);
-
-        let sealed = Self::record_flush_outcome(ctx, segment_meta)?;
-
-        if let Some(sealed) = sealed {
-            let segment_id = sealed.metadata.id.clone();
-            Self::finalize_committed_segment(ctx, sealed.metadata, latest_offset, &segment).await?;
-            // Queued only now: a job exists only for a segment the catalog holds.
-            ctx.index_queue.submit_unbuilt(
-                &ctx.catalog,
-                &ctx.data_dir,
-                &ctx.config.table_name,
-                &segment_id,
-                &sealed.index_failures,
-            )?;
-        }
-
-        Self::record_segment_count_gauge(ctx);
-        Ok(())
-    }
-
-    fn record_flush_outcome(
-        ctx: &LoopContext,
-        result: Result<Option<super::flush::SealedSegment>>,
-    ) -> Result<Option<super::flush::SealedSegment>> {
-        match result {
-            Ok(meta) => {
-                metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "success")
-                    .increment(1);
-                Ok(meta)
-            }
-            Err(e) => {
-                metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "failure")
-                    .increment(1);
-                ctx.stats.flush_failed.store(true, Ordering::Relaxed);
-                Err(e)
-            }
-        }
-    }
-
-    /// Update the segment-count gauge after a successful flush.
-    fn record_segment_count_gauge(ctx: &LoopContext) {
-        // Precision loss is acceptable: segment counts won't exceed 2^52.
-        if let Ok(cat) = ctx.catalog.read()
-            && let Some(table) = cat.get_table(&ctx.config.table_name)
-        {
-            #[allow(clippy::cast_precision_loss)]
-            let segment_count = table.segments().len() as f64;
-            metrics::gauge!("flaredb_segments_total", "table" => ctx.config.table_name.clone())
-                .set(segment_count);
-        }
-    }
-
-    /// Post-seal finalization. The seal's one Iceberg commit already happened
-    /// (so `meta.parquet_location` is the Iceberg data-file URL); here we apply
-    /// the local catalog bookkeeping. There is no second segment commit.
-    async fn finalize_committed_segment(
-        ctx: &LoopContext,
-        meta: crate::catalog::SegmentMetadata,
-        latest_offset: i64,
-        segment: &Arc<MutableSegment>,
-    ) -> Result<()> {
-        let pk_batches = Self::prepare_post_flush_pk(ctx, &meta, segment).await?;
-        Self::post_flush_updates(ctx, meta, pk_batches.as_deref(), segment)?;
-        Self::complete_flush(ctx, latest_offset);
-        Ok(())
-    }
-
-    /// Commit the partition's position without rows.
-    async fn commit_position(ctx: &LoopContext, latest_offset: i64) -> Result<()> {
-        let position = crate::iceberg_sink::OffsetWatermark::new(
-            ctx.config.topic.clone(),
-            vec![(ctx.partition, latest_offset)],
-        );
-        let committed = Self::save_with_retry(ctx, || {
-            ctx.iceberg_sink.commit_position(
-                &ctx.config.table_name,
-                &ctx.native_uuid,
-                position.clone(),
-            )
-        })
-        .await;
-        if let Err(error) = committed {
-            ctx.stats.flush_failed.store(true, Ordering::Relaxed);
-            return Err(error);
-        }
-        Self::complete_flush(ctx, latest_offset);
-        Ok(())
-    }
-
-    /// Advance the durable offset for an empty mutable buffer when the catalog
-    /// already holds the segment a previous flush committed for this offset.
-    fn complete_published_empty(ctx: &LoopContext) -> Result<()> {
-        let latest_offset = ctx.mutable_segment()?.latest_offset();
-        // A fresh successor starts one past the offset its predecessor sealed,
-        // so the committed segment may carry either this offset (retry on the
-        // same segment) or the previous one (retry after rotation).
-        let mut published = None;
-        for candidate in [latest_offset, latest_offset.saturating_sub(1)] {
-            let segment_id = super::flush::streaming_segment_id(
-                &ctx.config.table_name,
-                ctx.partition,
-                candidate,
-            );
-            let exists = ctx
-                .catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-                .get_table(&ctx.config.table_name)
-                .is_some_and(|table| {
-                    table
-                        .segments()
-                        .iter()
-                        .any(|segment| segment.id == segment_id)
-                });
-            if exists {
-                published = Some(candidate);
-                break;
-            }
-        }
-        if let Some(offset) = published {
-            Self::complete_flush(ctx, offset);
-        }
-        Ok(())
-    }
-
-    /// Advance the durable offset and flush count after a committed publication.
-    fn complete_flush(ctx: &LoopContext, latest_offset: i64) {
-        ctx.stats
-            .durable_offset
-            .store(latest_offset, Ordering::Relaxed);
-        ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Prepare storage input before entering the bounded publication section.
-    async fn prepare_post_flush_pk(
-        ctx: &LoopContext,
-        meta: &crate::catalog::SegmentMetadata,
-        segment: &Arc<MutableSegment>,
-    ) -> Result<Option<Vec<RecordBatch>>> {
-        Self::sealed_publication(ctx, segment)
-            .read_sealed_keys(&ctx.iceberg_sink, meta)
-            .await
-    }
-
-    fn sealed_publication<'a>(
-        ctx: &'a LoopContext,
-        segment: &'a Arc<MutableSegment>,
-    ) -> super::publish::SealedPublication<'a> {
-        super::publish::SealedPublication {
-            provider: &ctx.table_provider,
-            catalog: &ctx.catalog,
-            bitmaps: &ctx.bitmap_registry,
-            manager: ctx.upsert_manager.as_deref(),
-            segment,
-            table_name: &ctx.config.table_name,
-            table_uuid: &ctx.native_uuid,
-        }
-    }
-
-    /// Publish the sealed segment to the catalog, validity and key index.
-    fn post_flush_updates(
-        ctx: &LoopContext,
-        meta: crate::catalog::SegmentMetadata,
-        pk_batches: Option<&[RecordBatch]>,
-        segment: &Arc<MutableSegment>,
-    ) -> Result<()> {
-        let successor = crate::blocking::in_place(|| {
-            Self::sealed_publication(ctx, segment).publish(meta, pk_batches)
-        })?;
-        ctx.set_mutable_segment(successor)
-    }
-
-    fn aborted_seal_error(last_error: Option<&anyhow::Error>) -> anyhow::Error {
-        last_error.map_or_else(
-            || anyhow::anyhow!("ingestion task aborted for DROP"),
-            |error| anyhow::anyhow!("ingestion task aborted for DROP: {error:#}"),
-        )
-    }
-
-    /// Sleep for `delay`, waking early when the task is aborted. Returns true
-    /// when the abort flag was set.
-    async fn sleep_unless_aborted(abort: &AtomicBool, delay: Duration) -> bool {
-        let mut waited = Duration::ZERO;
-        while waited < delay {
-            if abort.load(Ordering::Acquire) {
-                return true;
-            }
-            let step = Duration::from_millis(50).min(delay.saturating_sub(waited));
-            tokio::time::sleep(step).await;
-            waited += step;
-        }
-        abort.load(Ordering::Acquire)
-    }
-
-    /// Seal the frozen batches with exponential backoff (see
-    /// [`Self::save_with_retry`]). The frozen data is retained (it is passed by
-    /// reference), so each retry operates on the same batches; a retry after a
-    /// successful commit finds the segment already committed and commits
-    /// nothing again.
-    async fn seal_with_retry(
-        ctx: &LoopContext,
-        request: SealRequest<'_>,
-    ) -> Result<Option<super::flush::SealedSegment>> {
-        let SealRequest {
-            frozen,
-            indexes,
-            watermark,
-            write_config,
-            latest_offset,
-            deletes,
-        } = request;
-        let table_name = ctx.config.table_name.as_str();
-        Self::save_with_retry(ctx, || {
-            super::flush::seal_segment(
-                &ctx.iceberg_sink,
-                super::flush::SealInput {
-                    batches: frozen.to_vec(),
-                    table_name,
-                    data_dir: &ctx.data_dir,
-                    schema: Arc::clone(&ctx.schema),
-                    indexes,
-                    segment_id: super::flush::streaming_segment_id(
-                        table_name,
-                        ctx.partition,
-                        latest_offset,
-                    ),
-                    watermark,
-                    native_uuid: Some(&ctx.native_uuid),
-                    write_config,
-                    deletes,
-                    memory_pool: &ctx.memory_pool,
-                    key_columns: None,
-                },
-            )
-        })
-        .await
-    }
-
-    /// Run a save with exponential backoff: up to [`MAX_FLUSH_RETRIES`]
-    /// attempts, none after an abort. Returns the last error wrapped with
-    /// context if all attempts fail.
-    async fn save_with_retry<T, F>(ctx: &LoopContext, mut save: impl FnMut() -> F) -> Result<T>
-    where
-        F: std::future::Future<Output = Result<T>>,
-    {
-        let table_name = ctx.config.table_name.as_str();
-        let mut last_error = None;
-
-        for attempt in 0..MAX_FLUSH_RETRIES {
-            if ctx.abort.load(Ordering::Acquire) {
-                return Err(Self::aborted_seal_error(last_error.as_ref()));
-            }
-            match save().await {
-                Ok(meta) => return Ok(meta),
-                Err(e) => {
-                    last_error = Some(e);
-                    if ctx.abort.load(Ordering::Acquire) {
-                        return Err(Self::aborted_seal_error(last_error.as_ref()));
-                    }
-                    if attempt + 1 < MAX_FLUSH_RETRIES {
-                        let delay = Duration::from_secs(1 << attempt);
-                        tracing::warn!(
-                            "flush attempt {}/{MAX_FLUSH_RETRIES} failed for table '{table_name}', \
-                             retrying in {delay:?}: {:#}",
-                            attempt + 1,
-                            last_error.as_ref().expect("just set"),
-                        );
-                        if Self::sleep_unless_aborted(&ctx.abort, delay).await {
-                            return Err(Self::aborted_seal_error(last_error.as_ref()));
-                        }
-                    } else {
-                        tracing::warn!(
-                            "flush attempt {}/{MAX_FLUSH_RETRIES} failed for table '{table_name}' \
-                             (no more retries): {:#}",
-                            attempt + 1,
-                            last_error.as_ref().expect("just set"),
-                        );
-                    }
-                }
-            }
-        }
-
-        Err(last_error
-            .expect("loop ran at least once")
-            .context("flush failed after all retries"))
     }
 }
 
@@ -2108,145 +1515,26 @@ mod tests {
         );
     }
 
+    fn new_stats() -> IngestionStats {
+        IngestionStats::new(Arc::new(PartitionStats::new(None)), -1)
+    }
+
     #[test]
     fn ingestion_stats_start_at_zero() {
-        let stats = IngestionStats::new();
+        let stats = new_stats();
 
         assert_eq!(stats.rows_ingested(), 0, "rows_ingested should start at 0");
         assert_eq!(stats.errors(), 0, "errors should start at 0");
         assert_eq!(stats.flushes(), 0, "flushes should start at 0");
         assert!(!stats.flush_failed(), "flush_failed should start as false");
-    }
-
-    #[test]
-    fn ingestion_stats_track_increments() {
-        let stats = IngestionStats::new();
-
-        stats.rows_ingested.fetch_add(100, Ordering::Relaxed);
-        stats.errors.fetch_add(3, Ordering::Relaxed);
-        stats.flushes.fetch_add(1, Ordering::Relaxed);
-
-        assert_eq!(stats.rows_ingested(), 100);
-        assert_eq!(stats.errors(), 3);
-        assert_eq!(stats.flushes(), 1);
-
-        stats.rows_ingested.fetch_add(50, Ordering::Relaxed);
-        assert_eq!(stats.rows_ingested(), 150);
-    }
-
-    #[test]
-    fn ingestion_stats_are_thread_safe() {
-        use std::thread;
-
-        let stats = Arc::new(IngestionStats::new());
-
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let s = Arc::clone(&stats);
-                thread::spawn(move || {
-                    for _ in 0..100 {
-                        s.rows_ingested.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-            })
-            .collect();
-
-        for h in handles {
-            h.join().expect("thread should complete");
-        }
-
-        assert_eq!(
-            stats.rows_ingested(),
-            400,
-            "4 threads x 100 increments = 400"
-        );
-    }
-
-    #[test]
-    fn flush_failed_flag_default_is_false() {
-        let stats = IngestionStats::new();
-        assert!(!stats.flush_failed());
+        assert_eq!(stats.durable_offset(), -1, "nothing is saved");
     }
 
     #[test]
     fn flush_failed_flag_can_be_set() {
-        let stats = IngestionStats::new();
-        stats.flush_failed.store(true, Ordering::Relaxed);
+        let stats = new_stats();
+        stats.failed.store(true, Ordering::Relaxed);
         assert!(stats.flush_failed());
-    }
-
-    // -- mutable segment compatibility --
-
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-
-    fn test_schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("value", DataType::Utf8, true),
-        ]))
-    }
-
-    fn make_test_batch(schema: &SchemaRef, num_rows: usize) -> RecordBatch {
-        use datafusion::arrow::array::{Int64Array, StringArray};
-        let ids: Vec<i64> = (0..num_rows).map(|i| i as i64).collect();
-        let vals: Vec<Option<&str>> = (0..num_rows).map(|_| Some("test")).collect();
-        RecordBatch::try_new(
-            Arc::clone(schema),
-            vec![
-                Arc::new(Int64Array::from(ids)),
-                Arc::new(StringArray::from(vals)),
-            ],
-        )
-        .expect("valid batch")
-    }
-
-    #[test]
-    fn freeze_resets_estimated_bytes_and_rows() {
-        let schema = test_schema();
-        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
-
-        let batch = make_test_batch(&schema, 5000);
-        seg.append(batch, 4999).expect("append");
-
-        let bytes_before = seg.estimated_bytes();
-        assert!(bytes_before > 0, "segment should have data before flush");
-
-        let (frozen, _offset) = seg.freeze().expect("freeze");
-        assert!(!frozen.is_empty(), "freeze should return batches");
-
-        let bytes_after = seg.estimated_bytes();
-        assert_eq!(
-            bytes_after, 0,
-            "estimated_bytes must drop to zero after freeze"
-        );
-        assert_eq!(seg.num_rows(), 0, "row count should reset after freeze");
-    }
-
-    /// Verify that aggregating `IngestionStats` across multiple partition tasks
-    /// yields correct totals. This mirrors the aggregation logic in
-    /// `handle_status` which sums `rows_ingested`, `errors`, and `flushes`
-    /// across all per-partition tasks for a single table.
-    #[test]
-    fn stats_aggregate_across_partitions() {
-        let partition_stats: Vec<Arc<IngestionStats>> =
-            (0..4).map(|_| Arc::new(IngestionStats::new())).collect();
-
-        // Simulate each partition ingesting different amounts.
-        for (i, stats) in partition_stats.iter().enumerate() {
-            let rows = (i as u64 + 1) * 100; // 100, 200, 300, 400
-            stats.rows_ingested.fetch_add(rows, Ordering::Relaxed);
-            stats.errors.fetch_add(i as u64, Ordering::Relaxed); // 0, 1, 2, 3
-            stats.flushes.fetch_add(1, Ordering::Relaxed); // 1 each
-        }
-
-        // Aggregate — same pattern as handle_status.
-        let total_rows: u64 = partition_stats.iter().map(|s| s.rows_ingested()).sum();
-        let total_errors: u64 = partition_stats.iter().map(|s| s.errors()).sum();
-        let total_flushes: u64 = partition_stats.iter().map(|s| s.flushes()).sum();
-
-        assert_eq!(total_rows, 1000, "100+200+300+400 = 1000");
-        assert_eq!(total_errors, 6, "0+1+2+3 = 6");
-        assert_eq!(total_flushes, 4, "1 flush per partition = 4");
     }
 
     // -- panic recovery tests --
@@ -2303,9 +1591,9 @@ mod tests {
     }
 
     fn task_stub(completed: bool, flush_failed: bool) -> Arc<IngestionTask> {
-        let stats = IngestionStats::new();
+        let stats = new_stats();
         if flush_failed {
-            stats.flush_failed.store(true, Ordering::Relaxed);
+            stats.failed.store(true, Ordering::Relaxed);
         }
         Arc::new(IngestionTask {
             manual_flush_requested: Arc::new(AtomicU64::new(0)),
@@ -2333,26 +1621,5 @@ mod tests {
             .expect("an aborted task ends");
         dispatcher.await.unwrap();
         assert!(task.is_completed());
-    }
-
-    /// The seal retry backoff wakes as soon as the task is aborted.
-    #[tokio::test]
-    async fn seal_retry_backoff_wakes_on_abort() {
-        let abort = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&abort);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            signal.store(true, Ordering::Release);
-        });
-        let started = tokio::time::Instant::now();
-        assert!(
-            IngestionTask::sleep_unless_aborted(&abort, Duration::from_secs(30)).await,
-            "the backoff reports the abort"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the backoff ended promptly: {:?}",
-            started.elapsed()
-        );
     }
 }

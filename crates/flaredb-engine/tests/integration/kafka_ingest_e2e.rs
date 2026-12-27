@@ -20,19 +20,20 @@ use std::time::Duration;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
 use datafusion::prelude::SessionContext;
 use flaredb_engine::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
 use flaredb_engine::catalog::Catalog;
 use flaredb_engine::file_load::{LoadRegistries, TableStreams, load_file};
 use flaredb_engine::health::HealthRegistry;
-use flaredb_engine::iceberg_sink::IcebergSink;
+use flaredb_engine::iceberg_sink::{IcebergSink, OffsetWatermark};
 use flaredb_engine::index_state::SidecarKind;
 use flaredb_engine::indexer::{BackgroundIndexer, IndexQueue};
 use flaredb_engine::ingestion::config::IngestionConfig;
 use flaredb_engine::ingestion::live_table::register_live_table;
 use flaredb_engine::ingestion::live_table::{LiveTable, new_live_table_registry};
 use flaredb_engine::ingestion::mutable_segment::MutableSegment;
+use flaredb_engine::ingestion::reservation::IngestMemoryReservation;
 use flaredb_engine::ingestion::task::{IngestionRuntime, IngestionTask};
 use flaredb_engine::query_path::{QueryPath, extract_query_path};
 use flaredb_engine::star_tree::StarTreeConfig;
@@ -41,6 +42,7 @@ use flaredb_engine::table_provider::FlareTable;
 use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::manager::PartitionUpsertManager;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
+use flaredb_engine::write::{PartitionWriter, SegmentLimits, TableWriter, WriterParts};
 use futures::TryStreamExt;
 use std::fmt::Write as _;
 use tempfile::TempDir;
@@ -169,6 +171,57 @@ struct Spec<'a> {
     resume: Option<i64>,
 }
 
+/// The writer of one partition, with limits of its own from `config`.
+#[allow(clippy::too_many_arguments)]
+fn partition_writer(
+    runtime: &IngestionRuntime,
+    warehouse: &Warehouse,
+    config: &IngestionConfig,
+    provider: &Arc<LiveTable>,
+    manager: Option<&Arc<Mutex<PartitionUpsertManager>>>,
+    bitmaps: &BitmapRegistry,
+    resume: Option<i64>,
+    partition: i32,
+) -> PartitionWriter {
+    let (memory_pool, index_queue) = runtime.writer_resources();
+    // What a table reserves has its own tests: here nothing is refused.
+    let reservation = IngestMemoryReservation::register(
+        &(Arc::new(UnboundedMemoryPool::default()) as Arc<dyn MemoryPool>),
+        config,
+    )
+    .unwrap();
+    let writer = TableWriter::new(
+        WriterParts {
+            table_name: config.table_name.clone(),
+            source: config.topic.clone(),
+            limits: SegmentLimits {
+                max_rows: config.max_rows_per_segment,
+                max_bytes: config.max_segment_bytes,
+                max_duration: config.max_segment_duration,
+            },
+            schema: schema(),
+            transforms: None,
+            upsert_manager: manager.map(Arc::clone),
+            catalog: Arc::clone(&warehouse.catalog),
+            data_dir: warehouse.dir.clone(),
+            provider: Arc::clone(provider),
+            bitmap_registry: Arc::clone(bitmaps),
+            iceberg_sink: Arc::clone(&warehouse.sink),
+            memory_pool,
+            index_queue,
+            watermark: resume.map(|offset| {
+                OffsetWatermark::new(config.topic.clone(), vec![(partition, offset)])
+            }),
+        },
+        reservation,
+    )
+    .unwrap();
+    writer
+        .open_partitions(partition..partition + 1)
+        .unwrap()
+        .remove(0)
+}
+
 /// Create `spec.table` if the warehouse does not hold it, and register one task
 /// per partition with `runtime`. The tasks are inactive until
 /// `IngestionRuntime::start_source`.
@@ -211,24 +264,13 @@ async fn register(
             PartitionUpsertManager::new_in_temporary_store(vec!["city".to_owned()]).unwrap(),
         ))
     });
-    let segments: Vec<Arc<MutableSegment>> = spec
-        .partitions
-        .iter()
-        .map(|partition| {
-            let start = spec.resume.map_or(0, |offset| offset + 1);
-            Arc::new(if spec.upsert {
-                MutableSegment::new_with_upsert(Arc::clone(&schema), *partition, start)
-            } else {
-                MutableSegment::new(Arc::clone(&schema), *partition, start)
-            })
-        })
-        .collect();
     let bitmaps: BitmapRegistry = new_bitmap_registry();
+    let mutable_segments = Arc::new(RwLock::new(Vec::new()));
     let provider = Arc::new(
         LiveTable::new(
             Arc::clone(&schema),
             Vec::new(),
-            Arc::new(RwLock::new(segments.clone())),
+            Arc::clone(&mutable_segments),
         )
         .unwrap()
         .with_bitmap_registry(Arc::clone(&bitmaps)),
@@ -238,7 +280,6 @@ async fn register(
         .unwrap();
     let health: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let reservation = Arc::new(Mutex::new(None));
     let config = IngestionConfig::new(
         brokers.to_owned(),
         spec.topic.to_owned(),
@@ -248,32 +289,25 @@ async fn register(
     let tasks = spec
         .partitions
         .iter()
-        .zip(&segments)
-        .map(|(partition, segment)| {
+        .map(|partition| {
             let mut config = config.clone();
             tune(*partition, &mut config);
-            IngestionTask::start(
-                config,
-                Arc::clone(&schema),
-                Arc::clone(segment),
-                Arc::clone(&warehouse.catalog),
-                warehouse.dir.clone(),
+            let writer = partition_writer(
+                runtime,
+                warehouse,
+                &config,
+                &provider,
+                manager.as_ref(),
+                &bitmaps,
                 spec.resume,
                 *partition,
-                Arc::clone(&provider),
-                None,
-                manager.as_ref().map(Arc::clone),
-                Arc::clone(&health),
-                Arc::clone(&bitmaps),
-                Arc::clone(&warehouse.sink),
-                &shutdown,
-                runtime,
-                Arc::clone(&reservation),
-            )
-            .map(Arc::new)
-            .unwrap()
+            );
+            IngestionTask::start(config, writer, Arc::clone(&health), &shutdown, runtime)
+                .map(Arc::new)
+                .unwrap()
         })
         .collect();
+    let segments = mutable_segments.read().unwrap().clone();
     let mut config = config;
     tune(spec.partitions[0], &mut config);
     Source {
@@ -436,35 +470,35 @@ async fn an_active_partition_cannot_be_registered_again() {
         .create_table(&other.catalog, "dup", &schema, TableSettings::default())
         .await
         .unwrap();
-    let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
     let provider = Arc::new(
         LiveTable::new(
             Arc::clone(&schema),
             Vec::new(),
-            Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
+            Arc::new(RwLock::new(Vec::new())),
         )
         .unwrap(),
     );
     provider
         .refresh_from_catalog(&other.catalog, "dup")
         .unwrap();
-    let refused = IngestionTask::start(
-        first.config.clone(),
-        schema,
-        segment,
-        Arc::clone(&other.catalog),
-        other.dir.clone(),
+    let mut config = first.config.clone();
+    config.table_name = "dup".to_owned();
+    let writer = partition_writer(
+        &runtime,
+        &other,
+        &config,
+        &provider,
+        None,
+        &new_bitmap_registry(),
         None,
         0,
-        provider,
-        None,
-        None,
+    );
+    let refused = IngestionTask::start(
+        first.config.clone(),
+        writer,
         Arc::new(RwLock::new(HashMap::new())),
-        new_bitmap_registry(),
-        Arc::clone(&other.sink),
         &Arc::new(AtomicBool::new(false)),
         &runtime,
-        Arc::new(Mutex::new(None)),
     );
     let error = refused.expect_err("an active partition cannot be registered again");
     assert!(

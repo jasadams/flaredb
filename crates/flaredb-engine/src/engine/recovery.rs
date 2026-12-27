@@ -15,6 +15,7 @@ use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::upsert::manager::PartitionUpsertManager;
+use crate::write::{SegmentLimits, TableWriter, WriterParts};
 
 use super::notice::Notices;
 use super::{ActiveIngestion, EngineState};
@@ -567,24 +568,34 @@ pub fn start_ingestion_pipeline(
     // A new source reports its own health: what an earlier run of this table
     // recorded is not about it.
     crate::health::clear_table_health(&state.health_registry, table_name)?;
+    let (memory_pool, index_queue) = runtime.writer_resources();
+    let writer = TableWriter::new(
+        WriterParts {
+            table_name: table_name.to_owned(),
+            source: config.topic.clone(),
+            limits: segment_limits(config),
+            schema,
+            transforms: transform_configs,
+            upsert_manager: shared_upsert_manager,
+            catalog: Arc::clone(catalog),
+            data_dir: data_dir.to_path_buf(),
+            provider: Arc::clone(&mutable_provider),
+            bitmap_registry: Arc::clone(&state.bitmap_registry),
+            iceberg_sink: Arc::clone(&state.iceberg_sink),
+            memory_pool,
+            index_queue,
+            watermark,
+        },
+        reservation,
+    )?;
     let source = crate::ingestion::source::LiveSource::new(
         crate::ingestion::source::TableSource {
             notices: state.notices.clone(),
             config: config.clone(),
-            schema,
-            upsert: upsert_config.is_some(),
-            transforms: transform_configs,
-            catalog: Arc::clone(catalog),
-            data_dir: data_dir.to_path_buf(),
-            provider: Arc::clone(&mutable_provider),
-            upsert_manager: shared_upsert_manager,
             health_registry: Arc::clone(&state.health_registry),
-            bitmap_registry: Arc::clone(&state.bitmap_registry),
-            iceberg_sink: Arc::clone(&state.iceberg_sink),
             runtime,
-            watermark,
         },
-        reservation,
+        writer,
     );
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
     // its immutable snapshot has been refreshed in `live_provider`. The HTTP
@@ -649,6 +660,14 @@ pub fn start_ingestion_pipeline(
         },
     );
     Ok(())
+}
+
+const fn segment_limits(config: &IngestionConfig) -> SegmentLimits {
+    SegmentLimits {
+        max_rows: config.max_rows_per_segment,
+        max_bytes: config.max_segment_bytes,
+        max_duration: config.max_segment_duration,
+    }
 }
 
 /// What the catalog says the table's pipeline is built from.

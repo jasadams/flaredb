@@ -73,6 +73,7 @@ pub mod table_settings;
 mod table_snapshot;
 pub mod udaf;
 pub mod upsert;
+pub mod write;
 
 // Fails the build when a workspace lacks FlareDB's [patch] entries (README.md).
 const _: ((), ()) = (

@@ -91,6 +91,8 @@ impl ActiveIngestion {
     /// awaitable because the task list recovers its poisoned lock.
     pub async fn stop_for_drop(&mut self) {
         let initial = self.source.tasks();
+        // First the writer, so a save that is waiting to retry gives up.
+        self.source.abort_writer();
         // Set abort before the shutdown flag, so a partition that notices the
         // shutdown skips its final drain instead of sealing once more.
         for task in &initial {
