@@ -757,7 +757,8 @@ impl IngestionTask {
     /// whoever owns the writer saves it.
     ///
     /// # Errors
-    /// A save of the partition's rows had failed.
+    /// An error had stopped the partition's consumption, a failed save among
+    /// them.
     pub async fn shutdown(&self) -> Result<()> {
         self.request_shutdown();
         if self.wait_until_completed().await? {
