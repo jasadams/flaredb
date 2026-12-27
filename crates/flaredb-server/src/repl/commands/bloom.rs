@@ -1,8 +1,9 @@
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use flaredb_engine::catalog::Catalog;
+use flaredb_engine::engine::indexes;
 use flaredb_engine::iceberg_sink::IcebergSink;
 
 pub async fn handle_bloom(
@@ -60,23 +61,7 @@ async fn handle_bloom_set(
         .filter(|s| !s.is_empty())
         .collect();
 
-    if columns.is_empty() {
-        bail!("no columns specified");
-    }
-
-    let configs: Vec<flaredb_engine::catalog::BloomFilterColumnConfig> = columns
-        .iter()
-        .map(|column| flaredb_engine::catalog::BloomFilterColumnConfig {
-            column: column.clone(),
-            fpp: 0.01,
-            ndv: None,
-        })
-        .collect();
-
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.bloom_columns = Some(configs);
-    })
-    .await?;
+    indexes::set_bloom(catalog, sink, table_name, &columns).await?;
 
     println!(
         "Bloom filter columns set for '{table_name}': {}",
@@ -123,10 +108,7 @@ async fn handle_bloom_clear(
     sink: &IcebergSink,
     table_name: &str,
 ) -> Result<()> {
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.bloom_columns = None;
-    })
-    .await?;
+    indexes::clear_bloom(catalog, sink, table_name).await?;
 
     println!("Bloom filter columns cleared for '{table_name}'");
 

@@ -1,0 +1,458 @@
+//! DROP TABLE, and what it puts back when Iceberg refuses it.
+
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use datafusion::prelude::SessionContext;
+
+use super::{EngineState, rebuild_table_from_iceberg};
+use crate::catalog::Catalog;
+
+/// The production DROP TABLE command.
+///
+/// Ingestion is stopped and joined first, so no seal can commit into the
+/// Iceberg table after it is dropped. Then the table leaves memory, its Iceberg
+/// table is dropped (the durable step), its per-table registries are released
+/// and its local directory is deleted.
+pub async fn drop_table_command(
+    ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    table_name: &str,
+    state: &mut EngineState,
+) -> Result<()> {
+    let had_ingestion = state.active_ingestions.contains_key(table_name);
+    // What a refused DROP puts back: the published provider (session and
+    // registry) and the partition mutable-segment list.
+    let provider_handle =
+        crate::ingestion::live_table::get_live_table(&state.table_provider_registry, table_name);
+    let mutable_segments = state
+        .mutable_segments_registry
+        .read()
+        .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
+        .get(table_name)
+        .cloned();
+    stop_ingestion_for_drop(table_name, state).await;
+    // An ingestion-registered provider (OlapSchema override) must not keep the
+    // dropped table planable after its catalog entry is gone. Keep it so a
+    // refused DROP can put it back.
+    let session_provider = ctx
+        .deregister_table(format!("public.{table_name}"))
+        .with_context(|| format!("failed to deregister table '{table_name}' from the session"))?;
+    let dropped = handle_drop(
+        catalog,
+        data_dir,
+        table_name,
+        state.decoded_column_cache.as_deref(),
+        &state.iceberg_sink,
+        &state.recovery,
+        crate::storage_drop::DropRegistries {
+            bitmaps: &state.bitmap_registry,
+            pk_index: &state.pk_index_registry,
+            table_providers: &state.table_provider_registry,
+            mutable_segments: &state.mutable_segments_registry,
+            health: &state.health_registry,
+        },
+    )
+    .await;
+    let refusal = dropped.as_ref().err().and_then(|error| {
+        error
+            .downcast_ref::<crate::storage_drop::DropNotPublished>()
+            .map(ToString::to_string)
+    });
+    if let Some(refusal) = refusal {
+        restore_after_refused_drop(
+            RefusedDropRestore {
+                ctx,
+                catalog,
+                data_dir,
+                table_name,
+                session_provider,
+                provider_handle,
+                mutable_segments,
+                had_ingestion,
+                refusal: &refusal,
+            },
+            state,
+        )
+        .await?;
+    }
+    // A DROP can fail after the table has left; nothing pending may outlive it.
+    if catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .get_table(table_name)
+        .is_none()
+    {
+        state.stop_recovery_pending.remove(table_name);
+    }
+    dropped
+}
+
+/// What [`restore_after_refused_drop`] puts back after a refused Iceberg drop.
+struct RefusedDropRestore<'a> {
+    ctx: &'a SessionContext,
+    catalog: &'a Arc<RwLock<Catalog>>,
+    data_dir: &'a Path,
+    table_name: &'a str,
+    session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
+    provider_handle: Option<Arc<crate::ingestion::live_table::LiveTable>>,
+    mutable_segments:
+        Option<Arc<RwLock<Vec<Arc<crate::ingestion::mutable_segment::MutableSegment>>>>>,
+    had_ingestion: bool,
+    /// The refusal, so a restart failure reports both causes.
+    refusal: &'a str,
+}
+
+/// Put back what [`drop_table_command`] stopped before a refused Iceberg drop.
+///
+/// Ingestion was aborted, so memory may lag a seal that committed before the
+/// abort: rebuild the table from Iceberg first. An ingesting table then restarts
+/// through the normal start path and the DROP checks that all its partitions
+/// registered; a failed restart stops its new source, restores the captured
+/// provider and mutable segments, and records the failure like a normal start.
+async fn restore_after_refused_drop(
+    restore: RefusedDropRestore<'_>,
+    state: &mut EngineState,
+) -> Result<()> {
+    if !restore.had_ingestion {
+        restore_captured_provider(
+            restore.ctx,
+            restore.table_name,
+            restore.session_provider,
+            restore.provider_handle,
+            restore.mutable_segments,
+            state,
+        )?;
+        // A build that fell due while the table was out of the catalog was
+        // discarded as no longer applying.
+        return state.indexer.queue().submit_missing(
+            restore.catalog,
+            restore.data_dir,
+            restore.table_name,
+        );
+    }
+    if let Err(error) =
+        rebuild_table_from_iceberg(restore.catalog, restore.data_dir, state, restore.table_name)
+            .await
+    {
+        let failure = anyhow::anyhow!(
+            "DROP of '{}' aborted ({}); rebuilding from Iceberg failed: {error:#}",
+            restore.table_name,
+            restore.refusal
+        );
+        let record =
+            crate::engine::recovery::record_unavailable_table(state, restore.table_name, &error);
+        return match record {
+            Ok(()) => Err(failure),
+            Err(record_error) => Err(anyhow::anyhow!(
+                "{failure:#}; recording the failure failed: {record_error:#}"
+            )),
+        };
+    }
+    if let Err(error) = refresh_captured_provider(
+        restore.provider_handle.as_ref(),
+        restore.catalog,
+        restore.table_name,
+    ) {
+        let failure = anyhow::anyhow!(
+            "DROP of '{}' aborted ({}); refreshing the rebuilt provider failed: {error:#}",
+            restore.table_name,
+            restore.refusal
+        );
+        let record = crate::engine::recovery::record_ingestion_start_failure(
+            state,
+            restore.table_name,
+            &error,
+        );
+        return match record {
+            Ok(()) => Err(failure),
+            Err(record_error) => Err(anyhow::anyhow!(
+                "{failure:#}; recording the failure failed: {record_error:#}"
+            )),
+        };
+    }
+    restart_refused_drop(restore, state).await
+}
+
+/// Restart a refused drop's ingestion from Iceberg and verify every broker
+/// partition registered; a failed start is stopped completely and undone once.
+async fn restart_refused_drop(
+    restore: RefusedDropRestore<'_>,
+    state: &mut EngineState,
+) -> Result<()> {
+    let RefusedDropRestore {
+        ctx,
+        catalog,
+        data_dir,
+        table_name,
+        session_provider,
+        provider_handle,
+        mutable_segments,
+        had_ingestion: _,
+        refusal,
+    } = restore;
+    let config = catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .get_table(table_name)
+        .and_then(|table| table.ingestion_config().cloned());
+    let Some(config) = config else {
+        let inconsistency = anyhow::anyhow!(
+            "the table has no ingestion configuration to restart, though it was ingesting"
+        );
+        let restore = restore_captured_provider(
+            ctx,
+            table_name,
+            session_provider,
+            provider_handle,
+            mutable_segments,
+            state,
+        );
+        let record = crate::engine::recovery::record_ingestion_start_failure(
+            state,
+            table_name,
+            &inconsistency,
+        );
+        let mut causes = vec![format!("{inconsistency:#}")];
+        if let Err(error) = restore {
+            causes.push(format!("restoring the captured provider failed: {error:#}"));
+        }
+        if let Err(error) = record {
+            causes.push(format!("recording the failure failed: {error:#}"));
+        }
+        return Err(anyhow::anyhow!(
+            "DROP of '{table_name}' aborted ({refusal}) and the table's ingestion could not be restarted: {}",
+            causes.join("; ")
+        ));
+    };
+    let restarted = crate::engine::recovery::start_ingestion_pipeline(
+        ctx, data_dir, catalog, state, table_name, &config,
+    );
+    let registered = restarted.and_then(|()| all_partitions_registered(state, table_name, &config));
+    match registered {
+        Ok(()) => {
+            // A normal recovered start marks the table Ready once its pipeline
+            // resumes; do the same for a restarted one.
+            if let Err(error) = crate::health::mark(
+                &state.recovery,
+                table_name,
+                crate::health::RecoveryStatus::Ready,
+            ) {
+                eprintln!("Warning: failed to mark '{table_name}' ready: {error}");
+            }
+            Ok(())
+        }
+        Err(restart) => {
+            let undo = undo_started_source(ctx, table_name, state).await;
+            let restore = restore_captured_provider(
+                ctx,
+                table_name,
+                session_provider,
+                provider_handle,
+                mutable_segments,
+                state,
+            );
+            let record = crate::engine::recovery::record_ingestion_start_failure(
+                state, table_name, &restart,
+            );
+            let mut causes = vec![format!("restarting its ingestion failed ({restart:#})")];
+            if let Err(error) = undo {
+                causes.push(format!("undoing the partial start failed: {error:#}"));
+            }
+            if let Err(error) = restore {
+                causes.push(format!("restoring the captured provider failed: {error:#}"));
+            }
+            if let Err(error) = record {
+                causes.push(format!("recording the failure failed: {error:#}"));
+            }
+            Err(anyhow::anyhow!(
+                "DROP of '{table_name}' aborted ({refusal}) and {}",
+                causes.join("; ")
+            ))
+        }
+    }
+}
+
+/// Stop a failed restart's new source completely (its tasks are aborted and
+/// awaited) and remove its session, provider and mutable-segment registrations.
+pub async fn undo_started_source(
+    ctx: &SessionContext,
+    table_name: &str,
+    state: &mut EngineState,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    if let Some(mut active) = state.active_ingestions.remove(table_name) {
+        active.stop_for_drop().await;
+    }
+    if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
+        failures.push(format!("session deregistration: {error}"));
+    }
+    if let Err(error) = crate::ingestion::live_table::deregister_live_table(
+        &state.table_provider_registry,
+        table_name,
+    ) {
+        failures.push(format!("provider registry: {error}"));
+    }
+    match state.mutable_segments_registry.write() {
+        Ok(mut registry) => {
+            registry.remove(table_name);
+        }
+        Err(error) => failures.push(format!("mutable segments registry: {error}")),
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "failed to undo the started ingestion: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+/// Whether every partition the broker reports for the table is registered on its
+/// restarted source. A missing topic has nothing to register.
+pub fn all_partitions_registered(
+    state: &EngineState,
+    table_name: &str,
+    config: &crate::ingestion::config::IngestionConfig,
+) -> Result<()> {
+    let metadata =
+        crate::ingestion::task::TopicMetadata::new(config, state.source_metadata_timeout)?;
+    let expected = tokio::task::block_in_place(|| metadata.partitions())?;
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let active = state
+        .active_ingestions
+        .get(table_name)
+        .with_context(|| format!("restarted ingestion for '{table_name}' is missing"))?;
+    anyhow::ensure!(
+        active.source.partition_count() >= expected,
+        "registered {} of {expected} partitions",
+        active.source.partition_count()
+    );
+    Ok(())
+}
+
+/// Re-register the captured provider and mutable-segment list in the session and
+/// the registries, so they agree with what queries and the planner see.
+pub fn restore_captured_provider(
+    ctx: &SessionContext,
+    table_name: &str,
+    session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
+    provider_handle: Option<Arc<crate::ingestion::live_table::LiveTable>>,
+    mutable_segments: Option<
+        Arc<RwLock<Vec<Arc<crate::ingestion::mutable_segment::MutableSegment>>>>,
+    >,
+    state: &EngineState,
+) -> Result<()> {
+    if let Some(provider) = provider_handle {
+        crate::ingestion::live_table::register_live_table(
+            &state.table_provider_registry,
+            table_name,
+            Arc::clone(&provider),
+        )?;
+        ctx.register_table(
+            format!("public.{table_name}"),
+            Arc::new(crate::table_provider::FlareTable::live(provider)),
+        )?;
+    } else if let Some(provider) = session_provider {
+        ctx.register_table(format!("public.{table_name}"), provider)?;
+    }
+    if let Some(segments) = mutable_segments {
+        state
+            .mutable_segments_registry
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
+            .insert(table_name.to_owned(), segments);
+    }
+    Ok(())
+}
+
+/// Stop the table's ingestion, if it has one. Every partition task is aborted
+/// and awaited with no deadline; a task that ended with an error has still
+/// ended, which is all the DROP needs. The Iceberg ingestion configuration is
+/// not rewritten: the table is about to be dropped.
+pub async fn stop_ingestion_for_drop(table_name: &str, state: &mut EngineState) {
+    let Some(mut active) = state.active_ingestions.remove(table_name) else {
+        return;
+    };
+    active.stop_for_drop().await;
+    if state.active_ingestions.is_empty()
+        && let Some(runtime) = state.ingestion_runtime.take()
+        && let Err(error) = runtime.shutdown().await
+    {
+        tracing::error!(
+            table = %table_name,
+            "ingestion runtime did not shut down cleanly before a DROP; the DROP continues: {error:#}"
+        );
+    }
+}
+
+/// Point the captured provider at the rebuilt catalog: its mutable rows belong
+/// to the aborted tasks and its sealed segments may predate an in-flight seal.
+pub fn refresh_captured_provider(
+    provider: Option<&Arc<crate::ingestion::live_table::LiveTable>>,
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+) -> Result<()> {
+    if let Some(provider) = provider {
+        provider.clear_mutable(table_name)?;
+        provider.refresh_from_catalog(catalog, table_name)?;
+    }
+    Ok(())
+}
+
+pub async fn handle_drop(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    table_name: &str,
+    decoded_column_cache: Option<&crate::column_cache::DecodedColumnCache>,
+    sink: &Arc<crate::iceberg_sink::IcebergSink>,
+    recovery: &crate::health::RecoveryRegistry,
+    registries: crate::storage_drop::DropRegistries<'_>,
+) -> Result<()> {
+    let dropped = crate::storage_drop::drop_table(
+        Arc::clone(catalog),
+        data_dir.to_owned(),
+        table_name.to_owned(),
+        Arc::clone(sink),
+        registries,
+    )
+    .await;
+    match dropped {
+        Ok(locations) => {
+            cleanup_dropped_table(decoded_column_cache, recovery, table_name, &locations)?;
+            println!("Dropped table '{table_name}'");
+            Ok(())
+        }
+        Err(error) => {
+            // The table has left memory and its Iceberg table is gone or its
+            // outcome is unknown: the name is no longer served, so its cache
+            // entries and recovery mark must not outlive it either.
+            if let Some(step) = error.downcast_ref::<crate::storage_drop::DropAfterDurableStep>() {
+                cleanup_dropped_table(decoded_column_cache, recovery, table_name, &step.locations)?;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Drop the name's disposable state: decoded-cache entries for its data files
+/// and its recovery mark. The name may be created again, and nothing recorded
+/// about the dropped table applies to the new one.
+pub fn cleanup_dropped_table(
+    cache: Option<&crate::column_cache::DecodedColumnCache>,
+    recovery: &crate::health::RecoveryRegistry,
+    table_name: &str,
+    locations: &[String],
+) -> Result<()> {
+    if let Some(cache) = cache {
+        for location in locations {
+            cache.invalidate_location(location);
+        }
+    }
+    crate::health::remove(recovery, table_name)
+}

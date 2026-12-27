@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
 use flaredb_engine::bitmap_registry::BitmapRegistry;
 use flaredb_engine::catalog::{Catalog, FieldDef, SegmentMetadata};
+use flaredb_engine::engine::tables::{
+    create_table_with_key_index, published_contents, saved_data_bytes,
+};
 use flaredb_engine::health::unavailable_tables;
-use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::ingestion::live_table::LiveTableRegistry;
 use flaredb_engine::table_settings::TableSettings;
-use flaredb_engine::upsert::{PkIndexRegistry, UpsertConfig};
+use flaredb_engine::upsert::UpsertConfig;
 
-use super::describe::{format_size, published_contents, saved_data_bytes};
+use super::describe::format_size;
 
 pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
@@ -102,60 +103,6 @@ pub fn handle_schema(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
     Ok(())
 }
 
-pub async fn handle_drop(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    table_name: &str,
-    decoded_column_cache: Option<&flaredb_engine::column_cache::DecodedColumnCache>,
-    sink: &Arc<flaredb_engine::iceberg_sink::IcebergSink>,
-    recovery: &flaredb_engine::health::RecoveryRegistry,
-    registries: flaredb_engine::storage_drop::DropRegistries<'_>,
-) -> Result<()> {
-    let dropped = flaredb_engine::storage_drop::drop_table(
-        Arc::clone(catalog),
-        data_dir.to_owned(),
-        table_name.to_owned(),
-        Arc::clone(sink),
-        registries,
-    )
-    .await;
-    match dropped {
-        Ok(locations) => {
-            cleanup_dropped_table(decoded_column_cache, recovery, table_name, &locations)?;
-            println!("Dropped table '{table_name}'");
-            Ok(())
-        }
-        Err(error) => {
-            // The table has left memory and its Iceberg table is gone or its
-            // outcome is unknown: the name is no longer served, so its cache
-            // entries and recovery mark must not outlive it either.
-            if let Some(step) =
-                error.downcast_ref::<flaredb_engine::storage_drop::DropAfterDurableStep>()
-            {
-                cleanup_dropped_table(decoded_column_cache, recovery, table_name, &step.locations)?;
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Drop the name's disposable state: decoded-cache entries for its data files
-/// and its recovery mark. The name may be created again, and nothing recorded
-/// about the dropped table applies to the new one.
-fn cleanup_dropped_table(
-    cache: Option<&flaredb_engine::column_cache::DecodedColumnCache>,
-    recovery: &flaredb_engine::health::RecoveryRegistry,
-    table_name: &str,
-    locations: &[String],
-) -> Result<()> {
-    if let Some(cache) = cache {
-        for location in locations {
-            cache.invalidate_location(location);
-        }
-    }
-    flaredb_engine::health::remove(recovery, table_name)
-}
-
 pub async fn handle_create(
     catalog: &Arc<RwLock<Catalog>>,
     sink: &flaredb_engine::iceberg_sink::IcebergSink,
@@ -197,41 +144,6 @@ pub async fn handle_create(
     .await?;
 
     println!("Created table '{table_name}'");
-    Ok(())
-}
-
-/// Create a table with its settings, in Iceberg and in memory. Every way of
-/// creating a table with settings goes through here, so an upsert table has a key
-/// index as soon as it exists. The index (its keyspace) is created first, so a
-/// store that cannot create it refuses the table before anything else is created;
-/// a failed create removes it.
-///
-/// # Errors
-/// The key index or the table cannot be created.
-pub async fn create_table_with_key_index(
-    catalog: &RwLock<Catalog>,
-    sink: &IcebergSink,
-    pk_index: &PkIndexRegistry,
-    table_name: &str,
-    schema: &datafusion::arrow::datatypes::Schema,
-    settings: TableSettings,
-) -> Result<()> {
-    let added = match settings.upsert.as_ref() {
-        Some(upsert) if pk_index.get(table_name)?.is_none() => {
-            pk_index.create_table_index(table_name, upsert)?;
-            true
-        }
-        _ => false,
-    };
-    if let Err(error) = sink
-        .create_table(catalog, table_name, schema, settings)
-        .await
-    {
-        if added {
-            pk_index.release_table(table_name)?;
-        }
-        return Err(error);
-    }
     Ok(())
 }
 
@@ -279,6 +191,7 @@ mod drop_tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use flaredb_engine::catalog::Catalog;
+    use flaredb_engine::engine::drop::handle_drop;
     use flaredb_engine::iceberg_sink::IcebergSink;
     use flaredb_engine::ingestion::live_table::{
         LiveTable, get_live_table, new_live_table_registry, register_live_table,
@@ -287,6 +200,7 @@ mod drop_tests {
     use flaredb_engine::storage_drop::DropRegistries;
     use flaredb_engine::table_provider::FlareTable;
     use futures::StreamExt as _;
+    use std::path::Path;
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]))

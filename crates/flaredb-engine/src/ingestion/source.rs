@@ -17,21 +17,22 @@ use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use tokio::sync::Notify;
 
-use flaredb_engine::catalog::Catalog;
-use flaredb_engine::health::{HealthRegistry, TableHealth};
-use flaredb_engine::iceberg_sink::{IcebergSink, OffsetWatermark};
-use flaredb_engine::ingestion::config::IngestionConfig;
-use flaredb_engine::ingestion::live_table::LiveTable;
-use flaredb_engine::ingestion::mutable_segment::MutableSegment;
-use flaredb_engine::ingestion::reservation::{IngestMemoryReservation, IngestReservationError};
-use flaredb_engine::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
-use flaredb_engine::ingestion::transform::TransformConfig;
-use flaredb_engine::upsert::manager::PartitionUpsertManager;
+use crate::catalog::Catalog;
+use crate::health::{HealthRegistry, TableHealth};
+use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
+use crate::ingestion::config::IngestionConfig;
+use crate::ingestion::live_table::LiveTable;
+use crate::ingestion::mutable_segment::MutableSegment;
+use crate::ingestion::reservation::{IngestMemoryReservation, IngestReservationError};
+use crate::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
+use crate::ingestion::transform::TransformConfig;
+use crate::upsert::manager::PartitionUpsertManager;
 
 /// Health status of a table whose topic does not exist yet.
 pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
 
 /// Everything needed to add a partition to a running table.
+#[derive(Debug)]
 pub struct TableSource {
     pub config: IngestionConfig,
     pub schema: SchemaRef,
@@ -42,7 +43,7 @@ pub struct TableSource {
     pub provider: Arc<LiveTable>,
     pub upsert_manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
     pub health_registry: HealthRegistry,
-    pub bitmap_registry: flaredb_engine::bitmap_registry::BitmapRegistry,
+    pub bitmap_registry: crate::bitmap_registry::BitmapRegistry,
     pub iceberg_sink: Arc<IcebergSink>,
     pub runtime: Arc<IngestionRuntime>,
     /// The offsets Iceberg recorded for partitions this table already had.
@@ -63,7 +64,7 @@ pub struct LiveSource {
     partitions: AtomicI32,
 }
 
-impl flaredb_engine::file_load::TableStreams for LiveSource {
+impl crate::file_load::TableStreams for LiveSource {
     fn tasks(&self) -> Vec<Arc<IngestionTask>> {
         Self::tasks(self)
     }

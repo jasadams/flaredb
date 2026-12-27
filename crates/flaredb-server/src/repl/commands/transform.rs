@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 
 use flaredb_engine::catalog::Catalog;
+use flaredb_engine::engine::indexes;
 use flaredb_engine::iceberg_sink::IcebergSink;
 
 /// What `.transform` offers. A transform changes how an existing derived column is
@@ -65,10 +66,7 @@ async fn handle_transform_set(
         serde_json::from_str(json_config)
             .with_context(|| format!("failed to parse transform config JSON: {json_config}"))?;
 
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.transforms = Some(configs);
-    })
-    .await?;
+    indexes::set_transforms(catalog, sink, table_name, configs).await?;
 
     println!("Transform configs saved for '{table_name}'");
     Ok(())

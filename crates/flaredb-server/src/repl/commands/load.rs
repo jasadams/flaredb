@@ -88,7 +88,9 @@ mod tests {
     use flaredb_engine::catalog::BloomFilterColumnConfig;
 
     use super::*;
-    use crate::recovery::{TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs};
+    use flaredb_engine::engine::recovery::{
+        TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs,
+    };
 
     const CSV: &str = "id,name\n1,alice\n2,bob\n3,alice\n";
 
@@ -150,7 +152,7 @@ mod tests {
         let dir = data_dir.join("tables/events");
         collect_star_tree_jobs(&info, &dir).len()
             + collect_inverted_index_jobs(&info, &dir).len()
-            + crate::recovery::collect_range_index_jobs(&info, &dir).len()
+            + flaredb_engine::engine::recovery::collect_range_index_jobs(&info, &dir).len()
     }
 
     #[test]

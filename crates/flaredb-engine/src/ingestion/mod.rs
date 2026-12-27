@@ -9,5 +9,6 @@ pub mod mutable_segment;
 pub mod publish;
 pub mod read_ahead;
 pub mod reservation;
+pub mod source;
 pub mod task;
 pub mod transform;

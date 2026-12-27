@@ -1,11 +1,12 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use flaredb_engine::catalog::Catalog;
+use flaredb_engine::engine::indexes;
 use flaredb_engine::iceberg_sink::IcebergSink;
-use flaredb_engine::indexer::{BackgroundIndexer, TableIndexInfo, collect_inverted_index_jobs};
+use flaredb_engine::indexer::BackgroundIndexer;
 
 pub async fn handle_inverted(
     catalog: &Arc<RwLock<Catalog>>,
@@ -66,29 +67,8 @@ async fn handle_inverted_set(
         .filter(|s| !s.is_empty())
         .collect();
 
-    if columns.is_empty() {
-        bail!("no columns specified");
-    }
-
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.inverted_columns = Some(columns.clone());
-    })
-    .await?;
-
-    let info = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table = cat
-            .get_table(table_name)
-            .context("table disappeared after setting columns")?;
-        let info = TableIndexInfo::new(table_name, table, table.segments().to_vec());
-        drop(cat);
-        info
-    };
-    let jobs = collect_inverted_index_jobs(&info, &data_dir.join("tables").join(table_name));
-    let job_count = jobs.len();
-    indexer.submit(jobs);
+    let job_count =
+        indexes::set_inverted(catalog, sink, data_dir, table_name, &columns, indexer).await?;
 
     println!(
         "Inverted index columns set for '{table_name}': {}. \
@@ -132,10 +112,7 @@ async fn handle_inverted_clear(
     sink: &IcebergSink,
     table_name: &str,
 ) -> Result<()> {
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.inverted_columns = None;
-    })
-    .await?;
+    indexes::clear_inverted(catalog, sink, table_name).await?;
 
     println!("Inverted index columns cleared for '{table_name}'");
 

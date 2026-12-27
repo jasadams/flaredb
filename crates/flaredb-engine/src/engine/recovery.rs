@@ -5,23 +5,23 @@ use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
 
-use flaredb_engine::catalog::Catalog;
-use flaredb_engine::iceberg_sink::OffsetWatermark;
-use flaredb_engine::indexer::IndexJob;
-pub use flaredb_engine::indexer::{
+use crate::catalog::Catalog;
+use crate::iceberg_sink::OffsetWatermark;
+use crate::indexer::IndexJob;
+pub use crate::indexer::{
     TableIndexInfo, collect_inverted_index_jobs, collect_range_index_jobs, collect_star_tree_jobs,
 };
-use flaredb_engine::ingestion::config::IngestionConfig;
-use flaredb_engine::ingestion::live_table::LiveTable;
-use flaredb_engine::ingestion::mutable_segment::MutableSegment;
-use flaredb_engine::upsert::manager::PartitionUpsertManager;
+use crate::ingestion::config::IngestionConfig;
+use crate::ingestion::live_table::LiveTable;
+use crate::ingestion::mutable_segment::MutableSegment;
+use crate::upsert::manager::PartitionUpsertManager;
 
-use crate::repl::{ActiveIngestion, ReplState};
+use super::{ActiveIngestion, EngineState};
 
 pub fn recover_indexes(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
-    repl_state: &ReplState,
+    state: &EngineState,
 ) -> Result<()> {
     let tables: Vec<TableIndexInfo> = {
         let cat = catalog
@@ -32,8 +32,8 @@ pub fn recover_indexes(
             .filter_map(|name| {
                 // A table whose committed state could not be rebuilt has no
                 // segments to index.
-                if flaredb_engine::health::status_nonblocking(&repl_state.recovery, name)
-                    == Some(flaredb_engine::health::RecoveryStatus::Unavailable)
+                if crate::health::status_nonblocking(&state.recovery, name)
+                    == Some(crate::health::RecoveryStatus::Unavailable)
                 {
                     return None;
                 }
@@ -71,7 +71,7 @@ pub fn recover_indexes(
         .map(|j| j.table_name.as_str())
         .collect::<std::collections::HashSet<_>>()
         .len();
-    repl_state.indexer.submit(all_jobs);
+    state.indexer.submit(all_jobs);
 
     println!(
         "Index recovery: {job_count} index builds needed across {tables_needing_indexing} tables",
@@ -93,22 +93,19 @@ pub async fn prepare_committed_state(
     brokers: Option<&str>,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &ReplState,
+    state: &EngineState,
 ) -> Result<()> {
-    let load = flaredb_engine::committed_recovery::load_catalog_from_iceberg(
-        catalog,
-        &repl_state.iceberg_sink,
-    )
-    .await?;
+    let load =
+        crate::committed_recovery::load_catalog_from_iceberg(catalog, &state.iceberg_sink).await?;
     let definition_failures = load.failures;
     let iceberg_tables = load.iceberg_tables;
     if let Some(dir) = config_dir
-        && let Err(e) = crate::table_config_loader::load_table_configs(
+        && let Err(e) = crate::engine::config_files::load_table_configs(
             dir,
             catalog,
             brokers,
-            &repl_state.iceberg_sink,
-            &repl_state.pk_index_registry,
+            &state.iceberg_sink,
+            &state.pk_index_registry,
             &definition_failures
                 .iter()
                 .map(|failure| failure.table.clone())
@@ -116,21 +113,21 @@ pub async fn prepare_committed_state(
         )
         .await
     {
-        crate::record_startup_error(&repl_state.task_health, "table-config-loader", &e);
+        super::startup::record_startup_error(&state.task_health, "table-config-loader", &e);
     }
-    crate::seed_recovery_registry(&repl_state.recovery, catalog)?;
+    super::startup::seed_recovery_registry(&state.recovery, catalog)?;
     for failure in definition_failures {
         eprintln!(
             "Failed to read the definition of '{}': {:#}",
             failure.table, failure.error
         );
-        record_unavailable_table(repl_state, &failure.table, &failure.error)?;
+        record_unavailable_table(state, &failure.table, &failure.error)?;
     }
     // The complete Iceberg listing that installed the catalog is the authority
     // for which local directories belong to a table that exists. A failed
     // listing already aborted startup; nothing was removed.
     remove_local_tables_absent_from_iceberg(data_dir, catalog, &iceberg_tables)?;
-    recover_committed_tables(data_dir, catalog, repl_state).await
+    recover_committed_tables(data_dir, catalog, state).await
 }
 
 /// Returns every table UUID recorded by the directory's segment index records,
@@ -142,7 +139,7 @@ fn local_record_uuids(table_dir: &Path) -> Result<Vec<String>> {
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let Some(record) = flaredb_engine::index_state::IndexRecord::read(&entry.path())? else {
+        let Some(record) = crate::index_state::IndexRecord::read(&entry.path())? else {
             continue;
         };
         if let Some(uuid) = record.table_uuid {
@@ -242,7 +239,7 @@ fn remove_local_tables_absent_from_iceberg(
 }
 
 /// Rebuild every table's committed state from Iceberg before any query is served
-/// (see [`flaredb_engine::committed_recovery`]). A table that cannot be rebuilt is
+/// (see [`crate::committed_recovery`]). A table that cannot be rebuilt is
 /// marked `Unavailable` with the cause: queries against it are refused with that
 /// cause and its ingestion is not started.
 ///
@@ -251,12 +248,12 @@ fn remove_local_tables_absent_from_iceberg(
 pub async fn recover_committed_tables(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &ReplState,
+    state: &EngineState,
 ) -> Result<()> {
-    let failures = flaredb_engine::committed_recovery::recover_committed_tables(
+    let failures = crate::committed_recovery::recover_committed_tables(
         data_dir,
         catalog,
-        crate::repl::recovery_targets(repl_state),
+        crate::engine::recovery_targets(state),
     )
     .await?;
     for failure in failures {
@@ -264,7 +261,7 @@ pub async fn recover_committed_tables(
             "Failed to recover committed state of '{}': {:#}",
             failure.table, failure.error
         );
-        record_unavailable_table(repl_state, &failure.table, &failure.error)?;
+        record_unavailable_table(state, &failure.table, &failure.error)?;
     }
     Ok(())
 }
@@ -281,7 +278,7 @@ pub fn recover_ingestions_tracked(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
+    state: &mut EngineState,
 ) -> Result<()> {
     let mut tables_to_recover: Vec<(String, IngestionConfig)> = {
         let cat = catalog
@@ -298,8 +295,8 @@ pub fn recover_ingestions_tracked(
     };
     // A table whose committed state could not be rebuilt starts no ingestion.
     tables_to_recover.retain(|(name, _)| {
-        flaredb_engine::health::status_nonblocking(&repl_state.recovery, name)
-            != Some(flaredb_engine::health::RecoveryStatus::Unavailable)
+        crate::health::status_nonblocking(&state.recovery, name)
+            != Some(crate::health::RecoveryStatus::Unavailable)
     });
 
     if tables_to_recover.is_empty() {
@@ -311,19 +308,19 @@ pub fn recover_ingestions_tracked(
 
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
-        match resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
+        match resume_ingestion(ctx, data_dir, catalog, state, &table_name, &config) {
             Ok(()) => {
-                if let Err(e) = flaredb_engine::health::mark(
-                    &repl_state.recovery,
+                if let Err(e) = crate::health::mark(
+                    &state.recovery,
                     &table_name,
-                    flaredb_engine::health::RecoveryStatus::Ready,
+                    crate::health::RecoveryStatus::Ready,
                 ) {
                     eprintln!("Warning: failed to mark '{table_name}' ready: {e}");
                 }
             }
             Err(e) => {
                 eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
-                record_ingestion_start_failure(repl_state, &table_name, &e)?;
+                record_ingestion_start_failure(state, &table_name, &e)?;
                 failures += 1;
             }
         }
@@ -343,16 +340,12 @@ pub fn recover_ingestions_tracked(
 /// # Errors
 /// A health registry lock is poisoned.
 pub fn record_unavailable_table(
-    repl_state: &ReplState,
+    state: &EngineState,
     table_name: &str,
     error: &anyhow::Error,
 ) -> Result<()> {
-    flaredb_engine::health::mark_unavailable(
-        &repl_state.recovery,
-        table_name,
-        &format!("{error:#}"),
-    )?;
-    record_ingestion_failure(&repl_state.health_registry, table_name, error)
+    crate::health::mark_unavailable(&state.recovery, table_name, &format!("{error:#}"))?;
+    record_ingestion_failure(&state.health_registry, table_name, error)
 }
 
 /// Record a failed ingestion start exactly as startup does: mark the table
@@ -361,16 +354,16 @@ pub fn record_unavailable_table(
 /// # Errors
 /// The health registry lock is poisoned.
 pub fn record_ingestion_start_failure(
-    repl_state: &ReplState,
+    state: &EngineState,
     table_name: &str,
     error: &anyhow::Error,
 ) -> Result<()> {
-    let marked = flaredb_engine::health::mark(
-        &repl_state.recovery,
+    let marked = crate::health::mark(
+        &state.recovery,
         table_name,
-        flaredb_engine::health::RecoveryStatus::Failed,
+        crate::health::RecoveryStatus::Failed,
     );
-    let recorded = record_ingestion_failure(&repl_state.health_registry, table_name, error);
+    let recorded = record_ingestion_failure(&state.health_registry, table_name, error);
     match (marked, recorded) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(mark), Ok(())) => Err(mark),
@@ -382,7 +375,7 @@ pub fn record_ingestion_start_failure(
 }
 
 pub fn record_ingestion_failure(
-    registry: &flaredb_engine::health::HealthRegistry,
+    registry: &crate::health::HealthRegistry,
     table_name: &str,
     error: &anyhow::Error,
 ) -> Result<()> {
@@ -391,7 +384,7 @@ pub fn record_ingestion_failure(
         .map_err(|error| anyhow::anyhow!("ingestion health poisoned: {error}"))?
         .insert(
             table_name.to_owned(),
-            flaredb_engine::health::TableHealth {
+            crate::health::TableHealth {
                 status: "error".to_owned(),
                 last_flush_at: None,
                 flush_count: 0,
@@ -410,24 +403,24 @@ pub fn recover_ingestions(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
+    state: &mut EngineState,
 ) -> Result<()> {
-    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state)
+    recover_ingestions_tracked(ctx, data_dir, catalog, state)
 }
 
 fn resume_ingestion(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
+    state: &mut EngineState,
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
     let topic = config.topic.clone();
 
-    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, config)?;
+    start_ingestion_pipeline(ctx, data_dir, catalog, state, table_name, config)?;
 
-    let active = repl_state
+    let active = state
         .active_ingestions
         .get(table_name)
         .context("pipeline just started but not in active map")?;
@@ -449,17 +442,17 @@ fn resume_ingestion(
 
 /// Undo the session/provider/mutable registrations of a table whose activation
 /// failed. Every step is attempted; the error is only for a poisoned registry.
-fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_name: &str) {
+fn unregister_started_table(ctx: &SessionContext, state: &EngineState, table_name: &str) {
     if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
         tracing::warn!(table = %table_name, "failed to deregister table after failed start: {error:#}");
     }
-    if let Err(error) = flaredb_engine::ingestion::live_table::deregister_live_table(
-        &repl_state.table_provider_registry,
+    if let Err(error) = crate::ingestion::live_table::deregister_live_table(
+        &state.table_provider_registry,
         table_name,
     ) {
         tracing::warn!(table = %table_name, "provider registry after failed start: {error:#}");
     }
-    match repl_state.mutable_segments_registry.write() {
+    match state.mutable_segments_registry.write() {
         Ok(mut registry) => {
             registry.remove(table_name);
         }
@@ -481,7 +474,7 @@ fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_
 /// dispatcher retires it, and pending contexts release it immediately. A
 /// reservation refusal happens before any partition registers and leaves
 /// nothing to retire.
-fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
+fn stop_unregistered_source(source: &crate::ingestion::source::LiveSource) {
     source.request_shutdown();
     source.release_pending();
     for task in source.tasks() {
@@ -500,16 +493,16 @@ pub fn start_ingestion_pipeline(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
+    state: &mut EngineState,
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
     anyhow::ensure!(
-        flaredb_engine::health::status_nonblocking(&repl_state.recovery, table_name)
-            != Some(flaredb_engine::health::RecoveryStatus::Unavailable),
+        crate::health::status_nonblocking(&state.recovery, table_name)
+            != Some(crate::health::RecoveryStatus::Unavailable),
         "table '{table_name}' is unavailable: its committed state could not be rebuilt from Iceberg, so ingestion will not start"
     );
-    let watermark = committed_watermark(repl_state, table_name, config)?;
+    let watermark = committed_watermark(state, table_name, config)?;
     let PipelineInputs {
         schema,
         transforms: transform_configs,
@@ -518,26 +511,24 @@ pub fn start_ingestion_pipeline(
     // A schema ingestion cannot buffer never reserves memory or probes a topic.
     MutableSegment::validate_schema(&schema)
         .with_context(|| format!("table '{table_name}' cannot be ingested"))?;
-    let runtime = ensure_runtime(repl_state)?;
+    let runtime = ensure_runtime(state)?;
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
-    let mutable_provider =
-        live_provider(catalog, repl_state, table_name, &schema, &mutable_segments)?;
+    let mutable_provider = live_provider(catalog, state, table_name, &schema, &mutable_segments)?;
 
-    let shared_upsert_manager =
-        shared_upsert_manager(repl_state, table_name, upsert_config.as_ref())?;
+    let shared_upsert_manager = shared_upsert_manager(state, table_name, upsert_config.as_ref())?;
 
     // The table reserves its worst case and probes its topic before it becomes
     // query-visible: a table that does not fit the shared pool does not start.
-    let metadata = Arc::new(flaredb_engine::ingestion::task::TopicMetadata::new(
+    let metadata = Arc::new(crate::ingestion::task::TopicMetadata::new(
         config,
-        repl_state.source_metadata_timeout,
+        state.source_metadata_timeout,
     )?);
     let reservation = runtime.reserve_table(config)?;
     // A new source reports its own health: what an earlier run of this table
     // recorded is not about it.
-    flaredb_engine::health::clear_table_health(&repl_state.health_registry, table_name)?;
-    let source = crate::table_source::LiveSource::new(
-        crate::table_source::TableSource {
+    crate::health::clear_table_health(&state.health_registry, table_name)?;
+    let source = crate::ingestion::source::LiveSource::new(
+        crate::ingestion::source::TableSource {
             config: config.clone(),
             schema,
             upsert: upsert_config.is_some(),
@@ -546,9 +537,9 @@ pub fn start_ingestion_pipeline(
             data_dir: data_dir.to_path_buf(),
             provider: Arc::clone(&mutable_provider),
             upsert_manager: shared_upsert_manager,
-            health_registry: Arc::clone(&repl_state.health_registry),
-            bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
-            iceberg_sink: Arc::clone(&repl_state.iceberg_sink),
+            health_registry: Arc::clone(&state.health_registry),
+            bitmap_registry: Arc::clone(&state.bitmap_registry),
+            iceberg_sink: Arc::clone(&state.iceberg_sink),
             runtime,
             watermark,
         },
@@ -569,21 +560,21 @@ pub fn start_ingestion_pipeline(
         }
         ctx.register_table(
             table_ref,
-            Arc::new(flaredb_engine::table_provider::FlareTable::live(
-                Arc::clone(&mutable_provider),
-            )),
+            Arc::new(crate::table_provider::FlareTable::live(Arc::clone(
+                &mutable_provider,
+            ))),
         )
         .context("failed to register the live table with DataFusion")?;
 
         // Register the live provider so background tasks (index builds) can
         // refresh its immutable snapshot when the segment set changes outside
         // the flush path.
-        flaredb_engine::ingestion::live_table::register_live_table(
-            &repl_state.table_provider_registry,
+        crate::ingestion::live_table::register_live_table(
+            &state.table_provider_registry,
             table_name,
             Arc::clone(&mutable_provider),
         )?;
-        repl_state
+        state
             .mutable_segments_registry
             .write()
             .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
@@ -593,20 +584,19 @@ pub fn start_ingestion_pipeline(
     if let Err(error) = registered {
         // A partial registration (session table done, provider registry or
         // mutable registry failed) must be undone before returning.
-        unregister_started_table(ctx, repl_state, table_name);
+        unregister_started_table(ctx, state, table_name);
         return Err(error);
     }
     // Register before activating: on a registration failure nothing was
     // started, and on an activation failure the registrations are undone.
     if let Err(error) = source.refresh_now(&metadata) {
         stop_unregistered_source(&source);
-        unregister_started_table(ctx, repl_state, table_name);
+        unregister_started_table(ctx, state, table_name);
         return Err(error);
     }
 
-    let watcher =
-        tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
-    repl_state.active_ingestions.insert(
+    let watcher = tokio::spawn(Arc::clone(&source).watch(metadata, state.source_refresh_interval));
+    state.active_ingestions.insert(
         table_name.to_owned(),
         ActiveIngestion {
             source,
@@ -621,8 +611,8 @@ pub fn start_ingestion_pipeline(
 /// What the catalog says the table's pipeline is built from.
 struct PipelineInputs {
     schema: SchemaRef,
-    transforms: Option<Vec<flaredb_engine::ingestion::transform::TransformConfig>>,
-    upsert: Option<flaredb_engine::upsert::UpsertConfig>,
+    transforms: Option<Vec<crate::ingestion::transform::TransformConfig>>,
+    upsert: Option<crate::upsert::UpsertConfig>,
 }
 
 fn table_pipeline_inputs(
@@ -649,28 +639,26 @@ fn table_pipeline_inputs(
 /// other. CREATE or the startup step registered it (its keyspace and memtable
 /// memory are reserved then, not here).
 fn shared_upsert_manager(
-    repl_state: &ReplState,
+    state: &EngineState,
     table_name: &str,
-    upsert: Option<&flaredb_engine::upsert::UpsertConfig>,
+    upsert: Option<&crate::upsert::UpsertConfig>,
 ) -> Result<Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>> {
     if upsert.is_none() {
         return Ok(None);
     }
-    Ok(Some(
-        repl_state.pk_index_registry.shared_manager(table_name)?,
-    ))
+    Ok(Some(state.pk_index_registry.shared_manager(table_name)?))
 }
 
 /// The offsets the table's Iceberg commits have recorded, checked against the
 /// configured replay source.
 fn committed_watermark(
-    repl_state: &ReplState,
+    state: &EngineState,
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<Option<OffsetWatermark>> {
     let watermark = tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current()
-            .block_on(repl_state.iceberg_sink.committed_watermark(table_name))
+            .block_on(state.iceberg_sink.committed_watermark(table_name))
     })?;
     if let Some(watermark) = watermark.as_ref() {
         anyhow::ensure!(
@@ -684,23 +672,20 @@ fn committed_watermark(
 /// The shared ingestion runtime, created on first use. Its dispatcher starts
 /// when the first table's partitions are activated.
 fn ensure_runtime(
-    repl_state: &mut ReplState,
-) -> Result<Arc<flaredb_engine::ingestion::task::IngestionRuntime>> {
-    if repl_state.ingestion_runtime.is_none() {
-        let memory_pool = repl_state
+    state: &mut EngineState,
+) -> Result<Arc<crate::ingestion::task::IngestionRuntime>> {
+    if state.ingestion_runtime.is_none() {
+        let memory_pool = state
             .ingestion_memory_pool
             .as_ref()
             .context("writer ingestion memory pool missing")?
             .clone();
-        repl_state.ingestion_runtime = Some(Arc::new(
-            flaredb_engine::ingestion::task::IngestionRuntime::new(
-                memory_pool,
-                repl_state.indexer.queue(),
-            )
-            .with_kafka_read_ahead(repl_state.kafka_read_ahead_bytes),
+        state.ingestion_runtime = Some(Arc::new(
+            crate::ingestion::task::IngestionRuntime::new(memory_pool, state.indexer.queue())
+                .with_kafka_read_ahead(state.kafka_read_ahead_bytes),
         ));
     }
-    repl_state
+    state
         .ingestion_runtime
         .as_ref()
         .map(Arc::clone)
@@ -712,7 +697,7 @@ fn ensure_runtime(
 /// their validity) plus the live mutable sources.
 fn live_provider(
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &ReplState,
+    state: &EngineState,
     table_name: &str,
     schema: &SchemaRef,
     mutable_segments: &Arc<RwLock<Vec<Arc<MutableSegment>>>>,
@@ -722,25 +707,25 @@ fn live_provider(
             Vec::new(),
             Arc::clone(mutable_segments),
         )?
-        .with_object_store_config(repl_state.object_store_config.clone())
+        .with_object_store_config(state.object_store_config.clone())
         // The process-wide index LRU caches, as OlapSchema's tables use: a live
         // table's segment handles serve both its scans and its index-answered
         // queries (FLA-113).
         .with_index_caches(
-            Arc::clone(&repl_state.star_tree_cache),
-            Some(Arc::clone(&repl_state.inverted_cache)),
-            Some(Arc::clone(&repl_state.bloom_cache)),
-            repl_state.range_cache.as_ref().map(Arc::clone),
+            Arc::clone(&state.star_tree_cache),
+            Some(Arc::clone(&state.inverted_cache)),
+            Some(Arc::clone(&state.bloom_cache)),
+            state.range_cache.as_ref().map(Arc::clone),
         )
         // Share the SAME validity-bitmap registry the startup step filled and
         // that OlapSchema uses, so the immutable snapshot carries each committed
         // upsert segment's valid_doc_ids and excludes invalidated rows (FLA-127).
-        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
-    let provider = match &repl_state.decoded_column_cache {
+        .with_bitmap_registry(Arc::clone(&state.bitmap_registry));
+    let provider = match &state.decoded_column_cache {
         Some(cache) => provider.with_column_cache(Arc::clone(cache)),
         None => provider,
     };
-    let provider = match &repl_state.ingestion_memory_pool {
+    let provider = match &state.ingestion_memory_pool {
         Some(pool) => provider.with_memory_pool(pool),
         None => provider,
     };

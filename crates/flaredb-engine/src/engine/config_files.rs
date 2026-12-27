@@ -4,29 +4,29 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
-use flaredb_engine::catalog::{Catalog, FieldDef};
-use flaredb_engine::iceberg_sink::IcebergSink;
-use flaredb_engine::ingestion::config::IngestionConfig;
-use flaredb_engine::table_config::{IndexConfig, TableConfig};
-use flaredb_engine::table_settings::TableSettings;
-use flaredb_engine::upsert::PkIndexRegistry;
+use crate::catalog::{Catalog, FieldDef};
+use crate::iceberg_sink::IcebergSink;
+use crate::ingestion::config::IngestionConfig;
+use crate::table_config::{IndexConfig, TableConfig};
+use crate::table_settings::TableSettings;
+use crate::upsert::PkIndexRegistry;
 
-use crate::recovery::start_ingestion_pipeline;
-use crate::repl::ReplState;
-use crate::repl::commands::table::create_table_with_key_index;
+use super::EngineState;
+use crate::engine::recovery::start_ingestion_pipeline;
+use crate::engine::tables::create_table_with_key_index;
 
 pub async fn apply_table_config(
     ctx: &SessionContext,
     config_path: &Path,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
+    state: &mut EngineState,
 ) -> Result<()> {
     let contents = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
     let config: TableConfig = serde_json::from_str(&contents)
         .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
-    apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state).await
+    apply_parsed_table_config(ctx, &config, data_dir, catalog, state).await
 }
 
 pub async fn apply_parsed_table_config(
@@ -34,17 +34,17 @@ pub async fn apply_parsed_table_config(
     config: &TableConfig,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
+    state: &mut EngineState,
 ) -> Result<()> {
     register_table_config(
         config,
         catalog,
-        &repl_state.iceberg_sink,
-        &repl_state.pk_index_registry,
+        &state.iceberg_sink,
+        &state.pk_index_registry,
     )
     .await?;
     if let Some(ic) = ingestion_config(config)? {
-        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, &config.table_name, &ic)?;
+        start_ingestion_pipeline(ctx, data_dir, catalog, state, &config.table_name, &ic)?;
     }
     Ok(())
 }
@@ -329,10 +329,13 @@ pub async fn sync_index_config_from_file(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::{Arc, RwLock};
+
     use super::*;
 
     fn test_pk_index() -> PkIndexRegistry {
-        flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap()
+        crate::upsert::new_temporary_pk_index_registry().unwrap()
     }
 
     fn config(name: &str, group: Option<&str>) -> TableConfig {
@@ -465,136 +468,12 @@ mod tests {
     async fn restart(dir: &Path) -> (Arc<RwLock<Catalog>>, IcebergSink) {
         let sink = sink(dir).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
-        let failures =
-            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-                .await
-                .unwrap()
-                .failures;
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
         assert!(failures.is_empty(), "{failures:?}");
         (catalog, sink)
-    }
-
-    #[tokio::test]
-    async fn repl_commands_write_iceberg_properties_that_a_restart_rebuilds() {
-        use crate::repl::commands::{
-            bloom::handle_bloom, index::handle_index, inverted::handle_inverted,
-            transform::handle_transform,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        register_table_config(&cities_config(), &catalog, &sink, &test_pk_index())
-            .await
-            .unwrap();
-        let indexer = flaredb_engine::indexer::BackgroundIndexer::new(
-            Arc::clone(&catalog),
-            dir.path().to_path_buf(),
-        );
-
-        handle_inverted(
-            &catalog,
-            &sink,
-            dir.path(),
-            "cities set city,country",
-            &indexer,
-        )
-        .await
-        .unwrap();
-        handle_bloom(&catalog, &sink, "cities set country")
-            .await
-            .unwrap();
-        handle_index(
-            &catalog,
-            &sink,
-            dir.path(),
-            r#"cities set '{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"pop","functions":["SUM","COUNT"]}],"max_leaf_records":5}'"#,
-            &indexer,
-        )
-        .await
-        .unwrap();
-        handle_transform(
-            &catalog,
-            &sink,
-            r#"cities set '[{"columnName":"initial","transformFunction":"substr(city, 0, 2)"}]'"#,
-        )
-        .await
-        .unwrap();
-        let expected = catalog
-            .read()
-            .unwrap()
-            .get_table("cities")
-            .unwrap()
-            .settings()
-            .clone();
-        assert_eq!(
-            expected.inverted_columns,
-            Some(vec!["city".to_owned(), "country".to_owned()])
-        );
-        drop(sink);
-
-        let (restored, sink) = restart(dir.path()).await;
-        let rebuilt = restored.read().unwrap();
-        let table = rebuilt.get_table("cities").expect("the table is rebuilt");
-        assert_eq!(
-            table.settings().to_properties().unwrap(),
-            expected.to_properties().unwrap()
-        );
-        assert_eq!(table.star_tree_config().unwrap().max_leaf_records, 5);
-        assert!(table.schema().field_with_name("initial").is_ok());
-        assert_eq!(
-            sink.table_definition("cities")
-                .await
-                .unwrap()
-                .1
-                .to_properties()
-                .unwrap(),
-            expected.to_properties().unwrap(),
-            "Iceberg holds what memory holds"
-        );
-        drop(rebuilt);
-
-        // Clearing is a change too.
-        handle_inverted(&restored, &sink, dir.path(), "cities clear", &indexer)
-            .await
-            .unwrap();
-        handle_bloom(&restored, &sink, "cities clear")
-            .await
-            .unwrap();
-        let (cleared, _) = {
-            drop(sink);
-            restart(dir.path()).await
-        };
-        let cleared = cleared.read().unwrap();
-        let table = cleared.get_table("cities").unwrap();
-        assert!(table.inverted_index_columns().is_none());
-        assert!(table.bloom_filter_columns().is_none());
-        assert!(table.star_tree_config().is_some());
-    }
-
-    #[tokio::test]
-    async fn a_created_table_exists_after_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        crate::repl::commands::table::handle_create(
-            &catalog,
-            &sink,
-            &flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
-            r#"accounts '[{"name":"id","type":"Int64","nullable":false}]' --upsert '{"mode":"FULL","primary_key_columns":["id"]}'"#,
-        )
-        .await
-        .unwrap();
-        drop(sink);
-        let (restored, _sink) = restart(dir.path()).await;
-        let restored = restored.read().unwrap();
-        let table = restored
-            .get_table("accounts")
-            .expect("created, never loaded");
-        assert!(table.segments().is_empty());
-        assert_eq!(
-            table.upsert_config().unwrap().primary_key_columns,
-            ["id".to_owned()]
-        );
     }
 
     /// Iceberg holds commits for `t`, the catalog lacks it, and a runtime
@@ -641,14 +520,14 @@ mod tests {
             ],
         )
         .unwrap();
-        sink.commit_segment(flaredb_engine::iceberg_sink::SegmentCommit {
+        sink.commit_segment(crate::iceberg_sink::SegmentCommit {
             table: "cities",
             arrow_schema: &schema,
             batches: &[batch],
             segment_id: "cities__p0__o41",
-            watermark: &flaredb_engine::iceberg_sink::OffsetWatermark::new("cities", vec![(0, 41)]),
+            watermark: &crate::iceberg_sink::OffsetWatermark::new("cities", vec![(0, 41)]),
             schema_id: 0,
-            write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
+            write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
         })
         .await
         .unwrap();
@@ -681,11 +560,20 @@ mod tests {
             "the refused table changed nothing in Iceberg"
         );
         assert_eq!(sink.committed_data_files("cities").await.unwrap().len(), 1);
-        let error = crate::repl::commands::table::handle_create(
+        // `.create` is this call once its arguments are parsed.
+        let error = crate::engine::tables::create_table_with_key_index(
             &empty,
             &sink,
-            &flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
-            r#"cities '[{"name":"id","type":"Int64","nullable":false}]'"#,
+            &crate::upsert::new_temporary_pk_index_registry().unwrap(),
+            "cities",
+            &datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new(
+                    "id",
+                    datafusion::arrow::datatypes::DataType::Int64,
+                    false,
+                ),
+            ]),
+            crate::table_settings::TableSettings::default(),
         )
         .await
         .unwrap_err();
@@ -700,16 +588,16 @@ mod tests {
         let (restored, sink) = restart(dir.path()).await;
         let failures = {
             let targets = (
-                flaredb_engine::bitmap_registry::new_bitmap_registry(),
-                flaredb_engine::upsert::new_temporary_pk_index_registry().unwrap(),
-                flaredb_engine::index_cache::StarTreeIndexCache::new(0),
-                flaredb_engine::index_cache::InvertedIndexCache::new(0),
-                flaredb_engine::index_cache::BloomFilterCache::new(0),
+                crate::bitmap_registry::new_bitmap_registry(),
+                crate::upsert::new_temporary_pk_index_registry().unwrap(),
+                crate::index_cache::StarTreeIndexCache::new(0),
+                crate::index_cache::InvertedIndexCache::new(0),
+                crate::index_cache::BloomFilterCache::new(0),
             );
-            flaredb_engine::committed_recovery::recover_committed_tables(
+            crate::committed_recovery::recover_committed_tables(
                 dir.path(),
                 &restored,
-                flaredb_engine::committed_recovery::RecoveryTargets {
+                crate::committed_recovery::RecoveryTargets {
                     sink: &sink,
                     bitmap_registry: &targets.0,
                     pk_index_registry: &targets.1,
@@ -774,7 +662,7 @@ mod tests {
         let tx = Transaction::new(&table);
         tx.update_table_properties()
             .set(
-                flaredb_engine::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
+                crate::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
                 "not json".to_owned(),
             )
             .apply(tx)
@@ -796,11 +684,10 @@ mod tests {
             .unwrap();
         }
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let failures =
-            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-                .await
-                .unwrap()
-                .failures;
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "a");
         let unreadable = failures.iter().map(|f| f.table.clone()).collect();
@@ -903,7 +790,7 @@ mod tests {
         let tx = Transaction::new(&table);
         tx.update_table_properties()
             .set(
-                flaredb_engine::table_settings::PROP_UPSERT_CONFIG.to_owned(),
+                crate::table_settings::PROP_UPSERT_CONFIG.to_owned(),
                 r#"{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}"#.to_owned(),
             )
             .apply(tx)
@@ -913,11 +800,10 @@ mod tests {
             .unwrap();
 
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let failures =
-            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-                .await
-                .unwrap()
-                .failures;
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
 
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "capped");
@@ -971,11 +857,10 @@ mod tests {
             .unwrap();
         let sink = IcebergSink::with_catalog(Arc::new(memory), "flaredb");
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let failures =
-            flaredb_engine::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
-                .await
-                .unwrap()
-                .failures;
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "old");
         let message = format!("{:#}", failures[0].error);

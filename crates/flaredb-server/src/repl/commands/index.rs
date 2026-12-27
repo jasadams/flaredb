@@ -3,10 +3,12 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 
-use flaredb_engine::catalog::{Catalog, SegmentMetadata, TableMetadata};
+use flaredb_engine::catalog::Catalog;
+use flaredb_engine::engine::indexes::{self, StarTreeSet};
+use flaredb_engine::engine::indexes::{configured_index_hash, indexed_segments};
 use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::index_state::SidecarKind;
-use flaredb_engine::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use flaredb_engine::indexer::BackgroundIndexer;
 use flaredb_engine::star_tree::StarTreeConfig;
 pub async fn handle_index(
     catalog: &Arc<RwLock<Catalog>>,
@@ -69,77 +71,17 @@ pub async fn handle_index_set(
     let config: StarTreeConfig = serde_json::from_str(json_config)
         .with_context(|| format!("failed to parse star-tree config JSON: {json_config}"))?;
 
-    let (config_hash, existing_hash) = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-        let schema = Arc::clone(table.schema());
-        let existing = table.star_tree_config().cloned();
-        drop(cat);
-        (
-            config.config_hash(&schema)?,
-            existing.map(|c| c.config_hash(&schema)).transpose()?,
-        )
-    };
-
-    let is_unchanged = existing_hash.as_deref() == Some(config_hash.as_str());
-    if is_unchanged {
-        println!("Index config unchanged");
-        return Ok(());
-    }
-
-    let is_rebuild = existing_hash.is_some();
-
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.star_tree = Some(config.clone());
-    })
-    .await?;
-
-    let jobs: Vec<IndexJob> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .context("table disappeared after setting config")?;
-
-        let collected: Vec<IndexJob> = table_meta
-            .segments()
-            .iter()
-            .filter_map(|seg| {
-                if !is_rebuild
-                    && seg.indexes.config_hash(SidecarKind::StarTree) == Some(config_hash.as_str())
-                {
-                    return None;
-                }
-
-                Some(IndexJob {
-                    table_name: table_name.to_owned(),
-                    segment_id: seg.id.clone(),
-                    action: IndexAction::StarTree {
-                        config: config.clone(),
-                        config_hash: config_hash.clone(),
-                    },
-                })
-            })
-            .collect();
-        drop(cat);
-        collected
-    };
-
-    let job_count = jobs.len();
-    indexer.submit(jobs);
-
-    if is_rebuild {
-        println!("Index config updated for '{table_name}'. Rebuilding all {job_count} segments.");
-    } else {
-        println!(
+    match indexes::set_star_tree(catalog, sink, table_name, config, indexer).await? {
+        StarTreeSet::Unchanged => println!("Index config unchanged"),
+        StarTreeSet::Rebuilt { segments } => {
+            println!(
+                "Index config updated for '{table_name}'. Rebuilding all {segments} segments."
+            );
+        }
+        StarTreeSet::Built { segments } => println!(
             "Index config saved for '{table_name}'. \
-             Background indexing started for {job_count} segments."
-        );
+             Background indexing started for {segments} segments."
+        ),
     }
 
     Ok(())
@@ -152,81 +94,11 @@ async fn handle_index_drop(
     table_name: &str,
     indexer: &BackgroundIndexer,
 ) -> Result<()> {
-    let indexed_segment_ids = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        let table_meta = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        if table_meta.star_tree_config().is_none() {
-            anyhow::bail!("no star-tree index configured for '{table_name}'");
-        }
-
-        let ids = table_meta
-            .segments()
-            .iter()
-            .filter(|seg| seg.indexes.star_tree.is_some())
-            .map(|seg| seg.id.clone())
-            .collect::<Vec<String>>();
-        drop(cat);
-        ids
-    };
-
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.star_tree = None;
-    })
-    .await?;
-
-    let jobs: Vec<IndexJob> = indexed_segment_ids
-        .into_iter()
-        .map(|seg_id| IndexJob {
-            table_name: table_name.to_owned(),
-            segment_id: seg_id,
-            action: IndexAction::DeleteStarTree,
-        })
-        .collect();
-
-    let job_count = jobs.len();
-    indexer.submit(jobs);
+    let job_count = indexes::drop_star_tree(catalog, sink, table_name, indexer).await?;
 
     println!("Index dropped for '{table_name}'. Cleaning up {job_count} star-tree files.");
 
     Ok(())
-}
-
-/// The config hash a segment's index of `kind` must record to be the table's
-/// configured one, or `None` when the table has no such index.
-pub(super) fn configured_index_hash(
-    table: &TableMetadata,
-    kind: SidecarKind,
-) -> Result<Option<String>> {
-    Ok(match kind {
-        SidecarKind::StarTree => table
-            .star_tree_config()
-            .map(|config| config.config_hash(table.schema()))
-            .transpose()?,
-        SidecarKind::Inverted => table
-            .inverted_index_columns()
-            .map(flaredb_engine::catalog::compute_inverted_index_hash),
-        SidecarKind::Range => table
-            .range_index_columns()
-            .map(flaredb_engine::catalog::compute_range_index_hash),
-    })
-}
-
-/// How many of `segments` have the index of `kind` built from `config_hash`.
-pub(super) fn indexed_segments(
-    segments: &[SegmentMetadata],
-    kind: SidecarKind,
-    config_hash: &str,
-) -> usize {
-    segments
-        .iter()
-        .filter(|segment| segment.indexes.config_hash(kind) == Some(config_hash))
-        .count()
 }
 
 fn handle_index_status(

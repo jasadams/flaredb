@@ -10,26 +10,24 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultLocationGenerator, LocationGenerator,
 };
 
-use flaredb_engine::bitmap_registry::{BitmapRegistry, table_validity};
 use flaredb_engine::catalog::{Catalog, SegmentMetadata, TableMetadata};
+use flaredb_engine::engine::indexes::{configured_index_hash, indexed_segments};
+use flaredb_engine::engine::tables::{Rows, published_contents, saved_data_bytes};
 use flaredb_engine::health::{is_table_entry, unavailable_tables};
 use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::index_state::SidecarKind;
-use flaredb_engine::ingestion::live_table::{LiveTableRegistry, get_live_table};
 use flaredb_engine::inverted_index::is_indexable_type;
 use flaredb_engine::star_tree::config::AggregationFunction;
-use flaredb_engine::table_snapshot::{MutableSegmentView, RowCounts};
 use flaredb_engine::upsert::UpsertMode;
 
-use super::index::{configured_index_hash, indexed_segments};
-use crate::repl::ReplState;
-use crate::table_source::WAITING_FOR_TOPIC;
+use flaredb_engine::engine::EngineState;
+use flaredb_engine::ingestion::source::WAITING_FOR_TOPIC;
 
 pub async fn handle_describe(
     table_name: &str,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &ReplState,
+    repl_state: &EngineState,
 ) -> Result<()> {
     for line in describe_lines(table_name, data_dir, catalog, repl_state).await? {
         println!("{line}");
@@ -44,53 +42,12 @@ struct Contents {
     rows: Option<Rows>,
 }
 
-pub(super) struct Rows {
-    pub counts: RowCounts,
-    /// Rows stored in memory, not yet saved, and the bytes they hold.
-    pub in_memory: usize,
-    pub in_memory_bytes: u64,
-}
-
-/// A table's saved segments and rows at one moment, for `.tables` and
-/// `.describe`. A table with a live provider is read from one published
-/// snapshot, so a seal cannot show its rows twice or not at all. Any other table
-/// is changed only by commands typed at this prompt: its segments are the
-/// catalog's (`catalog_segments`).
-pub(super) fn published_contents(
-    table_name: &str,
-    catalog_segments: Vec<SegmentMetadata>,
-    providers: &LiveTableRegistry,
-    bitmaps: &BitmapRegistry,
-) -> Result<(Vec<SegmentMetadata>, Rows)> {
-    if let Some(provider) = get_live_table(providers, table_name) {
-        let snapshot = provider.snapshot()?;
-        let mutable = snapshot.mutable();
-        let rows = Rows {
-            counts: snapshot.row_counts()?,
-            in_memory: mutable.iter().map(MutableSegmentView::visible_rows).sum(),
-            in_memory_bytes: mutable
-                .iter()
-                .filter(|view| view.visible_rows() > 0)
-                .map(|view| view.segment().estimated_bytes())
-                .sum(),
-        };
-        return Ok((snapshot.sealed_metadata().to_vec(), rows));
-    }
-    let validity = table_validity(bitmaps, table_name)?;
-    let rows = Rows {
-        counts: RowCounts::sealed(&catalog_segments, validity.as_ref())?,
-        in_memory: 0,
-        in_memory_bytes: 0,
-    };
-    Ok((catalog_segments, rows))
-}
-
 /// The lines `.describe` prints.
 pub async fn describe_lines(
     table_name: &str,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &ReplState,
+    repl_state: &EngineState,
 ) -> Result<Vec<String>> {
     let cause = unavailable_tables(&repl_state.recovery)?.remove(table_name);
     let table = catalog
@@ -182,11 +139,6 @@ async fn size_lines(
         ));
     }
     Ok(())
-}
-
-/// The size of a table's saved Parquet data files, as recorded per segment.
-pub(super) fn saved_data_bytes(segments: &[SegmentMetadata]) -> u64 {
-    segments.iter().map(|segment| segment.size_bytes).sum()
 }
 
 /// The index files the table's segments record for its configured indexes.
@@ -466,7 +418,7 @@ fn ingestion_lines(
     table_name: &str,
     table: &TableMetadata,
     unavailable: bool,
-    repl_state: &ReplState,
+    repl_state: &EngineState,
 ) -> Result<()> {
     let Some(config) = table.ingestion_config() else {
         return Ok(());
@@ -544,7 +496,7 @@ mod tests {
         _directory: tempfile::TempDir,
         data_dir: PathBuf,
         catalog: Arc<RwLock<Catalog>>,
-        state: ReplState,
+        state: EngineState,
         ctx: SessionContext,
     }
 

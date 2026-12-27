@@ -3,8 +3,7 @@ use clap::Parser;
 use std::fmt;
 use std::path::PathBuf;
 
-/// How often an ingestion source asks the brokers about its topic.
-pub const DEFAULT_INGESTION_METADATA_REFRESH_SECS: u64 = 10;
+pub use flaredb_engine::engine::DEFAULT_INGESTION_METADATA_REFRESH_SECS;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -295,7 +294,7 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<MemoryBudg
             source: "--memory-limit / FLAREDB_MEMORY_LIMIT",
         });
     }
-    let detected = crate::system_memory::detect()?;
+    let detected = flaredb_engine::system_memory::detect()?;
     // 75%, in integer math.
     Ok(MemoryBudget {
         bytes: detected.bytes - detected.bytes / 4,

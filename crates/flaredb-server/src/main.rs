@@ -1,11 +1,9 @@
 mod cli;
+#[cfg(test)]
+mod config_file_tests;
 mod flight_sql;
 mod http_api;
-mod recovery;
 mod repl;
-mod system_memory;
-mod table_config_loader;
-mod table_source;
 #[cfg(test)]
 mod test_support;
 
@@ -19,8 +17,12 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::prelude::*;
 use flaredb_engine::catalog::Catalog;
+use flaredb_engine::engine::recovery::{self, recover_indexes, recover_ingestions};
+use flaredb_engine::engine::startup::{
+    mark_all_ready, record_startup_error, run_background_recovery, shutdown_state,
+};
+use flaredb_engine::engine::{EngineState, IndexCaches, StorageWiring, spawn_task_monitor};
 use flaredb_engine::health::{HealthRegistry, TaskHealthRegistry};
 use flaredb_engine::schema_provider::OlapSchema;
 use tokio::net::TcpListener;
@@ -29,8 +31,7 @@ use cli::{
     Cli, footer_cache_bytes, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
     resolve_upsert_key_memory,
 };
-use recovery::{recover_indexes, recover_ingestions};
-use repl::{ReplState, repl_loop, spawn_task_monitor};
+use repl::repl_loop;
 
 // FLA-262: glibc's per-thread arenas keep freed memory, so ingest memory climbs.
 #[cfg(target_os = "linux")]
@@ -194,18 +195,18 @@ async fn main() -> Result<()> {
         "Star-tree index LRU cache configured"
     );
 
-    let mut repl_state = ReplState::new(
+    let mut repl_state = EngineState::new(
         &catalog_arc,
         &data_dir,
         Arc::clone(&health_registry),
         Arc::clone(&task_health),
-        crate::repl::StorageWiring {
+        StorageWiring {
             object_store_config: object_store_config.clone(),
             iceberg_sink: Arc::clone(&iceberg_sink),
             upsert_key_store: Arc::clone(&upsert_key_store),
             memory_pool: Arc::clone(&memory_pool) as Arc<dyn MemoryPool>,
         },
-        crate::repl::IndexCaches {
+        IndexCaches {
             // A live table's segment handles serve both its scans and its
             // index-answered queries.
             star_tree: Arc::clone(&index_cache),
@@ -254,7 +255,7 @@ async fn main() -> Result<()> {
     // durable and therefore never happened.
     flaredb_engine::storage_drop::delete_legacy_retirement_dirs(&data_dir)?;
 
-    // Phase 2a: share the foreign-Iceberg star-tree registry from ReplState with
+    // Phase 2a: share the foreign-Iceberg star-tree registry from EngineState with
     // the optimizer (SEAM 1) and the segment source (SEAM 2). Configure the
     // separate index store (FlareDB's own bucket — NEVER the user's data bucket)
     // when S3 is available, so `CREATE STARTREE INDEX` can write artifacts.
@@ -393,7 +394,7 @@ async fn main() -> Result<()> {
             Duration::from_secs(cli.query_timeout_secs),
         )
         .await?;
-        shutdown_repl_state(&mut repl_state).await;
+        shutdown_state(&mut repl_state).await;
     } else if http_listener.is_some() || flight_listener.is_some() {
         println!("FlareDB server mode");
         println!("Data directory: {}", data_dir.display());
@@ -440,7 +441,7 @@ async fn main() -> Result<()> {
 
         // Serve-during-recovery (FLA-121): the listener is already bound above.
         // Run recovery in a background task that OWNS `repl_state` — this both
-        // satisfies the `&mut ReplState` requirement and keeps `repl_state`
+        // satisfies the `&mut EngineState` requirement and keeps `repl_state`
         // (and its spawned IngestionTasks) alive for the lifetime of the
         // process. The task marks each table `Ready` as its pipeline resumes
         // (`Failed` on a per-table error, without aborting the others), then
@@ -460,7 +461,7 @@ async fn main() -> Result<()> {
 
             shutdown.await;
             println!("Shutting down...");
-            shutdown_repl_state(&mut repl_state).await;
+            shutdown_state(&mut repl_state).await;
         });
 
         if let Err(e) = recovery_handle.await {
@@ -603,173 +604,9 @@ async fn build_iceberg_sink(
     Ok(Arc::new(sink))
 }
 
-/// Seed the recovery registry from the catalog (FLA-121).
-///
-/// A table whose PK index must be rebuilt on restart (has an `ingestion_config`
-/// AND an upsert config) is gated `Recovering`; every other table is seeded
-/// `Ready` so it serves immediately.
-fn seed_recovery_registry(
-    registry: &flaredb_engine::health::RecoveryRegistry,
-    catalog: &Arc<RwLock<Catalog>>,
-) -> Result<()> {
-    // Snapshot table→status under the catalog read lock, then release it before
-    // writing the registry (avoids holding two locks at once).
-    let statuses: Vec<(String, flaredb_engine::health::RecoveryStatus)> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.list_tables()
-            .into_iter()
-            .filter_map(|name| {
-                let table = cat.get_table(name)?;
-                let needs_recovery =
-                    table.running_ingestion_config().is_some() && table.upsert_config().is_some();
-                let status = if needs_recovery {
-                    flaredb_engine::health::RecoveryStatus::Recovering
-                } else {
-                    flaredb_engine::health::RecoveryStatus::Ready
-                };
-                Some((name.to_owned(), status))
-            })
-            .collect()
-    };
-    for (name, status) in statuses {
-        flaredb_engine::health::mark(registry, &name, status)
-            .context("failed to seed recovery registry")?;
-    }
-    Ok(())
-}
-
-/// Mark every table currently in the catalog `Ready` (used by the REPL branch,
-/// which is never gated).
-fn mark_all_ready(
-    registry: &flaredb_engine::health::RecoveryRegistry,
-    catalog: &Arc<RwLock<Catalog>>,
-) {
-    let names: Vec<String> = {
-        let Ok(cat) = catalog.read() else {
-            eprintln!("BUG: catalog lock poisoned while marking tables ready");
-            return;
-        };
-        cat.list_tables().into_iter().map(str::to_owned).collect()
-    };
-    for name in names {
-        // A table whose committed state could not be rebuilt stays refused.
-        if flaredb_engine::health::status_nonblocking(registry, &name)
-            == Some(flaredb_engine::health::RecoveryStatus::Unavailable)
-        {
-            continue;
-        }
-        if let Err(e) = flaredb_engine::health::mark(
-            registry,
-            &name,
-            flaredb_engine::health::RecoveryStatus::Ready,
-        ) {
-            eprintln!("Warning: failed to mark '{name}' ready: {e}");
-        }
-    }
-}
-
-fn record_startup_error(registry: &TaskHealthRegistry, name: &str, error: &anyhow::Error) {
-    eprintln!("{name} error (continuing): {error:#}");
-    match registry.write() {
-        Ok(mut health) => {
-            health.insert(
-                name.to_owned(),
-                flaredb_engine::health::BackgroundTaskHealth {
-                    name: name.to_owned(),
-                    status: "error".to_owned(),
-                    error: Some(format!("{error:#}")),
-                },
-            );
-        }
-        Err(poisoned) => eprintln!("failed to record startup error: {poisoned}"),
-    }
-}
-
-fn seed_unstarted_tables(
-    registry: &flaredb_engine::health::RecoveryRegistry,
-    catalog: &Arc<RwLock<Catalog>>,
-) -> Result<()> {
-    let pending = {
-        let catalog = catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-        catalog
-            .list_tables()
-            .into_iter()
-            .map(|name| {
-                let table = catalog
-                    .get_table(name)
-                    .context("listed table disappeared")?;
-                let status = if table.running_ingestion_config().is_some() {
-                    flaredb_engine::health::RecoveryStatus::Failed
-                } else {
-                    flaredb_engine::health::RecoveryStatus::Ready
-                };
-                Ok((name.to_owned(), status))
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-    for (name, status) in pending {
-        // Preserve explicit successful and failed source-start statuses.
-        flaredb_engine::health::mark_if_absent(registry, &name, status)?;
-    }
-    Ok(())
-}
-
-/// Run startup recovery in the background, flipping each table to `Ready` as its
-/// ingestion pipeline resumes (`Failed` on a per-table error). A single table's
-/// failure never aborts the others or process startup (FLA-121).
-fn run_background_recovery(
-    ctx: &SessionContext,
-    data_dir: &std::path::Path,
-    catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
-    recovery_registry: &flaredb_engine::health::RecoveryRegistry,
-) {
-    if let Err(e) = recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state) {
-        record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
-    }
-    if let Err(e) = seed_unstarted_tables(recovery_registry, catalog) {
-        record_startup_error(&repl_state.task_health, "recovery-status", &e);
-    }
-
-    if let Err(e) = recover_indexes(catalog, data_dir, repl_state) {
-        eprintln!("Index recovery error (continuing): {e:#}");
-    }
-}
-
-/// Orderly shutdown of ingestion tasks and background workers owned by
-/// `repl_state`.
-async fn shutdown_repl_state(repl_state: &mut ReplState) {
-    for ingestion in repl_state.active_ingestions.values() {
-        ingestion.source.request_shutdown();
-    }
-    for (table_name, mut ingestion) in repl_state.active_ingestions.drain() {
-        if let Err(e) = ingestion.stop().await {
-            eprintln!("Warning: failed to flush ingestion for {table_name}: {e:#}");
-        }
-    }
-    if let Some(runtime) = &repl_state.ingestion_runtime
-        && let Err(error) = runtime.shutdown().await
-    {
-        eprintln!("Warning: ingestion runtime shutdown failed: {error:#}");
-    }
-    match repl_state.mutable_segments_registry.write() {
-        Ok(mut registry) => registry.clear(),
-        Err(e) => eprintln!("Warning: mutable segments registry lock poisoned on shutdown: {e}"),
-    }
-
-    repl_state.indexer.shutdown().await;
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        Cli, Parser as _, Result, build_iceberg_sink, build_object_store_config,
-        record_startup_error, seed_unstarted_tables,
-    };
+    use super::{Cli, Parser as _, Result, build_iceberg_sink, build_object_store_config};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Arc, RwLock};
@@ -782,6 +619,12 @@ mod tests {
     use tempfile::TempDir;
 
     use flaredb_engine::catalog::Catalog;
+    use flaredb_engine::engine::config_files::sync_index_config_from_file;
+    use flaredb_engine::engine::recovery::{
+        TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs, recover_indexes,
+    };
+    use flaredb_engine::engine::startup::{record_startup_error, seed_unstarted_tables};
+    use flaredb_engine::engine::{EngineState, IndexCaches, StorageWiring};
     use flaredb_engine::indexer::BackgroundIndexer;
     use flaredb_engine::schema_provider::OlapSchema;
     use flaredb_engine::star_tree::StarTreeConfig;
@@ -789,13 +632,8 @@ mod tests {
     use flaredb_engine::star_tree::planner::StarTreePlanner;
     use flaredb_engine::table_config::TableConfig;
 
-    use crate::recovery::{
-        TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs, recover_indexes,
-    };
-    use crate::repl::ReplState;
     use crate::repl::commands::index::handle_index_set;
     use crate::repl::commands::load::handle_load;
-    use crate::table_config_loader::sync_index_config_from_file;
 
     fn write_csv(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
         let path = dir.join(name);
@@ -823,7 +661,7 @@ mod tests {
         panic!("server at {addr} did not become ready within the readiness window");
     }
 
-    pub async fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
+    pub async fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> EngineState {
         let data_dir_buf = data_dir.to_path_buf();
         let sink = flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
             data_dir, None, "flaredb", None,
@@ -833,18 +671,18 @@ mod tests {
         let key_store = flaredb_engine::upsert::key_store::UpsertKeyStore::open_temporary(16 << 20)
             .expect("open a temporary upsert key store");
         let memory_pool = Arc::clone(key_store.pool());
-        let mut state = ReplState::new(
+        let mut state = EngineState::new(
             catalog,
             &data_dir_buf,
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
-            crate::repl::StorageWiring {
+            StorageWiring {
                 object_store_config: None, // no S3 config in tests
                 iceberg_sink: Arc::new(sink),
                 upsert_key_store: key_store,
                 memory_pool,
             },
-            crate::repl::IndexCaches {
+            IndexCaches {
                 // No query here is answered from a star-tree.
                 star_tree: Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(0)),
                 inverted: Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
@@ -865,7 +703,7 @@ mod tests {
     }
 
     async fn command(
-        state: &mut ReplState,
+        state: &mut EngineState,
         catalog: &Arc<RwLock<Catalog>>,
         data_dir: &Path,
         input: &str,
@@ -883,7 +721,7 @@ mod tests {
 
     /// Every `(id, v)` row a query of `table` returns, in order.
     async fn id_values(
-        state: &ReplState,
+        state: &EngineState,
         catalog: &Arc<RwLock<Catalog>>,
         data_dir: &Path,
         table: &str,
@@ -963,9 +801,11 @@ mod tests {
 
         let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         let state = test_repl_state(&catalog, &data_dir).await;
-        crate::recovery::prepare_committed_state(None, None, &data_dir, &catalog, &state)
-            .await
-            .expect("restart");
+        flaredb_engine::engine::recovery::prepare_committed_state(
+            None, None, &data_dir, &catalog, &state,
+        )
+        .await
+        .expect("restart");
         assert_eq!(id_values(&state, &catalog, &data_dir, "t").await, expected);
     }
 
@@ -989,7 +829,7 @@ mod tests {
         let second = write_csv(tmp.path(), "c.csv", "id,v\n1,11\n");
         let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         let mut state = test_repl_state(&catalog, &data_dir).await;
-        crate::table_config_loader::load_table_configs(
+        flaredb_engine::engine::config_files::load_table_configs(
             &configs,
             &catalog,
             None,
@@ -1156,7 +996,7 @@ mod tests {
                 .expect("command")
             };
         }
-        let waiting = |state: &ReplState| state.indexer.pending_for_table("t");
+        let waiting = |state: &EngineState| state.indexer.pending_for_table("t");
         // A job the indexer is running is out of the queue until it is put back.
         macro_rules! eventually {
             ($condition:expr) => {
@@ -1206,7 +1046,7 @@ mod tests {
     const NAMED: &str = r#".create t '[{"name":"id","type":"Int64","nullable":true},{"name":"name","type":"Utf8","nullable":true}]'"#;
 
     async fn run(
-        state: &mut ReplState,
+        state: &mut EngineState,
         catalog: &Arc<RwLock<Catalog>>,
         data_dir: &Path,
         command: &str,
@@ -1342,7 +1182,7 @@ mod tests {
         std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
         assert_eq!(state.indexer.pending_for_table("t"), 0);
 
-        crate::repl::rebuild_table_from_iceberg(&catalog, &data_dir, &state, "t")
+        flaredb_engine::engine::rebuild_table_from_iceberg(&catalog, &data_dir, &state, "t")
             .await
             .expect("rebuild");
 
