@@ -20,7 +20,7 @@ COPY --from=planner /usr/src/flaredb/recipe.json recipe.json
 COPY vendor/ vendor/
 COPY .cargo/ .cargo/
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo chef cook --locked --release --bin rust-olap --recipe-path recipe.json \
-    && cargo clean --release --package flaredb-engine --package flaredb-server
+    && cargo clean --release --package flaredb-engine --package flaredb-kafka --package flaredb-server
 
 COPY . .
 # Restore exact manifests, lockfile and sources after cooking the dummy package.

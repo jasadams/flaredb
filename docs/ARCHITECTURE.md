@@ -18,19 +18,25 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 
 ## 2. Binary and crates
 
-A Cargo workspace of two crates. Paths `src/…` and `tests/…` below are in
-`crates/flaredb-engine/` unless they name `crates/flaredb-server/`.
+A Cargo workspace of three crates. Paths `src/…` and `tests/…` below are in
+`crates/flaredb-engine/` unless they name another crate. Dependencies go one way: the Kafka
+crate on the engine, the server on both.
 
 - `crates/flaredb-engine`, library `flaredb_engine`: storage, indexes, the table provider, the
-  optimizer rule, ingestion and the assembled database (`src/engine/`). `engine::Engine` is the
-  supported interface for a program that embeds it (`README.md` there lists the `[patch]` entries
+  optimizer rule, the streaming write path and the assembled database (`src/engine/`).
+  `engine::Engine` is the supported interface for a program that embeds it (`README.md` there lists the `[patch]` entries
   such a workspace must copy). `Engine::open` builds the memory pool, caches, upsert key store,
   Iceberg sink and session, and rebuilds every table from Iceberg; `resume` restarts ingestion and
   index builds; `shutdown` saves what is in memory. It has no HTTP, gRPC or prompt dependency.
-  Progress and warnings go to a notice receiver (`src/engine/notice.rs`).
+  Progress and warnings go to a notice receiver (`src/engine/notice.rs`). It has no Kafka
+  dependency, which CI checks.
+- `crates/flaredb-kafka`, library `flaredb_kafka`: everything that uses librdkafka (consumers,
+  topic metadata, partition assignment, read-ahead, reconnects, offsets) and the decoding of
+  JSON messages into Arrow batches. It is the engine's stream connector (section 7).
 - `crates/flaredb-server`, binary `rust-olap`: `src/main.rs` and `src/cli.rs` turn flags (data
   dir, `--http`, `--flight`, memory and cache sizes, S3, `--iceberg-warehouse`,
-  `--iceberg-sink-*`) into `EngineOptions`; `src/listeners.rs` binds and serves HTTP and Flight;
+  `--iceberg-sink-*`) into `EngineOptions`, with a `flaredb_kafka` connector as its stream
+  connector; `src/listeners.rs` binds and serves HTTP and Flight;
   `src/repl/` is the interactive prompt (dot-commands such as `.table`, `.load`, `.index`,
   `.ingest`, plus SQL), which works on the engine's parts. HTTP, Flight SQL and the prompt are the
   Cargo features `http`, `flight` and `repl`, all on by default.
@@ -246,9 +252,10 @@ All of it is counted in the shared memory pool under the consumer `star-tree-bui
 nothing is set aside. A seal, a `.load` and the background rebuild are never refused (the segment
 is already committed to Iceberg): a full pool is over-committed and queries spill or fail until it
 fits. That over-commit is at most the number of builds running at once times
-the peak of one, and at most three run: one seal (the node has one persistence lane,
-`src/ingestion/task.rs`), one background rebuild, and one `.load` (only the REPL issues it, and
-it runs one command at a time). The pool's peak for one build is 21 MB for a 262,145-row segment
+the peak of one. The server runs at most three at once: one streaming seal (Kafka has one
+processing lane for the node, `crates/flaredb-kafka/src/task.rs`), one background rebuild, and one
+`.load` (only the REPL issues it, and it runs one command at a time). A program that writes its own
+rows adds one for each table it is saving at once. The pool's peak for one build is 21 MB for a 262,145-row segment
 with 4.8 million tree rows, equal to the live heap it adds; process memory rose by about 50 MB,
 the difference being freed pages the allocator keeps. A 1,000,000-row `.load` adds about 140 MB of
 process memory. Not counted
@@ -267,18 +274,45 @@ files are removed. The segment is then published without the star-tree and retri
 
 ## 7. Ingestion
 
-- **Source.** One `IngestionTask` per table (`src/ingestion/task.rs`) consumes Kafka through
-  `rdkafka` `StreamConsumer`s, via a shared `IngestionRuntime` that dispatches partitions.
-  The format is JSON (`MessageFormat::Json`, `src/ingestion/deserialize.rs`); column
-  transforms are in `src/ingestion/transform.rs`. No offset is stored apart from the data:
-  each seal's Iceberg commit carries the Kafka offsets of its segment (the watermark), and
+- **Write interface** (`src/write/`). Rows are streamed into a table one way.
+  `Engine::open_writer(table, source, limits)` gives a `TableWriter`, one source writing one
+  table; `open_partitions` gives a `PartitionWriter` for each partition.
+  - `write(batch, offset)` takes an Arrow `RecordBatch` of the table's columns (without those its
+    transforms derive, `src/ingestion/transform.rs`) and the source position of its last row. The
+    batch is added whole or not at all, and queries see it when the call returns. Positions must
+    increase (`OffsetNotIncreasing`).
+  - It is saved once a segment holding it is committed to Iceberg. That commit carries the
+    position (the watermark), and `saved_offset` then reports it, also after a restart: a source
+    resends everything after it. A save that fails leaves the position where it was and closes the
+    writer to further rows.
+  - Back-pressure: a partition has one segment taking rows, and `write` waits while that segment
+    is saved. `try_ready` never waits, for a caller serving many partitions from one task.
+  - A save that has started runs to its end in its own task, so dropping the call that waited for
+    it cannot leave rows committed and not published. `flush` saves everything; `close`,
+    `.stop` and `Engine::shutdown` refuse new rows, then save.
+  - Delivery is at-least-once.
+- **Stream connectors** (`src/write/stream.rs`). The engine holds no stream client. A
+  `StreamConnector` in `EngineOptions` starts a stream for each table with ingestion settings,
+  hands it the table's writer, and saves and closes that writer itself. Without a connector such
+  a table opens and answers queries, `/health` says why nothing arrives, and `.ingest` is refused.
+- **Kafka** (`crates/flaredb-kafka`). `KafkaConnector` (`src/connector.rs`) runs one
+  `IngestionRuntime` for the node, which consumes through `rdkafka` `StreamConsumer`s and
+  dispatches partitions to the writers (`src/task.rs`). The format is JSON
+  (`MessageFormat::Json`, `src/deserialize.rs`). No offset is stored apart from the data:
   ingestion resumes one past the offset each partition last committed (`resume_ingestion`,
-  `start_ingestion_pipeline` in `src/engine/recovery.rs`). `--load-tables` and `.table` create tables
-  from a config file that carries schema, ingestion and indexes; the table, with every setting,
-  is created in Iceberg at once (section 8).
+  `start_ingestion_pipeline` in the engine's `src/engine/recovery.rs`). `--load-tables` and `.table`
+  create tables from a config file that carries schema, ingestion and indexes; the table, with every
+  setting, is created in Iceberg at once (section 8).
+- **A topic whose offsets go back.** A topic deleted and created again, or one that lost records,
+  can hand out offsets the table has already taken. When a partition returns one, the table saves
+  what it had accepted, stops streaming and reports `offset_went_back` in `/health`, `.status`,
+  `.describe` and the log; dropping and creating the table streams the topic as it is then. This is
+  seen only when such an offset arrives: a recreated topic that already holds more than the last
+  offset taken from it, whether that happened while the server was running or stopped, is read on
+  from there and is not detected.
 - **Read-ahead.** Each partition holds one fixed Kafka read-ahead: `--kafka-read-ahead`
   (default 4 MiB, env `FLAREDB_KAFKA_READ_AHEAD`), or the table's `kafkaReadAheadBytes`
-  setting when it has one. `KafkaReadAhead` (`src/ingestion/read_ahead.rs`) is the one place
+  setting when it has one. `KafkaReadAhead` (`crates/flaredb-kafka/src/read_ahead.rs`) is the one place
   that maps it onto librdkafka (`queued.max.messages.kbytes` at the setting's value,
   `queued.min.messages` at the setting divided by the ~590 B FLA-200 record,
   `fetch.max.bytes`/`fetch.message.max.bytes`/`message.max.bytes` at a quarter of it,
@@ -309,7 +343,7 @@ files are removed. The segment is then published without the star-tree and retri
   follows `--kafka-read-ahead` on the next process start. A table's ingestion settings are
   Iceberg table properties (section 8), so the override outlives a restart.
 - **Topics that are not there yet.** A table is created and queryable whether or not its
-  topic exists. Each table has a `LiveSource` (`src/ingestion/source.rs`) whose watcher asks the
+  topic exists. Each table has a `LiveSource` (`crates/flaredb-kafka/src/source.rs`) whose watcher asks the
   brokers for the topic's partition count every `--ingestion-metadata-refresh-secs`
   (default 10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer
   refreshes its metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
@@ -323,7 +357,8 @@ files are removed. The segment is then published without the star-tree and retri
 - **Seal.** When a segment reaches `max_rows_per_segment` (default 500,000), a duration or
   `max_segment_bytes` (default 128 MiB, overridable per table and through
   `FLAREDB_MAX_SEGMENT_BYTES`; an invalid environment value fails startup),
-  `seal_segment` (`src/ingestion/flush.rs`) seals it. It is the only seal:
+  `seal_segment` (`src/ingestion/flush.rs`) seals it, called by the writer (`src/write/save.rs`).
+  It is the only seal:
   one Iceberg commit through the writer's sink (the file catalog by default, the REST
   catalog when `--iceberg-sink-uri` is set), after which `parquet_location` holds the
   Iceberg data-file URL, and the star-tree, inverted and range sidecars are built from the
@@ -332,7 +367,7 @@ files are removed. The segment is then published without the star-tree and retri
   `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
   already committed and returns its data file without a second commit. The seal result is
   then recorded in the in-memory catalog and the primary-key index and validity are updated
-  (`finalize_committed_segment` in `task.rs`). In an upsert table the same commit marks the rows
+  (`finalize_committed_segment` in `src/write/save.rs`). In an upsert table the same commit marks the rows
   it replaces as deleted (section 9). A commit that fails is retried and then stops the
   table's ingestion, and nothing is published; an index that cannot be built does neither
   (section 6).
@@ -682,7 +717,7 @@ The read replica was removed in Phase 2 (FLA-225) and is to be restored after Ph
   (`scripts/iceberg-interop/setup-venv.sh`), and fails rather than skips when either is
   missing. Only tests that need a real external service are `#[ignore]`d: a foreign REST
   catalog with MinIO (`iceberg_attach_e2e`, `iceberg_startree_e2e`), real MinIO
-  (`s3_upsert_concurrent_e2e`), two Kafka tests that move a lot of data (`tests/integration/kafka_ingest_e2e.rs`), and one case blocked upstream
+  (`s3_upsert_concurrent_e2e`), two Kafka tests that move a lot of data (`crates/flaredb-kafka/tests/integration/kafka_ingest_e2e.rs`), and one case blocked upstream
   (`startree_refuses_deletion_vector_table`).
 - `tests/integration/query_path_e2e.rs` (index use), `tests/integration/plan_baseline.rs` and `tests/integration/snapshots/`
   (plan snapshots, `cargo insta test --unreferenced=reject`).

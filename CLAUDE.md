@@ -89,8 +89,9 @@ Read `docs/CODING_STANDARDS.md` before writing any code. Key rules:
 - No fallback/degraded-mode code — fix root causes
 
 ## Project structure
-- `crates/flaredb-engine/` — the engine library (`flaredb_engine`): catalog, table providers, star-tree and other indexes, ingestion, upsert, Iceberg sink, and `src/engine/` (`Engine`, the interface an embedding program uses); `src/session.rs` builds the one query session; `docs/ARCHITECTURE.md` maps them
-- `crates/flaredb-server/` — the server binary (`rust-olap`): CLI flags, HTTP and Flight SQL listeners, and the interactive REPL (`src/repl/`), each of the three a Cargo feature. It depends on the engine; the engine never depends on it
+- `crates/flaredb-engine/` — the engine library (`flaredb_engine`): catalog, table providers, star-tree and other indexes, the streaming write path, upsert, Iceberg sink, and `src/engine/` (`Engine`, the interface an embedding program uses); `src/session.rs` builds the one query session; `docs/ARCHITECTURE.md` maps them
+- `crates/flaredb-kafka/` — Kafka ingestion (`flaredb_kafka`): everything that uses librdkafka. It depends on the engine; the engine never depends on it
+- `crates/flaredb-server/` — the server binary (`rust-olap`): CLI flags, HTTP and Flight SQL listeners, and the interactive REPL (`src/repl/`), each of the three a Cargo feature. It depends on the engine and the Kafka crate
 - `crates/*/tests/` — integration tests, one binary per crate; a test goes in the crate whose behaviour it tests. The query path tests and plan snapshots are in the engine's
 - `benchmarks/` — ClickBench scripts and the committed baselines; `deploy/` — container and cluster configs; `vendor/iceberg-rust/` — patched Iceberg copy
 - `data/` — sample data files for testing

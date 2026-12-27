@@ -12,7 +12,8 @@ cargo test -p flaredb-engine --test integration index_lifecycle_e2e::  # index l
 Every file under a crate's `tests/integration/` is a module of that crate's one `integration`
 test binary (`tests/integration/main.rs`), so pick a file with its module name as the test
 filter. Paths below are in `crates/flaredb-engine/` except `server_process_e2e.rs` and
-`s3_upsert_concurrent_e2e.rs`, which are in `crates/flaredb-server/`. A new
+`s3_upsert_concurrent_e2e.rs`, which are in `crates/flaredb-server/`, and `kafka_ingest_e2e.rs`,
+which is in `crates/flaredb-kafka/`. A new
 test file needs a `mod <name>;` line in `main.rs`.
 
 Test suites:

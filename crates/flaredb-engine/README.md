@@ -5,6 +5,11 @@ server or prompt. `engine::Engine` is the supported interface; see the crate
 documentation, and `tests/integration/embedding_e2e.rs` for a program that loads,
 indexes and queries a table.
 
+To stream rows in, open a writer with `Engine::open_writer` and write Arrow
+batches to its partitions (`flaredb_engine::write`;
+`tests/integration/write_interface_e2e.rs`). The engine depends on no Kafka
+client; `flaredb-kafka` adds Kafka ingestion.
+
 ## What an embedding workspace must copy
 
 Cargo applies `[patch]` only from the top workspace, so a workspace that depends
@@ -25,18 +30,6 @@ datafusion-physical-plan = { path = "flaredb/vendor/datafusion-physical-plan" }
 Without them the build fails: the engine uses items only the patched crates have.
 The entries must match the `[patch]` entries of this repository's root
 `Cargo.toml`; each vendored directory has a `PATCHES.md` saying what it changes.
-
-### librdkafka on systems without libcurl headers
-
-`rdkafka-sys` 4.10.0 includes `curl/curl.h` even with curl support off. Where
-those headers are missing (a Linux build image without `libcurl` development
-files), copy `.cargo/stub-includes` and this setting from `.cargo/config.toml`
-into the embedding workspace:
-
-```toml
-[env]
-C_INCLUDE_PATH = { value = ".cargo/stub-includes", relative = true }
-```
 
 ## Runtime
 

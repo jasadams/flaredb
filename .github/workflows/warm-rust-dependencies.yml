@@ -63,6 +63,15 @@ jobs:
         if: steps.rust-cache.outputs.cache-hit != 'true'
         run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
 
+      # Leaving a feature out changes the features some dependencies are built
+      # with, so PR validation's feature check needs those builds cached too.
+      - name: Warm the dependencies of the server's feature checks
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          for features in flight,repl http,repl http,flight; do
+            scripts/dev-build cargo check --locked -p flaredb-server --no-default-features --features "$features"
+          done
+
       - name: Warm default-profile test dependencies without running tests
         if: steps.rust-cache.outputs.cache-hit != 'true'
         run: scripts/dev-build cargo test --locked --no-run
