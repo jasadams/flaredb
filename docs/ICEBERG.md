@@ -3,10 +3,10 @@
 FlareDB can point at an external **Iceberg REST catalog** and `SELECT` from its
 tables through the same DataFusion session that serves native segment tables.
 Attaching a catalog is read-only: `ATTACH ICEBERG CATALOG` never writes to the
-attached catalog. (Separately, the Iceberg sink in `src/iceberg_sink.rs` writes
+attached catalog. (Separately, the Iceberg sink in `crates/flaredb-engine/src/iceberg_sink.rs` writes
 FlareDB's *own* sealed segments to an owned Iceberg table; see
 `docs/ARCHITECTURE.md`.) Star-tree indexes over attached tables are created with
-`CREATE STARTREE INDEX` (see `src/iceberg_startree/ddl.rs`). That statement is for attached
+`CREATE STARTREE INDEX` (see `crates/flaredb-engine/src/iceberg_startree/ddl.rs`). That statement is for attached
 tables only: FlareDB's own tables are read through their own segments and take
 `.index <table> set`.
 
@@ -74,12 +74,12 @@ setting, change the server's configuration.
 
 ## Running the hermetic integration test
 
-The end-to-end test (`tests/integration/iceberg_attach_e2e.rs`) brings up MinIO + an
+The end-to-end test (`crates/flaredb-engine/tests/integration/iceberg_attach_e2e.rs`) brings up MinIO + an
 `apache/iceberg-rest-fixture` container via `testcontainers`, seeds an
 unpartitioned table with iceberg-rust's own writer, then attaches and queries it.
 It is `#[ignore]`d so plain `cargo test` stays fast. `iceberg_attach_e2e`,
 `iceberg_startree_e2e` and the default-suite `iceberg_interop_e2e` share
-`tests/integration/common/iceberg_rest_stack.rs`, which starts a private stack (its own
+`crates/flaredb-engine/tests/integration/common/iceberg_rest_stack.rs`, which starts a private stack (its own
 network, container names and host ports) per test. They pull
 `apache/iceberg-rest-fixture:1.10.1` and `bitnamilegacy/minio:2025.5.24`: Docker
 Hub no longer serves the `minio/minio` and `minio/mc` repositories, and that tag
@@ -87,7 +87,7 @@ is the same MinIO release the old `minio/minio:RELEASE.2025-05-24T17-08-30Z`
 carried. The warehouse bucket is created by MinIO's `MINIO_DEFAULT_BUCKETS` at
 start-up instead of a separate `mc` container.
 
-The interoperability tests (`tests/integration/iceberg_interop_e2e.rs`) prove the other
+The interoperability tests (`crates/flaredb-engine/tests/integration/iceberg_interop_e2e.rs`) prove the other
 direction with an independent Iceberg implementation, PyIceberg, and run in the
 default suite; see `docs/TESTING.md` for their prerequisites.
 

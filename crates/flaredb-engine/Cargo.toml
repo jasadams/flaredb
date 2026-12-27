@@ -1,0 +1,61 @@
+[package]
+name = "flaredb-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# One integration-test binary: every file under tests/integration/ is a module.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+datafusion = { workspace = true }
+datafusion-physical-plan = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-datasource-parquet = { workspace = true }
+parquet = { workspace = true }
+futures = { workspace = true }
+glob = { workspace = true }
+imbl = { workspace = true }
+metrics = { workspace = true }
+rand = { workspace = true }
+rayon = { workspace = true }
+rdkafka = { workspace = true }
+roaring = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+typetag = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+uuid = { workspace = true }
+xxhash-rust = { workspace = true }
+lz4_flex = { workspace = true }
+bytes = { workspace = true }
+object_store = { workspace = true }
+url = { workspace = true }
+tempfile = { workspace = true }
+iceberg = { workspace = true }
+iceberg-catalog-rest = { workspace = true }
+iceberg-datafusion = { workspace = true }
+iceberg-storage-opendal = { workspace = true }
+fjall = { workspace = true }
+lsm-tree = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+crc32fast = { workspace = true }
+testcontainers = { workspace = true }
+insta = { workspace = true }
+
+[lints]
+workspace = true

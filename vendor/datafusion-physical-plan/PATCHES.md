@@ -26,4 +26,11 @@ Not patched, because no query entry point can reach them: the symmetric hash joi
 and `SET` has no effect at the entry points).
 
 Remove this directory and the `[patch.crates-io]` entry when upstream releases a
-fix. `tests/integration/join_cancel_e2e.rs` shows whether a release has it.
+fix. `crates/flaredb-engine/tests/integration/join_cancel_e2e.rs` shows whether a release has it.
+
+## A marker the engine refers to (FLA-275)
+
+`src/lib.rs` adds `pub const FLAREDB_PATCHED`. `[patch]` entries apply only from the
+top workspace, so a program that embeds the engine without this one would get the
+published crate, and wrong results with no error. `flaredb-engine` names the
+constant, so that build fails instead. Drop it together with the patch.

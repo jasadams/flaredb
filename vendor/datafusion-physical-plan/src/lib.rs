@@ -50,6 +50,10 @@ pub use crate::visitor::{ExecutionPlanVisitor, accept, visit_execution_plan};
 pub use crate::work_table::WorkTable;
 pub use spill::spill_manager::SpillManager;
 
+/// FlareDB: exists only in this patched copy, so that the engine does not
+/// compile against the published crate. See PATCHES.md.
+pub const FLAREDB_PATCHED: () = ();
+
 mod ordering;
 mod render_tree;
 mod topk;

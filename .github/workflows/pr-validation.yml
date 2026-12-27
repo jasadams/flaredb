@@ -62,6 +62,14 @@ jobs:
       - name: Lint production targets strictly
         run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
 
+      # The server's HTTP API, Flight SQL and prompt are Cargo features
+      # (FLA-275): it must build with each one left out.
+      - name: Check the server with each of http, flight and repl left out
+        run: |
+          for features in flight,repl http,repl http,flight; do
+            scripts/dev-build cargo check --locked -p flaredb-server --no-default-features --features "$features"
+          done
+
       # The snapshot check needs cargo-insta, which rejects .snap files no test
       # refers to any more (sequence naming means a dropped statement leaves
       # its snapshot behind). Pin the tool to the insta crate version so the
@@ -97,7 +105,7 @@ jobs:
       # same dependency graph before any test binary is compiled. `--no-quiet`
       # keeps per-test output so a failing case stays visible.
       - name: Run default-profile tests and reject unreferenced snapshots
-        run: scripts/dev-build cargo insta test --unreferenced=reject --no-quiet
+        run: scripts/dev-build cargo insta test --workspace --unreferenced=reject --no-quiet
 
       - name: Report disk usage after failure
         if: failure()

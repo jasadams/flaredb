@@ -1,15 +1,13 @@
-[package]
-name = "rust-olap"
+[workspace]
+# The engine library and the server that runs it (FLA-275).
+members = ["crates/flaredb-engine", "crates/flaredb-server"]
+resolver = "3"
+exclude = ["vendor"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-
-# One integration-test binary: every file under tests/integration/ is a module.
-autotests = false
-
-[[test]]
-name = "integration"
-path = "tests/integration/main.rs"
 
 # Keep local builds small and retain source locations in panic/backtrace output.
 [profile.dev]
@@ -30,7 +28,9 @@ opt-level = 1
 [profile.release]
 strip = true
 
-[dependencies]
+# Every dependency's version lives here; each crate names the ones it uses.
+[workspace.dependencies]
+flaredb-engine = { path = "crates/flaredb-engine" }
 anyhow = "1"
 arrow-flight = { version = "60.1", features = ["flight-sql"] }
 async-trait = "0.1"
@@ -99,10 +99,9 @@ lsm-tree = "=3.1.10"
 # FLA-262: jemalloc, the second approved FFI dependency, on Linux only. The
 # unprefixed feature makes the binary's `malloc` family jemalloc's, so C code
 # (librdkafka, libc) uses it too. Built with narenas:2 (.cargo/config.toml).
-[target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 
-[dev-dependencies]
+# Used by tests only.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 crc32fast = "1"
 tower = { version = "0.5", features = ["util"] }
@@ -112,11 +111,11 @@ expectrl = { version = "0.7", default-features = false }
 # own regex filters instead of a hand-rolled scanner (FLA-194 finding 4).
 insta = { version = "1.49.0", features = ["filters"] }
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 # Pedantic overrides — allow these specific patterns

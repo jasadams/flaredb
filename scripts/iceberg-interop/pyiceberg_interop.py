@@ -8,7 +8,7 @@ Three subcommands speak JSON on stdout:
 
   read              load a table through its REST catalog and print its Iceberg
                     schema, its Arrow schema and its rows in the canonical form
-                    tests/integration/iceberg_interop_e2e.rs compares.
+                    crates/flaredb-engine/tests/integration/iceberg_interop_e2e.rs compares.
   write             create the append-only streaming-interop table and append its
                     dataset in two snapshots.
   write-nested      create the `.load`-types table (decimal, binary, time,
@@ -70,7 +70,7 @@ from pyiceberg.types import (
 EPOCH_DATE = datetime.date(1970, 1, 1)
 
 # The Iceberg schema both engines must agree on for the streaming-ingest table.
-# It is the documented storage mapping (src/iceberg_schema.rs) of FlareDB's
+# It is the documented storage mapping (crates/flaredb-engine/src/iceberg_schema.rs) of FlareDB's
 # declared types: Int8/Int16/UInt8/UInt16 -> int, UInt32 -> long, UInt64 ->
 # decimal(20, 0), Date64 -> date, Utf8View -> string, List<Utf8> ->
 # list<string>, and second/millisecond timestamps -> timestamp (microseconds).

@@ -42,7 +42,7 @@ server for its entire lifetime. Do not stop an existing build to adopt this setu
 
 ## Test Commands
 - `scripts/dev-build cargo test --locked`
-- Query-heavy local tests: `scripts/dev-build cargo test --locked --profile fast-test --test integration <file>::<filter>` (light optimization, incremental; use `--release` for benchmarks)
+- Query-heavy local tests: `scripts/dev-build cargo test --locked --profile fast-test -p <crate> --test integration <file>::<filter>` (light optimization, incremental; use `--release` for benchmarks)
 - `scripts/dev-build cargo clippy --locked` (pedantic + nursery enabled, zero warnings required)
 - `cargo fmt --check`
 
@@ -75,15 +75,17 @@ compiler and one build folder. Do not add `+<version>` to cargo commands. Changi
 version is a reviewed change to that file; the pin does not establish compatibility with
 newer Rust.
 
-All integration tests are one binary (`tests/integration/main.rs`, every file a module),
-so linking DataFusion, Arrow and Iceberg happens once. Add a test file as a `mod` line in
-`main.rs`. Keep a test out of it only if it needs its own process.
+The repository is a workspace of `crates/flaredb-engine` and `crates/flaredb-server`. Each
+crate's integration tests are one binary (`crates/<crate>/tests/integration/main.rs`, every
+file a module), so linking DataFusion, Arrow and Iceberg happens once per crate. Add a test
+file as a `mod` line in that crate's `main.rs`; put it in the crate whose behaviour it tests.
+Name the crate to run one file: `cargo test -p flaredb-engine --test integration <file>::`. Keep a test out of it only if it needs its own process.
 
 Tests use the default profile and features. Strict clippy covers production
 library/binary targets; the separate test/example lint backlog remains FLA-140.
 The Iceberg end-to-end tests that use the writer's own file catalog (a local or
 in-memory `s3://` warehouse) run in the regular suite with no container runtime.
-The Iceberg interoperability tests (`tests/integration/iceberg_interop_e2e.rs`) also run in
+The Iceberg interoperability tests (`crates/flaredb-engine/tests/integration/iceberg_interop_e2e.rs`) also run in
 the regular suite, but they start their own REST catalog and MinIO containers and
 need the pinned PyIceberg venv (`scripts/iceberg-interop/setup-venv.sh`); CI
 installs it, and a missing interpreter, a wrong PyIceberg/pyarrow version or a
@@ -168,7 +170,7 @@ affected behavioral tests after cleanup instead of relying on a lint pass alone.
 
 ## Verification
 - Run `scripts/dev-build cargo test --locked` to verify all tests pass
-- For star-tree index changes: run with `RUST_LOG=rust_olap=debug` and verify query log shows correct path (star-tree index vs parquet scan)
+- For star-tree index changes: run with `RUST_LOG=flaredb_engine=debug` and verify query log shows correct path (star-tree index vs parquet scan)
 - Manual REPL testing: use the quit/restart pattern from docs/TESTING.md as sync barrier for background indexer
 
 ## Notes

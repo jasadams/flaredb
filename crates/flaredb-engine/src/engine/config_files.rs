@@ -1,0 +1,940 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result, bail};
+use datafusion::prelude::SessionContext;
+
+use crate::catalog::{Catalog, FieldDef};
+use crate::iceberg_sink::IcebergSink;
+use crate::ingestion::config::IngestionConfig;
+use crate::table_config::{IndexConfig, TableConfig};
+use crate::table_settings::TableSettings;
+use crate::upsert::PkIndexRegistry;
+
+use super::EngineState;
+use super::notice::Notices;
+use crate::engine::recovery::start_ingestion_pipeline;
+use crate::engine::tables::create_table_with_key_index;
+
+pub async fn apply_table_config(
+    ctx: &SessionContext,
+    config_path: &Path,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    state: &mut EngineState,
+) -> Result<()> {
+    let contents = std::fs::read_to_string(config_path)
+        .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
+    let config: TableConfig = serde_json::from_str(&contents)
+        .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
+    apply_parsed_table_config(ctx, &config, data_dir, catalog, state).await
+}
+
+pub(crate) async fn apply_parsed_table_config(
+    ctx: &SessionContext,
+    config: &TableConfig,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    state: &mut EngineState,
+) -> Result<()> {
+    register_table_config(
+        config,
+        catalog,
+        &state.iceberg_sink,
+        &state.pk_index_registry,
+        &state.notices,
+    )
+    .await?;
+    if let Some(ic) = ingestion_config(config)? {
+        start_ingestion_pipeline(ctx, data_dir, catalog, state, &config.table_name, &ic)?;
+    }
+    Ok(())
+}
+
+fn ingestion_config(config: &TableConfig) -> Result<Option<IngestionConfig>> {
+    config
+        .ingestion_config
+        .as_ref()
+        .map(|ingestion| {
+            let ic = IngestionConfig::new(
+                ingestion.brokers.clone(),
+                ingestion.topic.clone(),
+                config.table_name.clone(),
+                ingestion
+                    .group_id
+                    .clone()
+                    .unwrap_or_else(|| format!("rust-olap-{}", config.table_name)),
+            )
+            .with_table_overrides(
+                ingestion.max_rows_per_segment,
+                ingestion.max_segment_bytes,
+                ingestion.max_segment_duration_secs,
+            )?
+            .with_kafka_read_ahead(ingestion.kafka_read_ahead_bytes);
+            ic.validate().with_context(|| {
+                format!("invalid ingestion config for table '{}'", config.table_name)
+            })?;
+            Ok(ic)
+        })
+        .transpose()
+}
+
+/// Every setting a config file describes.
+fn settings_from_file(config: &TableConfig) -> Result<TableSettings> {
+    let index = config.index_config.as_ref();
+    Ok(TableSettings {
+        star_tree: index.and_then(|ic| ic.star_tree_config.clone()),
+        upsert: config.upsert_config.clone(),
+        inverted_columns: index.and_then(|ic| ic.inverted_index_columns.clone()),
+        bloom_columns: index.and_then(IndexConfig::bloom_filter_column_configs),
+        range_columns: index.and_then(|ic| ic.range_index_columns.clone()),
+        sorted_column: index.and_then(|ic| ic.sorted_column.clone()),
+        no_dictionary_columns: None,
+        transforms: config.transform_configs.clone(),
+        ingestion: ingestion_config(config)?,
+    })
+}
+
+/// Create the table a config file describes, in Iceberg and in memory, without
+/// starting ingestion or the node's intake pool.
+async fn register_table_config(
+    config: &TableConfig,
+    catalog: &RwLock<Catalog>,
+    sink: &IcebergSink,
+    pk_index: &PkIndexRegistry,
+    notices: &Notices,
+) -> Result<()> {
+    // Validate before creating any part of this table.
+    let settings = settings_from_file(config)?;
+    let table_name = &config.table_name;
+    notices.info(format_args!("Creating table '{table_name}'"));
+
+    if config.schema.is_empty() {
+        bail!("table config must have at least one schema field");
+    }
+    let fields: Vec<datafusion::arrow::datatypes::Field> = config
+        .schema
+        .iter()
+        .map(FieldDef::to_arrow_field)
+        .collect::<anyhow::Result<_>>()?;
+    let schema = datafusion::arrow::datatypes::Schema::new(fields);
+
+    if let Some(transforms) = &settings.transforms {
+        notices.info(format_args!(
+            "  Transforms: {} derived columns",
+            transforms.len()
+        ));
+    }
+    if let Some(cols) = &settings.inverted_columns {
+        notices.info(format_args!("  Inverted indexes: {}", cols.join(", ")));
+    }
+    if let Some(cols) = &settings.range_columns {
+        notices.info(format_args!("  Range indexes: {}", cols.join(", ")));
+    }
+    if let Some(configs) = &settings.bloom_columns {
+        let names: Vec<&str> = configs.iter().map(|c| c.column.as_str()).collect();
+        notices.info(format_args!("  Bloom filters: {}", names.join(", ")));
+    }
+    if settings.star_tree.is_some() {
+        notices.info(format_args!("  Star-tree index: configured"));
+    }
+    if let Some(col) = &settings.sorted_column {
+        notices.info(format_args!("  Sorted column: {col}"));
+    }
+    if let Some(uc) = &settings.upsert {
+        notices.info(format_args!(
+            "  Upsert: PK({})",
+            uc.primary_key_columns.join(", ")
+        ));
+    }
+
+    create_table_with_key_index(catalog, sink, pk_index, table_name, &schema, settings).await?;
+    notices.info(format_args!("Table '{table_name}' registered."));
+    Ok(())
+}
+
+/// Stage every file before startup recovery sizes and starts the shared pool.
+///
+/// # Errors
+/// The directory cannot be read, or one or more files cannot be read, parsed or
+/// applied. Every other file is still applied, and the error names each failure.
+pub async fn load_table_configs<S: std::hash::BuildHasher + Sync>(
+    tables_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    broker_override: Option<&str>,
+    sink: &IcebergSink,
+    pk_index: &PkIndexRegistry,
+    unreadable: &std::collections::HashSet<String, S>,
+    notices: &Notices,
+) -> Result<()> {
+    let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
+        .with_context(|| {
+            format!(
+                "failed to read table configs directory: {}",
+                tables_dir.display()
+            )
+        })?
+        .filter_map(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    Some(path)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                notices.warn(format_args!("Warning: failed to read directory entry: {e}"));
+                None
+            }
+        })
+        .collect();
+    configs.sort();
+
+    if configs.is_empty() {
+        notices.info(format_args!(
+            "No table configs found in {}",
+            tables_dir.display()
+        ));
+        return Ok(());
+    }
+
+    let mut loaded = 0;
+    let mut skipped = 0;
+    let mut failures = Vec::new();
+    for config_path in &configs {
+        match load_table_config_file(
+            config_path,
+            catalog,
+            broker_override,
+            sink,
+            pk_index,
+            unreadable,
+            notices,
+        )
+        .await
+        {
+            Ok(FileOutcome::Created) => loaded += 1,
+            Ok(FileOutcome::Skipped) => skipped += 1,
+            Err(error) => failures.push(format!(
+                "{:#}",
+                error.context(format!("config file {}", config_path.display()))
+            )),
+        }
+    }
+
+    notices.info(format_args!(
+        "Table configs: {loaded} loaded, {skipped} already existed"
+    ));
+    if !failures.is_empty() {
+        bail!("table config files not loaded: {}", failures.join("; "));
+    }
+    Ok(())
+}
+
+enum FileOutcome {
+    Created,
+    Skipped,
+}
+
+/// Create the table one config file describes, or sync an existing table's index
+/// settings.
+async fn load_table_config_file<S: std::hash::BuildHasher + Sync>(
+    config_path: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    broker_override: Option<&str>,
+    sink: &IcebergSink,
+    pk_index: &PkIndexRegistry,
+    unreadable: &std::collections::HashSet<String, S>,
+    notices: &Notices,
+) -> Result<FileOutcome> {
+    let contents = std::fs::read_to_string(config_path).context("failed to read")?;
+    let mut config: TableConfig = serde_json::from_str(&contents).context("failed to parse")?;
+
+    if let Some(brokers) = broker_override
+        && let Some(ref mut ingestion) = config.ingestion_config
+    {
+        brokers.clone_into(&mut ingestion.brokers);
+    }
+
+    let table_name = &config.table_name;
+
+    if unreadable.contains(table_name) {
+        notices.warn(format_args!(
+            "Table '{table_name}' is in Iceberg but its definition cannot be read, \
+             so its config file {} is skipped",
+            config_path.display()
+        ));
+        return Ok(FileOutcome::Skipped);
+    }
+
+    let exists = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name).is_some()
+    };
+
+    if exists {
+        let updated = sync_index_config_from_file(catalog, &config, sink, notices)
+            .await
+            .with_context(|| {
+                format!("failed to sync index config for existing table '{table_name}'")
+            })?;
+        if updated {
+            notices.info(format_args!(
+                "Table '{table_name}' already exists, index config updated"
+            ));
+        } else {
+            notices.info(format_args!(
+                "Table '{table_name}' already exists, config unchanged"
+            ));
+        }
+        return Ok(FileOutcome::Skipped);
+    }
+
+    register_table_config(&config, catalog, sink, pk_index, notices)
+        .await
+        .with_context(|| format!("failed to create table '{table_name}'"))?;
+    Ok(FileOutcome::Created)
+}
+
+/// Make an existing table's inverted, bloom and star-tree settings those of its
+/// config file, in one Iceberg commit. Returns whether anything changed.
+pub async fn sync_index_config_from_file(
+    catalog: &RwLock<Catalog>,
+    config: &TableConfig,
+    sink: &IcebergSink,
+    notices: &Notices,
+) -> Result<bool> {
+    let table_name = &config.table_name;
+    let Some(ref ic) = config.index_config else {
+        return Ok(false);
+    };
+    let desired_inverted = ic.inverted_index_columns.clone();
+    let desired_bloom = ic.bloom_filter_column_configs();
+    let desired_star_tree = ic.star_tree_config.clone();
+    let current = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .with_context(|| format!("table '{table_name}' not found"))?
+        .settings()
+        .clone();
+
+    let describe = |label: &str, set: bool| {
+        notices.info(format_args!(
+            "  {} {label}",
+            if set { "Updating" } else { "Clearing" }
+        ));
+    };
+    let inverted_changed = desired_inverted != current.inverted_columns;
+    if inverted_changed {
+        describe("inverted indexes", desired_inverted.is_some());
+    }
+    let bloom_changed = desired_bloom != current.bloom_columns;
+    if bloom_changed {
+        describe("bloom filters", desired_bloom.is_some());
+    }
+    let star_tree_changed = desired_star_tree != current.star_tree;
+    if star_tree_changed {
+        describe("star-tree config", desired_star_tree.is_some());
+    }
+    let changed = inverted_changed || bloom_changed || star_tree_changed;
+    if changed {
+        sink.update_table_config(catalog, table_name, |settings| {
+            settings.inverted_columns = desired_inverted;
+            settings.bloom_columns = desired_bloom;
+            settings.star_tree = desired_star_tree;
+        })
+        .await?;
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::{Arc, RwLock};
+
+    use super::*;
+
+    fn test_pk_index() -> PkIndexRegistry {
+        crate::upsert::new_temporary_pk_index_registry().unwrap()
+    }
+
+    fn config(name: &str, group: Option<&str>) -> TableConfig {
+        let mut value = serde_json::json!({
+            "tableName":name,"schema":[{"name":"id","type":"Int64","nullable":false}],
+            "ingestionConfig":{"topic":"shared-events","brokers":"broker:9092"}
+        });
+        if let Some(group) = group {
+            value["ingestionConfig"]["groupId"] = serde_json::json!(group);
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    async fn sink(dir: &Path) -> IcebergSink {
+        IcebergSink::open_writer_warehouse(dir, None, "flaredb", None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn index_config_range_columns_are_applied_to_the_new_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let config: TableConfig = serde_json::from_value(serde_json::json!({
+            "tableName": "ranged",
+            "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+            "indexConfig": {"rangeIndexColumns": ["id"]},
+        }))
+        .unwrap();
+        register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap();
+        let (_, declared) = sink.table_definition("ranged").await.unwrap();
+        assert_eq!(
+            declared.range_columns,
+            Some(vec!["id".to_owned()]),
+            "rangeIndexColumns of a table config must reach the Iceberg table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_int64_range_column_fails_the_config_load_with_a_clear_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let config: TableConfig = serde_json::from_value(serde_json::json!({
+            "tableName": "ranged",
+            "schema": [{"name": "label", "type": "Utf8", "nullable": false}],
+            "indexConfig": {"rangeIndexColumns": ["label"]},
+        }))
+        .unwrap();
+        let error = register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("must be Int64"), "{error:#}");
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn configured_sources_register_and_restore_all_groups_before_intake() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        for (table, group) in [
+            ("events", None),
+            ("profiles", Some("test-profiles")),
+            ("sessions", Some("test-sessions")),
+        ] {
+            register_table_config(
+                &config(table, group),
+                &catalog,
+                &sink,
+                &test_pk_index(),
+                &Notices::default(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(sink.list_owned_tables().await.unwrap().len(), 3);
+        for (table, group) in [
+            ("events", "rust-olap-events"),
+            ("profiles", "test-profiles"),
+            ("sessions", "test-sessions"),
+        ] {
+            let (_, declared) = sink.table_definition(table).await.unwrap();
+            let actual = declared.ingestion.unwrap();
+            assert_eq!(actual.group_id, group);
+            assert_eq!(actual.topic, "shared-events");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ingestion_config_does_not_persist_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let mut config = config("invalid", Some("valid-group"));
+        config.ingestion_config.as_mut().unwrap().topic.clear();
+        assert!(
+            register_table_config(
+                &config,
+                &catalog,
+                &sink,
+                &test_pk_index(),
+                &Notices::default()
+            )
+            .await
+            .is_err()
+        );
+        assert!(catalog.read().unwrap().get_table("invalid").is_none());
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
+    }
+
+    fn cities_config() -> TableConfig {
+        serde_json::from_value(serde_json::json!({
+            "tableName": "cities",
+            "schema": [
+                {"name": "city", "type": "Utf8", "nullable": false},
+                {"name": "country", "type": "Utf8", "nullable": false},
+                {"name": "pop", "type": "Int64", "nullable": false}
+            ],
+            "transformConfigs": [
+                {"columnName": "initial", "transformFunction": "substr(city, 0, 1)"}
+            ],
+            "indexConfig": {
+                "invertedIndexColumns": ["city"],
+                "bloomFilterColumns": ["city"],
+                "rangeIndexColumns": ["pop"],
+                "sortedColumn": "pop",
+                "starTreeConfig": {
+                    "dimensions_split_order": ["country"],
+                    "metric_aggregations": [{"column": "pop", "functions": ["SUM"]}]
+                }
+            },
+            "ingestionConfig": {"topic": "cities", "brokers": "broker:9092", "groupId": "g"}
+        }))
+        .unwrap()
+    }
+
+    /// Everything a restart knows of a table: the tables and settings Iceberg holds.
+    async fn restart(dir: &Path) -> (Arc<RwLock<Catalog>>, IcebergSink) {
+        let sink = sink(dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
+        assert!(failures.is_empty(), "{failures:?}");
+        (catalog, sink)
+    }
+
+    /// Iceberg holds commits for `t`, the catalog lacks it, and a runtime
+    /// `.table`/`.create` names it: refused, with nothing changed. Only the startup
+    /// step rebuilds a table's committed state, and it then serves the rows.
+    #[tokio::test]
+    async fn a_name_iceberg_already_holds_is_refused_at_runtime_and_rebuilt_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let config = cities_config();
+        register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap();
+        let schema = datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "pop",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "initial",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+        ]);
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["Oslo"])),
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["NO"])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![7])),
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["O"])),
+            ],
+        )
+        .unwrap();
+        sink.commit_segment(crate::iceberg_sink::SegmentCommit {
+            table: "cities",
+            arrow_schema: &schema,
+            batches: &[batch],
+            segment_id: "cities__p0__o41",
+            watermark: &crate::iceberg_sink::OffsetWatermark::new("cities", vec![(0, 41)]),
+            schema_id: 0,
+            write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+        })
+        .await
+        .unwrap();
+        let properties = sink
+            .table_definition("cities")
+            .await
+            .unwrap()
+            .1
+            .to_properties()
+            .unwrap();
+
+        // The catalog lacks the table, as if it had never been loaded.
+        let empty = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let error = register_table_config(
+            &config,
+            &empty,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists in Iceberg"),
+            "{error:#}"
+        );
+        assert!(empty.read().unwrap().get_table("cities").is_none());
+        assert_eq!(
+            sink.table_definition("cities")
+                .await
+                .unwrap()
+                .1
+                .to_properties()
+                .unwrap(),
+            properties,
+            "the refused table changed nothing in Iceberg"
+        );
+        assert_eq!(sink.committed_data_files("cities").await.unwrap().len(), 1);
+        // `.create` is this call once its arguments are parsed.
+        let error = crate::engine::tables::create_table_with_key_index(
+            &empty,
+            &sink,
+            &crate::upsert::new_temporary_pk_index_registry().unwrap(),
+            "cities",
+            &datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new(
+                    "id",
+                    datafusion::arrow::datatypes::DataType::Int64,
+                    false,
+                ),
+            ]),
+            crate::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists in Iceberg"),
+            "{error:#}"
+        );
+
+        // The startup step is the way back: the committed rows are there and
+        // ingestion resumes one past the committed offset.
+        drop(sink);
+        let (restored, sink) = restart(dir.path()).await;
+        let failures = {
+            let targets = (
+                crate::bitmap_registry::new_bitmap_registry(),
+                crate::upsert::new_temporary_pk_index_registry().unwrap(),
+                crate::index_cache::StarTreeIndexCache::new(0),
+                crate::index_cache::InvertedIndexCache::new(0),
+                crate::index_cache::BloomFilterCache::new(0),
+            );
+            crate::committed_recovery::recover_committed_tables(
+                dir.path(),
+                &restored,
+                crate::committed_recovery::RecoveryTargets {
+                    sink: &sink,
+                    bitmap_registry: &targets.0,
+                    pk_index_registry: &targets.1,
+                    star_tree_cache: &targets.2,
+                    inverted_cache: &targets.3,
+                    bloom_cache: &targets.4,
+                    range_cache: None,
+                    notices: &crate::engine::notice::Notices::default(),
+                },
+            )
+            .await
+            .unwrap()
+        };
+        assert!(failures.is_empty(), "{failures:?}");
+        let catalog = restored.read().unwrap();
+        let table = catalog.get_table("cities").unwrap();
+        assert_eq!(table.segments().len(), 1);
+        assert_eq!(table.segments()[0].row_count, 1);
+        assert_eq!(
+            sink.committed_watermark("cities")
+                .await
+                .unwrap()
+                .unwrap()
+                .offset(0),
+            Some(41)
+        );
+    }
+
+    /// One table whose stored configuration cannot be decoded does not stop the
+    /// config files after it.
+    #[tokio::test]
+    async fn an_unreadable_table_skips_its_config_file_and_the_others_still_load() {
+        use iceberg::CatalogBuilder;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        let dir = tempfile::tempdir().unwrap();
+        // A catalog that accepts a direct property change: the file catalog of a
+        // writer refuses one, so a malformed property can only be planted here.
+        let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    dir.path().join("warehouse").to_str().unwrap().to_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let memory = Arc::new(memory);
+        let sink = IcebergSink::with_catalog(memory.clone(), "flaredb");
+        let schema = datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]);
+        sink.create_iceberg_table("a", &schema, &TableSettings::default(), "native-uuid")
+            .await
+            .unwrap();
+        let table = sink.load_owned_table("a").await.unwrap();
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set(
+                crate::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
+                "not json".to_owned(),
+            )
+            .apply(tx)
+            .unwrap()
+            .commit(memory.as_ref())
+            .await
+            .unwrap();
+
+        let configs = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(
+                configs.path().join(format!("{name}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "tableName": name,
+                    "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].table, "a");
+        let unreadable = failures
+            .iter()
+            .map(|f| f.table.clone())
+            .collect::<std::collections::HashSet<_>>();
+        load_table_configs(
+            configs.path(),
+            &catalog,
+            None,
+            &sink,
+            &test_pk_index(),
+            &unreadable,
+            &Notices::default(),
+        )
+        .await
+        .unwrap();
+        let held = catalog.read().unwrap();
+        assert!(held.get_table("b").is_some(), "the later file was loaded");
+        assert!(
+            held.get_table("a").is_none(),
+            "the unreadable table is not invented"
+        );
+    }
+
+    /// A file that cannot be parsed or applied is reported by name and the rest
+    /// still load.
+    #[tokio::test]
+    async fn a_bad_config_file_is_named_and_the_others_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let configs = tempfile::tempdir().unwrap();
+        for (name, upsert) in [
+            (
+                "a",
+                r#"{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}"#,
+            ),
+            ("b", r#"{"mode":"FULL","primary_key_columns":["missing"]}"#),
+            ("c", r#"{"mode":"FULL","primary_key_columns":["id"]}"#),
+        ] {
+            std::fs::write(
+                configs.path().join(format!("{name}.json")),
+                format!(
+                    r#"{{"tableName":"{name}","schema":[{{"name":"id","type":"Int64","nullable":false}}],"upsertConfig":{upsert}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+
+        let error = load_table_configs(
+            configs.path(),
+            &catalog,
+            None,
+            &sink,
+            &test_pk_index(),
+            &std::collections::HashSet::<String>::new(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap_err();
+
+        let error = format!("{error:#}");
+        assert!(error.contains("a.json"), "{error}");
+        assert!(error.contains("unknown field `max_entries`"), "{error}");
+        assert!(error.contains("b.json"), "{error}");
+        assert!(error.contains("'missing' does not exist"), "{error}");
+        assert_eq!(catalog.read().unwrap().list_tables(), ["c"]);
+    }
+
+    /// A table created before `max_entries` was removed still carries it in its
+    /// property: that table is unavailable with that cause, the others load.
+    #[tokio::test]
+    async fn a_table_property_with_an_unknown_upsert_field_fails_only_that_table() {
+        use iceberg::CatalogBuilder;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        let dir = tempfile::tempdir().unwrap();
+        let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    dir.path().join("warehouse").to_str().unwrap().to_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let memory = Arc::new(memory);
+        let sink = IcebergSink::with_catalog(memory.clone(), "flaredb");
+        let schema = datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]);
+        for name in ["capped", "plain"] {
+            sink.create_iceberg_table(name, &schema, &TableSettings::default(), name)
+                .await
+                .unwrap();
+        }
+        let table = sink.load_owned_table("capped").await.unwrap();
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set(
+                crate::table_settings::PROP_UPSERT_CONFIG.to_owned(),
+                r#"{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}"#.to_owned(),
+            )
+            .apply(tx)
+            .unwrap()
+            .commit(memory.as_ref())
+            .await
+            .unwrap();
+
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
+
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].table, "capped");
+        let cause = format!("{:#}", failures[0].error);
+        assert!(cause.contains("unknown field `max_entries`"), "{cause}");
+        assert!(catalog.read().unwrap().get_table("plain").is_some());
+    }
+
+    /// A table created before `flaredb.declared_schema` existed is a load
+    /// failure naming it, and is not installed.
+    #[tokio::test]
+    async fn a_flaredb_table_without_a_declared_schema_is_a_load_failure() {
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog as _, CatalogBuilder, NamespaceIdent, TableCreation};
+        let dir = tempfile::tempdir().unwrap();
+        let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    dir.path().join("warehouse").to_str().unwrap().to_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("flaredb".to_owned());
+        memory
+            .create_namespace(&namespace, std::collections::HashMap::new())
+            .await
+            .unwrap();
+        let schema = iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(
+            &datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new(
+                    "id",
+                    datafusion::arrow::datatypes::DataType::Int64,
+                    false,
+                ),
+            ]),
+        )
+        .unwrap();
+        memory
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("old".to_owned())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let sink = IcebergSink::with_catalog(Arc::new(memory), "flaredb");
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+        let failures = crate::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap()
+            .failures;
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].table, "old");
+        let message = format!("{:#}", failures[0].error);
+        assert!(
+            message.contains("'old'") && message.contains("recreate it"),
+            "{message}"
+        );
+        assert!(catalog.read().unwrap().get_table("old").is_none());
+    }
+}

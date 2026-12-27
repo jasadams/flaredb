@@ -1,0 +1,89 @@
+[package]
+name = "flaredb-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# One integration-test binary: every file under tests/integration/ is a module.
+autotests = false
+
+[[bin]]
+name = "rust-olap"
+path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+# The transports and the prompt are each optional; the binary has all three by
+# default (FLA-275).
+[features]
+default = ["http", "flight", "repl"]
+# The HTTP query API and Prometheus metrics (--http).
+http = [
+    "dep:axum",
+    "dep:chrono",
+    "dep:metrics",
+    "dep:metrics-exporter-prometheus",
+    "dep:serde",
+]
+# Arrow Flight SQL (--flight).
+flight = [
+    "dep:arrow-flight",
+    "dep:bytes",
+    "dep:futures",
+    "dep:prost",
+    "dep:subtle",
+    "dep:tokio-stream",
+    "dep:tonic",
+]
+# The interactive prompt and its dot-commands.
+repl = ["dep:iceberg", "dep:rustyline"]
+
+[dependencies]
+flaredb-engine = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+datafusion = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+arrow-flight = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+iceberg = { workspace = true, optional = true }
+metrics = { workspace = true, optional = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+rustyline = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+
+# FLA-262: jemalloc, the second approved FFI dependency, on Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+iceberg = { workspace = true }
+object_store = { workspace = true }
+ulid = { workspace = true }
+iceberg-catalog-rest = { workspace = true }
+expectrl = { workspace = true }
+insta = { workspace = true }
+parquet = { workspace = true }
+rdkafka = { workspace = true }
+reqwest = { workspace = true }
+roaring = { workspace = true }
+tempfile = { workspace = true }
+testcontainers = { workspace = true }
+tower = { workspace = true }
+
+[lints]
+workspace = true

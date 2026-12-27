@@ -18,13 +18,22 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 
 ## 2. Binary and crates
 
-- One Cargo package, `rust-olap`: a library (`src/lib.rs`, crate `rust_olap`) and one binary
-  (`src/main.rs`). There are no workspace crates yet; the three-crate split is
-  [Phase 5](plans/2026-12-05-back-to-basics-design.md#phase-5-maintenance-and-crates).
-- `src/main.rs` and `src/cli.rs`: flags (data dir, `--http`, `--flight`, memory and cache
-  sizes, S3, `--iceberg-warehouse`, `--iceberg-sink-*`), startup wiring, recovery, and the
-  interactive REPL (`src/repl/`, dot-commands such as `.table`, `.load`, `.index`,
-  `.ingest`, plus SQL). It also starts the HTTP and Flight listeners and the background tasks.
+A Cargo workspace of two crates. Paths `src/…` and `tests/…` below are in
+`crates/flaredb-engine/` unless they name `crates/flaredb-server/`.
+
+- `crates/flaredb-engine`, library `flaredb_engine`: storage, indexes, the table provider, the
+  optimizer rule, ingestion and the assembled database (`src/engine/`). `engine::Engine` is the
+  supported interface for a program that embeds it (`README.md` there lists the `[patch]` entries
+  such a workspace must copy). `Engine::open` builds the memory pool, caches, upsert key store,
+  Iceberg sink and session, and rebuilds every table from Iceberg; `resume` restarts ingestion and
+  index builds; `shutdown` saves what is in memory. It has no HTTP, gRPC or prompt dependency.
+  Progress and warnings go to a notice receiver (`src/engine/notice.rs`).
+- `crates/flaredb-server`, binary `rust-olap`: `src/main.rs` and `src/cli.rs` turn flags (data
+  dir, `--http`, `--flight`, memory and cache sizes, S3, `--iceberg-warehouse`,
+  `--iceberg-sink-*`) into `EngineOptions`; `src/listeners.rs` binds and serves HTTP and Flight;
+  `src/repl/` is the interactive prompt (dot-commands such as `.table`, `.load`, `.index`,
+  `.ingest`, plus SQL), which works on the engine's parts. HTTP, Flight SQL and the prompt are the
+  Cargo features `http`, `flight` and `repl`, all on by default.
   `.describe <table>` (`src/repl/commands/describe.rs`) reports one table's size, rows,
   columns, upsert key, indexes, data file location and ingestion state, from recorded
   metadata, one local file stat per index file and one Iceberg metadata read. Its saved
@@ -42,14 +51,14 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   to 56.0.0.
 - Dependencies that matter: `datafusion` 56.0, `parquet`/`arrow`, `rdkafka`, `roaring`,
   `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
-  `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
+  `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`crates/flaredb-server/src/main.rs`) allocates
   through jemalloc, C code included, with two arenas (`narenas:2`, built in by
   `.cargo/config.toml`) and otherwise its default options. macOS uses the system allocator.
 
 ## 3. The query session
 
 `src/session.rs` is the one place a session is built. `build_session(SessionParts)` builds a DataFusion
-`SessionContext`. The server (`main.rs`) and the query-path test harness reach it through
+`SessionContext`. `Engine::open` and the query-path test harness reach it through
 `build_server_session`, which also wires the optimizer, the segment planner with its caches and
 segment source, and the `OlapSchema`, so a test plans a query the way the server does. The
 session has:
@@ -182,7 +191,7 @@ Where they are built:
 - Later, by `BackgroundIndexer` (`src/indexer.rs`) when a seal could not build an index, and when
   an index is added or its config changes on an existing table (`.index <table> set ...`,
   `.inverted <table> set ...`). No command sets range columns on an existing table.
-- At startup `src/recovery.rs` rebuilds missing or stale indexes.
+- At startup `src/engine/recovery.rs` rebuilds missing or stale indexes.
 
 A rebuild reads the segment's data file, casts it to the table's schema (Iceberg stores some
 types wider) and runs the same builders as the seal.
@@ -264,7 +273,7 @@ files are removed. The segment is then published without the star-tree and retri
   transforms are in `src/ingestion/transform.rs`. No offset is stored apart from the data:
   each seal's Iceberg commit carries the Kafka offsets of its segment (the watermark), and
   ingestion resumes one past the offset each partition last committed (`resume_ingestion`,
-  `start_ingestion_pipeline` in `src/recovery.rs`). `--load-tables` and `.table` create tables
+  `start_ingestion_pipeline` in `src/engine/recovery.rs`). `--load-tables` and `.table` create tables
   from a config file that carries schema, ingestion and indexes; the table, with every setting,
   is created in Iceberg at once (section 8).
 - **Read-ahead.** Each partition holds one fixed Kafka read-ahead: `--kafka-read-ahead`
@@ -300,7 +309,7 @@ files are removed. The segment is then published without the star-tree and retri
   follows `--kafka-read-ahead` on the next process start. A table's ingestion settings are
   Iceberg table properties (section 8), so the override outlives a restart.
 - **Topics that are not there yet.** A table is created and queryable whether or not its
-  topic exists. Each table has a `LiveSource` (`src/table_source.rs`) whose watcher asks the
+  topic exists. Each table has a `LiveSource` (`src/ingestion/source.rs`) whose watcher asks the
   brokers for the topic's partition count every `--ingestion-metadata-refresh-secs`
   (default 10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer
   refreshes its metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
@@ -327,9 +336,9 @@ files are removed. The segment is then published without the star-tree and retri
   it replaces as deleted (section 9). A commit that fails is retried and then stops the
   table's ingestion, and nothing is published; an index that cannot be built does neither
   (section 6).
-- **Recovery** (`src/committed_recovery.rs`, `src/recovery.rs`; tests in
+- **Recovery** (`src/committed_recovery.rs`, `src/engine/recovery.rs`; tests in
   `tests/integration/fla231_restart_from_iceberg_e2e.rs`, `tests/integration/ingest_crash_restart_e2e.rs` and
-  `tests/integration/server_process_e2e.rs`): one path.
+  `crates/flaredb-server/tests/integration/server_process_e2e.rs`): one path.
   Before any query is served, the startup step first builds the in-memory catalog from Iceberg
   (every table Iceberg holds, with its declared schema and settings, section 8), then reads each
   table's committed Iceberg snapshot and
@@ -347,7 +356,7 @@ files are removed. The segment is then published without the star-tree and retri
   data file). Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
   whose committed state cannot be read is `Unavailable`: it serves no segments, queries are
   refused with the table and the cause, `/health` is degraded, and no ingestion starts.
-- **A failed stop** (`handle_stop`, `src/repl/commands/ingestion.rs`): a successful `.stop` seals
+- **A failed stop** (`handle_stop`, `src/engine/streaming.rs`): a successful `.stop` seals
   every admitted row. One that cannot (the warehouse cannot be written) discards the rows past
   the last commit, which the topic replays. In an upsert table those rows had superseded committed
   ones, so the table is rebuilt from Iceberg as at startup (`recover_after_failed_stop`); queries
@@ -365,7 +374,7 @@ files are removed. The segment is then published without the star-tree and retri
   file that fails stops the load with its name and the count already loaded. On an upsert table
   each file publishes through the same seal lock and key/validity path as a single `.load`, so a
   later file wins for a repeated key. The REPL splits a multi-line paste into one command per
-  `.` line and one statement per `;` (`split_pasted_input`, `src/repl/mod.rs`).
+  `.` line and one statement per `;` (`split_pasted_input`, `crates/flaredb-server/src/repl/mod.rs`).
 - **A file and memory** (`src/load_reader.rs`). A load holds at most 30% of `--memory-limit`,
   less when the pool is busy. The file is scanned in byte ranges, up to one a CPU at a time, and
   their rows are taken in file order; each batch is charged (twice its Arrow buffers, shared ones
@@ -634,13 +643,13 @@ primary-key columns, optional comparison column). It is merge-on-write:
 
 ## 11. HTTP and Flight APIs
 
-- HTTP (`src/http_api.rs`, `--http host:port`, axum): `POST /query/sql` (JSON result;
+- HTTP (`crates/flaredb-server/src/http_api.rs`, `--http host:port`, axum): `POST /query/sql` (JSON result;
   `X-Include-Stats` adds query path and segment counts), `GET /health` (task and recovery
   state), `GET /metrics` (Prometheus). A query runs in its own task under one
   `--query-timeout-secs` budget; on expiry or a disconnected client the task is aborted and
   the DataFusion stream dropped, and the client gets HTTP 408
   `query timed out after {n}s`.
-- Flight SQL (`src/flight_sql.rs`, `--flight host:port`): the same `SessionContext` over
+- Flight SQL (`crates/flaredb-server/src/flight_sql.rs`, `--flight host:port`): the same `SessionContext` over
   Arrow Flight SQL for JDBC, ADBC and Python clients; optional bearer token (`--flight-token`).
   The same budget covers planning and the whole `DoGet` batch stream (forwarded from a
   producer task that is aborted on expiry or client disconnect); expiry is gRPC

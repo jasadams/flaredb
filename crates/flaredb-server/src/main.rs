@@ -1,0 +1,2594 @@
+mod cli;
+#[cfg(test)]
+mod config_file_tests;
+#[cfg(feature = "flight")]
+mod flight_sql;
+#[cfg(feature = "http")]
+mod http_api;
+mod listeners;
+#[cfg(feature = "repl")]
+mod repl;
+#[cfg(test)]
+mod test_support;
+
+#[cfg(feature = "repl")]
+use std::io::IsTerminal;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use flaredb_engine::engine::notice::{Notice, Notices};
+use flaredb_engine::engine::{Engine, EngineOptions, IcebergCatalog};
+
+use cli::{
+    Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
+    resolve_upsert_key_memory,
+};
+use listeners::Listeners;
+
+// FLA-262: glibc's per-thread arenas keep freed memory, so ingest memory climbs.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(feature = "repl")]
+const NOTHING_TO_DO: &str =
+    "stdin is not a terminal and neither --http nor --flight was specified. Nothing to do.";
+#[cfg(not(feature = "repl"))]
+const NOTHING_TO_DO: &str = "no listener was asked for. Nothing to do.";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("flaredb_engine=info,rust_olap=info")
+            }),
+        )
+        .with_target(false)
+        .without_time()
+        .init();
+
+    let cli = Cli::parse();
+    let kafka_read_ahead_bytes = cli::resolve_kafka_read_ahead(&cli.kafka_read_ahead)?.bytes();
+    #[cfg(feature = "http")]
+    let process = process_stats();
+
+    let engine = Engine::open(engine_options(&cli, kafka_read_ahead_bytes)?).await?;
+
+    // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
+    // listener bound — so the whole DB was connection-refused for the entire
+    // recovery window (the upsert PK-index rebuild streams every S3 segment,
+    // which scales with data). The listener is now bound first and recovery
+    // runs afterwards: in server mode it runs in a background task
+    // (serve-during-recovery), at the prompt it stays synchronous but after the
+    // listener spawns.
+    let listeners = Listeners::bind(&cli).await?;
+
+    #[cfg(feature = "repl")]
+    if std::io::stdin().is_terminal() {
+        listeners.serve(
+            &engine,
+            &cli,
+            #[cfg(feature = "http")]
+            process,
+        );
+        return run_prompt(engine, &cli).await;
+    }
+
+    if !listeners.any() {
+        bail!(NOTHING_TO_DO);
+    }
+    println!("FlareDB server mode");
+    println!("Data directory: {}", engine.data_dir().display());
+    println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
+    // Installed before anything is served or recovered, so a signal that
+    // arrives from here on ends in the orderly shutdown below.
+    let shutdown = shutdown_signal()?;
+    listeners.serve(
+        &engine,
+        &cli,
+        #[cfg(feature = "http")]
+        process,
+    );
+    run_server(engine, shutdown).await;
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+fn process_stats() -> listeners::ProcessStats {
+    let start_time = std::time::Instant::now();
+    let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
+    let metrics_handle = match builder.install_recorder() {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            tracing::warn!("failed to install Prometheus recorder: {e}");
+            None
+        }
+    };
+    listeners::ProcessStats {
+        start_time,
+        metrics_handle,
+    }
+}
+
+/// The interactive prompt. REPL branch asymmetry (FLA-121): the prompt borrows
+/// the engine, so recovery cannot be moved into a task that owns it. It stays
+/// synchronous here, but the listeners are already served, so `/health` and the
+/// HTTP API are reachable during recovery. Every table is `Ready`, so the prompt
+/// is never gated; the production serve-during-recovery target is
+/// [`run_server`].
+#[cfg(feature = "repl")]
+async fn run_prompt(mut engine: Engine, cli: &Cli) -> Result<()> {
+    engine.resume();
+
+    println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
+    println!("Data directory: {}", engine.data_dir().display());
+    println!("{}", repl::help::HELP);
+
+    let (ctx, data_dir, catalog, state) = engine.parts();
+    repl::repl_loop(
+        ctx,
+        data_dir,
+        catalog,
+        state,
+        Duration::from_secs(cli.query_timeout_secs),
+    )
+    .await?;
+    engine.shutdown().await;
+    Ok(())
+}
+
+/// Serve-during-recovery (FLA-121): the listeners are already bound. Recovery
+/// runs in a background task that owns the engine, which also keeps its
+/// ingestion tasks alive for the lifetime of the process. The task marks each
+/// table `Ready` as its pipeline resumes (`Failed` on a per-table error, without
+/// aborting the others), then awaits Ctrl+C or SIGTERM and performs the orderly
+/// shutdown.
+async fn run_server(mut engine: Engine, shutdown: impl Future<Output = ()> + Send + 'static) {
+    let recovery_handle = tokio::spawn(async move {
+        engine.resume_tracked();
+
+        shutdown.await;
+        println!("Shutting down...");
+        engine.shutdown().await;
+    });
+
+    if let Err(e) = recovery_handle.await {
+        eprintln!("background recovery/shutdown task failed: {e}");
+    }
+}
+
+/// Resolves on the first Ctrl+C (SIGINT) or SIGTERM (`docker stop`, Kubernetes).
+/// The handlers are installed when this returns.
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("failed to listen for SIGINT")?;
+    let mut terminate = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    Ok(async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            eprintln!("failed to listen for Ctrl+C: {e:#}");
+        }
+    })
+}
+
+/// Build the S3/`MinIO` object-store config from the CLI, or `None` when S3 is
+/// not configured. Validates credentials upfront: empty strings are accepted by
+/// the S3 builder but deferred to the first I/O call with an opaque auth error,
+/// so fail fast with a clear message instead.
+fn build_object_store_config(
+    cli: &Cli,
+) -> Result<Option<flaredb_engine::object_storage::ObjectStorageConfig>> {
+    let (Some(endpoint), Some(bucket)) = (&cli.s3_endpoint, &cli.s3_bucket) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        cli.s3_access_key_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        "S3 credentials are required: set --s3-access-key-id (or FLAREDB_S3_ACCESS_KEY_ID)"
+    );
+    anyhow::ensure!(
+        cli.s3_secret_access_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        "S3 credentials are required: set --s3-secret-access-key (or FLAREDB_S3_SECRET_ACCESS_KEY)"
+    );
+    Ok(Some(flaredb_engine::object_storage::ObjectStorageConfig {
+        endpoint: endpoint.clone(),
+        bucket: bucket.clone(),
+        access_key_id: cli.s3_access_key_id.clone().expect("validated above"),
+        secret_access_key: cli.s3_secret_access_key.clone().expect("validated above"),
+        region: cli.s3_region.clone(),
+        allow_http: cli.s3_allow_http,
+    }))
+}
+
+/// The engine settings the command line and environment ask for.
+fn engine_options(cli: &Cli, kafka_read_ahead_bytes: usize) -> Result<EngineOptions> {
+    let size = |value: &str, flag: &str| {
+        parse_memory_size(value).with_context(|| format!("invalid {flag} value: '{value}'"))
+    };
+    let inverted_cache_bytes = size(
+        &cli.inverted_index_cache_size,
+        "--inverted-index-cache-size",
+    )?;
+    let bloom_cache_bytes = size(&cli.bloom_filter_cache_size, "--bloom-filter-cache-size")?;
+    let index_cache_bytes = size(&cli.index_cache_size, "--index-cache-size")?;
+    let memory_limit = resolve_memory_limit(cli.memory_limit.as_deref())?;
+    let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit.bytes)?;
+    let upsert_key_bytes =
+        resolve_upsert_key_memory(cli.upsert_key_memory.as_deref(), memory_limit.bytes)?;
+    let object_store = build_object_store_config(cli)?;
+    let iceberg_catalog = iceberg_catalog(cli, object_store.is_some())?;
+
+    let mut options = EngineOptions::new(&cli.data_dir);
+    options.memory_limit = Some(memory_limit);
+    options.column_cache_bytes = Some(column_cache_bytes);
+    options.upsert_key_bytes = Some(upsert_key_bytes);
+    options.index_cache_bytes = index_cache_bytes;
+    options.inverted_cache_bytes = inverted_cache_bytes;
+    options.bloom_cache_bytes = bloom_cache_bytes;
+    options.object_store = object_store;
+    options.iceberg_catalog = iceberg_catalog;
+    options
+        .iceberg_namespace
+        .clone_from(&cli.iceberg_sink_namespace);
+    if let Ok(prefix) = std::env::var("FLAREDB_ICEBERG_INDEX_PREFIX") {
+        options.iceberg_index_prefix = prefix;
+    }
+    options.load_tables.clone_from(&cli.load_tables);
+    options.brokers.clone_from(&cli.brokers);
+    options.kafka_read_ahead_bytes = kafka_read_ahead_bytes;
+    options.metadata_refresh_interval = Duration::from_secs(cli.ingestion_metadata_refresh_secs);
+    options.notices = Notices::new(|notice| match notice {
+        Notice::Info(message) => println!("{message}"),
+        Notice::Warning(message) => eprintln!("{message}"),
+    });
+    Ok(options)
+}
+
+/// The catalog every writer seals through: with `--iceberg-sink-uri`, the REST
+/// catalog (which requires S3 and `--iceberg-sink-warehouse`); otherwise the
+/// file catalog with its warehouse at `--iceberg-warehouse` (default
+/// `<data-dir>/warehouse`), local or `s3://`. Fails loudly if half-configured.
+fn iceberg_catalog(cli: &Cli, has_object_store: bool) -> Result<IcebergCatalog> {
+    let Some(uri) = cli.iceberg_sink_uri.clone() else {
+        return Ok(IcebergCatalog::File {
+            warehouse: cli.iceberg_warehouse.clone(),
+        });
+    };
+    let warehouse = cli.iceberg_sink_warehouse.clone().context(
+        "--iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE) is required when \
+         --iceberg-sink-uri is set",
+    )?;
+    anyhow::ensure!(
+        has_object_store,
+        "the Iceberg REST sink requires the S3 object store: set \
+         --s3-endpoint/--s3-bucket and credentials"
+    );
+    Ok(IcebergCatalog::Rest { uri, warehouse })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Parser as _, Result, build_object_store_config, iceberg_catalog};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    use datafusion::execution::memory_pool::MemoryPool;
+
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::prelude::SessionContext;
+    use tempfile::TempDir;
+
+    use flaredb_engine::catalog::Catalog;
+    use flaredb_engine::engine::config_files::sync_index_config_from_file;
+    use flaredb_engine::engine::recovery::{
+        TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs, recover_indexes,
+    };
+    use flaredb_engine::engine::startup::{record_startup_error, seed_unstarted_tables};
+    use flaredb_engine::engine::{EngineState, IndexCaches, StorageWiring};
+    use flaredb_engine::indexer::BackgroundIndexer;
+    use flaredb_engine::schema_provider::OlapSchema;
+    use flaredb_engine::star_tree::StarTreeConfig;
+    use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+    use flaredb_engine::star_tree::planner::StarTreePlanner;
+    use flaredb_engine::table_config::TableConfig;
+
+    use crate::repl::commands::index::handle_index_set;
+    use crate::repl::commands::load::handle_load;
+
+    fn write_csv(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, content).expect("failed to write CSV file");
+        path
+    }
+
+    /// Poll `/health` until the freshly-spawned server accepts connections, so
+    /// server tests don't flake on a loaded machine where a single
+    /// `yield_now()` isn't enough for `axum::serve` to start listening. Bounded
+    /// (~20 tries × 5 ms) and only gates the readiness wait, never the
+    /// assertions.
+    async fn wait_for_server_ready(client: &reqwest::Client, addr: std::net::SocketAddr) {
+        for _ in 0..20 {
+            if client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("server at {addr} did not become ready within the readiness window");
+    }
+
+    pub async fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> EngineState {
+        let data_dir_buf = data_dir.to_path_buf();
+        let sink = flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
+            data_dir, None, "flaredb", None,
+        )
+        .await
+        .expect("open the default file-catalog sink");
+        let key_store = flaredb_engine::upsert::key_store::UpsertKeyStore::open_temporary(16 << 20)
+            .expect("open a temporary upsert key store");
+        let memory_pool = Arc::clone(key_store.pool());
+        let mut state = EngineState::new(
+            catalog,
+            &data_dir_buf,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(HashMap::new())),
+            StorageWiring {
+                object_store_config: None, // no S3 config in tests
+                iceberg_sink: Arc::new(sink),
+                upsert_key_store: key_store,
+                memory_pool,
+            },
+            IndexCaches {
+                // No query here is answered from a star-tree.
+                star_tree: Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(0)),
+                inverted: Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
+                bloom: Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(0)),
+                range: None,
+            },
+        );
+        state.indexer.start();
+        state
+    }
+
+    const UPSERT_SCHEMA: &str = r#"[{"name":"id","type":"Int64","nullable":false},{"name":"v","type":"Int64","nullable":false}]"#;
+
+    fn upsert_table_config(table: &str, extra: &str) -> String {
+        format!(
+            r#"{{"tableName":"{table}","schema":{UPSERT_SCHEMA},"upsertConfig":{{"mode":"FULL","primary_key_columns":["id"]}}{extra}}}"#
+        )
+    }
+
+    async fn command(
+        state: &mut EngineState,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &Path,
+        input: &str,
+    ) -> Result<bool> {
+        crate::repl::handle_input(
+            &SessionContext::new(),
+            input,
+            data_dir,
+            catalog,
+            state,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Every `(id, v)` row a query of `table` returns, in order.
+    async fn id_values(
+        state: &EngineState,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &Path,
+        table: &str,
+    ) -> Vec<(i64, i64)> {
+        let olap_schema = OlapSchema::new(
+            Arc::clone(catalog),
+            Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(0)),
+            None,
+        )
+        .with_bitmap_registry(Arc::clone(&state.bitmap_registry));
+        let parts = flaredb_engine::session::SessionParts::new(
+            StarTreeOptimizer::new(Arc::clone(catalog)),
+            StarTreeQueryPlanner {
+                extension_planners: vec![],
+            },
+            planner_sink(data_dir),
+        );
+        let ctx = flaredb_engine::session::build_session(parts).expect("session");
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+        let batches = ctx
+            .sql(&format!("SELECT id, v FROM {table} ORDER BY id, v"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |i: usize| {
+                    batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("Int64")
+                };
+                let (ids, values) = (column(0), column(1));
+                (0..batch.num_rows()).map(|row| (ids.value(row), values.value(row)))
+            })
+            .collect()
+    }
+
+    /// FLA-266: updating the oldest key returns one row, before and after a
+    /// restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn updating_the_oldest_key_returns_one_row_across_a_restart() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let files = [
+            write_csv(tmp.path(), "a.csv", "id,v\n1,10\n2,20\n"),
+            write_csv(tmp.path(), "b.csv", "id,v\n3,30\n"),
+            write_csv(tmp.path(), "c.csv", "id,v\n1,11\n"),
+        ];
+        let expected = vec![(1, 11), (2, 20), (3, 30)];
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        let create = format!(
+            r#".create t '{UPSERT_SCHEMA}' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
+        );
+        command(&mut state, &catalog, &data_dir, &create)
+            .await
+            .expect("create");
+        for file in &files {
+            let load = format!(".load {} t", file.display());
+            command(&mut state, &catalog, &data_dir, &load)
+                .await
+                .expect("load");
+        }
+        assert_eq!(id_values(&state, &catalog, &data_dir, "t").await, expected);
+        state.indexer.shutdown().await;
+        drop(state);
+
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let state = test_repl_state(&catalog, &data_dir).await;
+        flaredb_engine::engine::recovery::prepare_committed_state(
+            None, None, &data_dir, &catalog, &state,
+        )
+        .await
+        .expect("restart");
+        assert_eq!(id_values(&state, &catalog, &data_dir, "t").await, expected);
+    }
+
+    /// A table made from a config file, by `.table` or from the startup folder,
+    /// takes loads and keeps one row per key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_file_upsert_tables_take_loads_and_keep_one_row_per_key() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let configs = tmp.path().join("configs");
+        std::fs::create_dir_all(&configs).expect("configs dir");
+        std::fs::write(
+            configs.join("folder.json"),
+            upsert_table_config("folder", ""),
+        )
+        .expect("config");
+        let command_config = tmp.path().join("by_command.json");
+        std::fs::write(&command_config, upsert_table_config("by_command", "")).expect("config");
+        let first = write_csv(tmp.path(), "a.csv", "id,v\n1,10\n2,20\n");
+        let second = write_csv(tmp.path(), "c.csv", "id,v\n1,11\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        flaredb_engine::engine::config_files::load_table_configs(
+            &configs,
+            &catalog,
+            None,
+            &state.iceberg_sink,
+            &state.pk_index_registry,
+            &std::collections::HashSet::new(),
+            &Default::default(),
+        )
+        .await
+        .expect("folder");
+        let table = format!(".table {}", command_config.display());
+        command(&mut state, &catalog, &data_dir, &table)
+            .await
+            .expect(".table");
+
+        for name in ["folder", "by_command"] {
+            for file in [&first, &second] {
+                let load = format!(".load {} {name}", file.display());
+                command(&mut state, &catalog, &data_dir, &load)
+                    .await
+                    .expect("load");
+            }
+            assert_eq!(
+                id_values(&state, &catalog, &data_dir, name).await,
+                vec![(1, 11), (2, 20)],
+                "{name}"
+            );
+        }
+        state.indexer.shutdown().await;
+    }
+
+    /// `.table` with an ingestion source starts it for an upsert table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_config_file_upsert_table_starts_streaming() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let config = tmp.path().join("s.json");
+        std::fs::write(
+            &config,
+            upsert_table_config(
+                "s",
+                r#","ingestionConfig":{"topic":"events","brokers":"127.0.0.1:1"}"#,
+            ),
+        )
+        .expect("config");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        state.ingestion_memory_pool = Some(Arc::new(
+            datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
+        ));
+
+        let table = format!(".table {}", config.display());
+        command(&mut state, &catalog, &data_dir, &table)
+            .await
+            .expect(".table starts the source");
+        assert!(state.active_ingestions.contains_key("s"));
+        command(&mut state, &catalog, &data_dir, ".stop s")
+            .await
+            .expect("stop");
+        state.indexer.shutdown().await;
+    }
+
+    /// A load finds out that an upsert table has no key index before it commits.
+    #[tokio::test]
+    async fn a_load_into_a_table_without_a_key_index_commits_nothing() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let csv = write_csv(tmp.path(), "a.csv", "id,v\n1,10\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        let create = format!(
+            r#".create t '{UPSERT_SCHEMA}' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
+        );
+        command(&mut state, &catalog, &data_dir, &create)
+            .await
+            .expect("create");
+        state.pk_index_registry.release_table("t").expect("release");
+
+        let load = format!(".load {} t", csv.display());
+        let error = command(&mut state, &catalog, &data_dir, &load)
+            .await
+            .expect_err("no key index");
+        assert!(
+            format!("{error:#}").contains("has no key index"),
+            "{error:#}"
+        );
+        let committed = state
+            .iceberg_sink
+            .capture_committed_snapshot("t")
+            .await
+            .expect("snapshot")
+            .expect("table");
+        assert!(committed.data_files.is_empty());
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-266: `max_entries` is an unknown upsert field, refused by name.
+    #[tokio::test]
+    async fn upsert_settings_with_an_unknown_field_are_refused_by_name() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let config = tmp.path().join("c.json");
+        std::fs::write(
+            &config,
+            upsert_table_config("c", "").replace(r#"["id"]"#, r#"["id"],"max_entries":100"#),
+        )
+        .expect("config");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+
+        let create = format!(
+            r#".create t '{UPSERT_SCHEMA}' --upsert '{{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}}'"#
+        );
+        let table = format!(".table {}", config.display());
+        for input in [create, table] {
+            let error = command(&mut state, &catalog, &data_dir, &input)
+                .await
+                .expect_err("refused");
+            assert!(
+                format!("{error:#}").contains("unknown field `max_entries`"),
+                "{error:#}"
+            );
+        }
+        let names: Vec<String> = catalog
+            .read()
+            .expect("catalog")
+            .list_tables()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-263: a failed index job waits to be retried. It goes when its table
+    /// or configuration does, and only then.
+    #[tokio::test]
+    async fn waiting_index_jobs_go_with_the_table_or_config_they_were_for() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        let ctx = SessionContext::new();
+        let create = r#".create t '[{"name":"id","type":"Int64","nullable":true},{"name":"name","type":"Utf8","nullable":true}]'"#;
+        let load = format!(".load {} t", csv.display());
+        // A plain file where the table's directory goes: no index can be written.
+        std::fs::create_dir_all(data_dir.join("tables")).expect("tables dir");
+        let block = || std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        macro_rules! run {
+            ($command:expr) => {
+                crate::repl::handle_input(
+                    &ctx,
+                    $command,
+                    &data_dir,
+                    &catalog,
+                    &mut state,
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("command")
+            };
+        }
+        let waiting = |state: &EngineState| state.indexer.pending_for_table("t");
+        // A job the indexer is running is out of the queue until it is put back.
+        macro_rules! eventually {
+            ($condition:expr) => {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !$condition {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the job returns to the queue")
+            };
+        }
+
+        run!(create);
+        block();
+        run!(".inverted t set name");
+        run!(&load);
+        assert_eq!(waiting(&state), 1);
+
+        // The same columns again queue nothing, so the job is still wanted.
+        run!(".inverted t set name");
+        assert_eq!(waiting(&state), 1);
+
+        // Another index coming and going leaves it.
+        run!(
+            r#".index t set '{"dimensions_split_order":["name"],"metric_aggregations":[{"column":"id","functions":["SUM"]}]}'"#
+        );
+        run!(".index t drop");
+        eventually!(state.indexer.queue().waiting_for_table("t").is_some());
+
+        run!(".inverted t clear");
+        assert_eq!(waiting(&state), 0);
+
+        run!(".inverted t set name");
+        // Setting them again queues the segment the table already has.
+        assert_eq!(waiting(&state), 1);
+        run!(&load);
+        eventually!(waiting(&state) == 2);
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+        run!(".drop t");
+        run!(create);
+        assert_eq!(waiting(&state), 0);
+        assert!(state.indexer.queue().waiting_for_table("t").is_none());
+        state.indexer.shutdown().await;
+    }
+
+    const NAMED: &str = r#".create t '[{"name":"id","type":"Int64","nullable":true},{"name":"name","type":"Utf8","nullable":true}]'"#;
+
+    async fn run(
+        state: &mut EngineState,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &Path,
+        command: &str,
+    ) {
+        crate::repl::handle_input(
+            &SessionContext::new(),
+            command,
+            data_dir,
+            catalog,
+            state,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("command");
+    }
+
+    /// Wait until every segment of `t` has the inverted index of `columns`.
+    async fn wait_inverted(catalog: &Arc<RwLock<Catalog>>, columns: &[&str]) {
+        let columns: Vec<String> = columns.iter().map(|&column| column.to_owned()).collect();
+        let hash = flaredb_engine::catalog::compute_inverted_index_hash(&columns);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !catalog
+                .read()
+                .expect("catalog")
+                .get_table("t")
+                .expect("table")
+                .segments()
+                .iter()
+                .all(|segment| {
+                    segment
+                        .indexes
+                        .config_hash(flaredb_engine::index_state::SidecarKind::Inverted)
+                        == Some(hash.as_str())
+                })
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the background indexer builds the inverted index");
+    }
+
+    /// FLA-263: `.inverted set` indexes the segments the table already has.
+    #[tokio::test]
+    async fn setting_inverted_columns_builds_them_for_existing_segments() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n2,b\n3,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        let load = format!(".load {} t", csv.display());
+        run(&mut state, &catalog, &data_dir, &load).await;
+
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        wait_inverted(&catalog, &["name"]).await;
+
+        let ctx = create_star_tree_session(&catalog, &data_dir);
+        let plan = ctx
+            .sql("SELECT COUNT(*) FROM t WHERE name = 'a'")
+            .await
+            .expect("plan")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let info = flaredb_engine::query_path::extract_query_path(&plan);
+        assert_eq!(
+            info.path,
+            flaredb_engine::query_path::QueryPath::InvertedCount,
+            "{info:?}"
+        );
+
+        // Indexed already: the same columns queue nothing.
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        assert_eq!(state.indexer.pending_for_table("t"), 0);
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-263: new columns replace the job waiting to build the old ones.
+    #[tokio::test]
+    async fn changing_inverted_columns_replaces_a_waiting_build() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        // A plain file where the table's directory goes: no index can be written.
+        std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        let load = format!(".load {} t", csv.display());
+        run(&mut state, &catalog, &data_dir, &load).await;
+        assert_eq!(state.indexer.pending_for_table("t"), 1);
+
+        run(&mut state, &catalog, &data_dir, ".inverted t set id").await;
+        assert_eq!(state.indexer.pending_for_table("t"), 1);
+
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+        wait_inverted(&catalog, &["id"]).await;
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-263: a segment a rebuild from Iceberg brings back may never have had
+    /// a job; the rebuild queues what it is missing.
+    #[tokio::test]
+    async fn a_table_rebuilt_from_iceberg_queues_its_missing_indexes() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        // A committed segment nothing queued a job for.
+        let registries = flaredb_engine::file_load::LoadRegistries {
+            index_queue: flaredb_engine::indexer::IndexQueue::default(),
+            ..state.load_registries("t")
+        };
+        flaredb_engine::file_load::load_file_reporting(
+            &catalog,
+            &data_dir,
+            &csv,
+            "t",
+            &state.iceberg_sink,
+            &registries,
+        )
+        .await
+        .expect("load");
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+        assert_eq!(state.indexer.pending_for_table("t"), 0);
+
+        flaredb_engine::engine::rebuild_table_from_iceberg(&catalog, &data_dir, &state, "t")
+            .await
+            .expect("rebuild");
+
+        wait_inverted(&catalog, &["name"]).await;
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-263: a refused DROP puts the table back with its missing indexes
+    /// queued, on a table that was not ingesting too.
+    #[tokio::test]
+    async fn a_refused_drop_queues_the_missing_indexes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        // A committed segment with no job, as when the DROP discarded it.
+        let registries = flaredb_engine::file_load::LoadRegistries {
+            index_queue: flaredb_engine::indexer::IndexQueue::default(),
+            ..state.load_registries("t")
+        };
+        flaredb_engine::file_load::load_file_reporting(
+            &catalog,
+            &data_dir,
+            &csv,
+            "t",
+            &state.iceberg_sink,
+            &registries,
+        )
+        .await
+        .expect("load");
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+
+        // The catalog's pointer directory is read-only: the drop is refused.
+        let pointers = data_dir.join("iceberg_catalog/tables");
+        let mode = |mode| {
+            std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+        };
+        mode(0o555);
+        let refused = crate::repl::handle_input(
+            &SessionContext::new(),
+            ".drop t",
+            &data_dir,
+            &catalog,
+            &mut state,
+            Duration::from_secs(30),
+        )
+        .await;
+        mode(0o755);
+        assert!(
+            catalog.read().expect("catalog").get_table("t").is_some(),
+            "{refused:?}"
+        );
+
+        wait_inverted(&catalog, &["name"]).await;
+        state.indexer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handle_load_rejects_incompatible_schema() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_a = write_csv(
+            &csv_dir,
+            "cities.csv",
+            "city,country,population\nTokyo,Japan,13960000\n",
+        );
+        let csv_b = write_csv(
+            &csv_dir,
+            "weather.csv",
+            "location,temperature,humidity\nTokyo,25,60\n",
+        );
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
+
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("cities"),
+        )
+        .await
+        .expect("first load should succeed");
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert_eq!(
+                table.segments().len(),
+                1,
+                "should have 1 segment after first load"
+            );
+        }
+
+        let result = handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("cities"),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "second load should fail due to schema mismatch"
+        );
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("schema mismatch"),
+            "error should mention schema mismatch, got: {err_msg}"
+        );
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should still exist");
+            assert_eq!(
+                table.segments().len(),
+                1,
+                "should still have 1 segment — incompatible load should not add a segment"
+            );
+        }
+
+        let tables_dir = data_dir.join("tables").join("cities");
+        let segment_dirs: Vec<_> = std::fs::read_dir(&tables_dir)
+            .expect("read tables/cities dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(
+            segment_dirs.len(),
+            1,
+            "should have exactly 1 segment directory — rejected segment should be cleaned up"
+        );
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// A real sink over its own empty warehouse under `dir`, for a hand-built
+    /// session whose planner needs the writer's sink.
+    fn planner_sink(dir: &Path) -> Arc<flaredb_engine::iceberg_sink::IcebergSink> {
+        let dir = dir.join("planner-sink");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Runtime::new()
+                        .expect("runtime")
+                        .block_on(
+                            flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
+                                &dir, None, "flaredb", None,
+                            ),
+                        )
+                        .expect("open planner sink")
+                })
+                .join()
+                .expect("sink thread")
+        })
+        .into()
+    }
+
+    fn create_star_tree_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
+        let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
+            64 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(
+            Arc::clone(catalog),
+            Arc::clone(&inverted_cache),
+            Arc::clone(&bloom_cache),
+            None,
+        );
+
+        let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+        let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let olap_schema = olap_schema.with_star_tree_cache(index_cache);
+        let sink = planner_sink(data_dir);
+        let segment_query_planner = StarTreePlanner::new(Arc::clone(catalog));
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(segment_query_planner)],
+        };
+        let parts = flaredb_engine::session::SessionParts::new(optimizer, query_planner, sink);
+        let ctx = flaredb_engine::session::build_session(parts).expect("build FlareDB session");
+
+        ctx.catalog("datafusion")
+            .expect("default catalog should exist")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("should register OLAP schema");
+
+        ctx
+    }
+
+    #[tokio::test]
+    async fn end_to_end_star_tree_integration() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_a = write_csv(
+            &csv_dir,
+            "cities1.csv",
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        );
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
+
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("cities"),
+        )
+        .await
+        .expect("first load should succeed");
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert!(
+                table.star_tree_config().is_none(),
+                "star-tree config should be None before .index set command"
+            );
+            let seg_dir = data_dir
+                .join("tables")
+                .join("cities")
+                .join(&table.segments()[0].id);
+            assert!(
+                !std::fs::read_dir(&seg_dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with("startree.")),
+                "no star-tree index should exist before config is set"
+            );
+        }
+
+        let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM"]},{"column":"*","functions":["COUNT"]}],"max_leaf_records":1}"#;
+        handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "cities",
+            json_config,
+            &repl_state.indexer,
+        )
+        .await
+        .expect("handle_index_set should succeed");
+
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
+            .with_object_store_config(None);
+        repl_state.indexer.start();
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert!(
+                table.star_tree_config().is_some(),
+                "star-tree config should be persisted after .index set command"
+            );
+            let seg_dir = data_dir
+                .join("tables")
+                .join("cities")
+                .join(&table.segments()[0].id);
+            let state = table.segments()[0]
+                .indexes
+                .star_tree
+                .as_ref()
+                .expect("the rebuild records its star-tree");
+            assert!(
+                seg_dir.join(&state.files[0]).exists(),
+                "the recorded star-tree should exist after config is set"
+            );
+        }
+
+        let csv_b = write_csv(
+            &csv_dir,
+            "cities2.csv",
+            "city,country,population\nTokyo,JP,14000000\nMunich,DE,1500000\nChicago,US,2700000\n",
+        );
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("cities"),
+        )
+        .await
+        .expect("second load should succeed");
+
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
+            .with_object_store_config(None);
+        repl_state.indexer.start();
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert_eq!(table.segments().len(), 2, "should have 2 segments");
+            for seg in table.segments() {
+                let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
+                let state = seg
+                    .indexes
+                    .star_tree
+                    .as_ref()
+                    .expect("each segment records its star-tree");
+                assert!(
+                    seg_dir.join(&state.files[0]).exists(),
+                    "segment {} should have its recorded star-tree",
+                    seg.id
+                );
+            }
+        }
+
+        let ctx = create_star_tree_session(&catalog_arc, &data_dir);
+
+        let df = ctx
+            .sql("SELECT country, SUM(population) AS total_pop FROM cities GROUP BY country")
+            .await
+            .expect("SQL should parse");
+
+        let results = df.collect().await.expect("collect should succeed");
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &results {
+            let country_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .expect("country column should be StringArray");
+            let pop_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("population column should be Int64Array");
+
+            for i in 0..batch.num_rows() {
+                rows.push((country_col.value(i).to_owned(), pop_col.value(i)));
+            }
+        }
+
+        let mut country_totals: HashMap<String, i64> = HashMap::new();
+        for (country, pop) in &rows {
+            *country_totals.entry(country.clone()).or_insert(0) += pop;
+        }
+        let mut totals: Vec<(String, i64)> = country_totals.into_iter().collect();
+        totals.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            totals,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "cross-segment country totals should be correct"
+        );
+
+        let df = ctx
+            .sql("SELECT city, population FROM cities ORDER BY population DESC LIMIT 1")
+            .await
+            .expect("SQL should parse");
+        let results = df.collect().await.expect("collect should succeed");
+        let batch = &results[0];
+        let city_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("city column should be StringArray");
+        assert_eq!(
+            city_col.value(0),
+            "Tokyo",
+            "highest population city should be Tokyo via Parquet fallback"
+        );
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handle_index_set_rejects_invalid_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv = write_csv(
+            &csv_dir,
+            "t.csv",
+            "city,country,population\nNYC,US,8000000\n",
+        );
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv.to_str().unwrap(),
+            "t",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("t"),
+        )
+        .await
+        .expect("load should succeed");
+
+        let result = handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "t",
+            "not json",
+            &repl_state.indexer,
+        )
+        .await;
+        assert!(result.is_err(), "should reject invalid JSON");
+
+        let bad_config = r#"{"dimensions_split_order":["nope"],"metric_aggregations":[{"column":"population","functions":["SUM"]}]}"#;
+        let result = handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "t",
+            bad_config,
+            &repl_state.indexer,
+        )
+        .await;
+        assert!(result.is_err(), "should reject invalid star-tree config");
+
+        let cat = catalog_arc.read().unwrap();
+        let table = cat.get_table("t").expect("table should exist");
+        assert!(
+            table.star_tree_config().is_none(),
+            "star-tree config should not be set after failed command"
+        );
+
+        drop(cat);
+        repl_state.indexer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handle_index_set_rejects_missing_table() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
+
+        let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
+        let result = handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "nonexistent",
+            json_config,
+            &repl_state.indexer,
+        )
+        .await;
+        assert!(result.is_err(), "should fail for nonexistent table");
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_segment_star_tree_reaggregates_group_by() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_a = write_csv(
+            &csv_dir,
+            "seg1.csv",
+            "country,city,population\nUS,NYC,8000000\nUS,LA,4000000\nDE,Berlin,3700000\n",
+        );
+        let csv_b = write_csv(
+            &csv_dir,
+            "seg2.csv",
+            "country,city,population\nUS,Chicago,2700000\nDE,Munich,1500000\nJP,Tokyo,14000000\n",
+        );
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
+
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("cities"),
+        )
+        .await
+        .expect("load seg1");
+
+        let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM","COUNT"]}]}"#;
+        handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "cities",
+            json_config,
+            &repl_state.indexer,
+        )
+        .await
+        .expect("set star-tree config");
+
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
+            .with_object_store_config(None);
+        repl_state.indexer.start();
+
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("cities"),
+        )
+        .await
+        .expect("load seg2");
+
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
+            .with_object_store_config(None);
+        repl_state.indexer.start();
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table");
+            assert_eq!(table.segments().len(), 2, "should have 2 segments");
+            for seg in table.segments() {
+                let state = seg
+                    .indexes
+                    .star_tree
+                    .as_ref()
+                    .expect("each segment records its star-tree");
+                let idx_path = data_dir
+                    .join("tables")
+                    .join("cities")
+                    .join(&seg.id)
+                    .join(&state.files[0]);
+                assert!(
+                    idx_path.exists(),
+                    "segment {} should have its recorded star-tree",
+                    seg.id
+                );
+            }
+        }
+
+        // Resolve through OlapSchema (production's capture point) so the
+        // aggregation rewrite and its planning use this statement's one view.
+        let ctx = create_star_tree_session(&catalog_arc, &data_dir);
+
+        let df = ctx
+            .sql("SELECT country, SUM(population) AS total_pop FROM cities GROUP BY country ORDER BY country")
+            .await
+            .expect("SQL should parse");
+        let results = df.collect().await.expect("collect");
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &results {
+            let country_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("StringArray");
+            let pop_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array");
+            for i in 0..batch.num_rows() {
+                rows.push((country_col.value(i).to_owned(), pop_col.value(i)));
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(rows.len(), 3, "should have 3 countries: DE, JP, US");
+        assert_eq!(
+            rows[0],
+            ("DE".to_owned(), 5_200_000),
+            "DE: 3700000 + 1500000"
+        );
+        assert_eq!(rows[1], ("JP".to_owned(), 14_000_000), "JP: 14000000");
+        assert_eq!(
+            rows[2],
+            ("US".to_owned(), 14_700_000),
+            "US: 8000000 + 4000000 + 2700000"
+        );
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// FLA-121: the HTTP listener binds and serves degraded *during* recovery.
+    ///
+    /// Drives the real `AppState` / `OlapSchema` / `start_http_server` path with
+    /// two catalog-backed tables: a `ready_table` (seeded Ready) and a
+    /// `recovering_table` (seeded `Recovering`, simulating an upsert table whose
+    /// PK-index rebuild has not finished). Asserts:
+    ///   - AC1/AC4: `/health` returns 200 immediately (before any recovery) and
+    ///     reports the recovering table with overall status `degraded`.
+    ///   - AC2: a query against the ready table returns 200 with correct rows
+    ///     while the other table is still recovering.
+    ///   - AC3: a query against the recovering table returns a clear error
+    ///     (HTTP 4xx/5xx with a "recovering" message) — not connection-refused,
+    ///     not a silently-wrong result.
+    ///   - AC5: after flipping the recovering table to Ready, the same query
+    ///     returns 200 with complete rows.
+    #[tokio::test]
+    async fn serves_degraded_during_recovery() {
+        use crate::http_api;
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        // Load two real, queryable tables into the catalog.
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
+
+        let ready_csv = write_csv(&csv_dir, "ready.csv", "id,name\n1,alice\n2,bob\n3,carol\n");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            ready_csv.to_str().unwrap(),
+            "ready_table",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("ready_table"),
+        )
+        .await
+        .expect("load ready_table");
+
+        let recovering_csv = write_csv(&csv_dir, "recovering.csv", "id,name\n10,dave\n20,erin\n");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            recovering_csv.to_str().unwrap(),
+            "recovering_table",
+            &repl_state.iceberg_sink,
+            &repl_state.load_registries("recovering_table"),
+        )
+        .await
+        .expect("load recovering_table");
+
+        repl_state.indexer.shutdown().await;
+
+        // Recovery registry seeded BEFORE the server binds: ready_table is Ready
+        // (serve immediately), recovering_table is Recovering (gate it).
+        let recovery = flaredb_engine::health::new_recovery_registry();
+        flaredb_engine::health::mark(
+            &recovery,
+            "ready_table",
+            flaredb_engine::health::RecoveryStatus::Ready,
+        )
+        .expect("mark ready");
+        flaredb_engine::health::mark(
+            &recovery,
+            "recovering_table",
+            flaredb_engine::health::RecoveryStatus::Recovering,
+        )
+        .expect("mark recovering");
+
+        // Build the real OlapSchema (with the recovery gate) + SessionContext.
+        let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
+            64 * 1024 * 1024,
+        ));
+        let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
+            16 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(
+            Arc::clone(&catalog_arc),
+            Arc::clone(&inverted_cache),
+            Arc::clone(&bloom_cache),
+            None,
+        )
+        .with_recovery_registry(Arc::clone(&recovery));
+
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let sink = planner_sink(&data_dir);
+        let planner = StarTreePlanner::new(Arc::clone(&catalog_arc));
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let ctx = flaredb_engine::session::build_session(
+            flaredb_engine::session::SessionParts::new(optimizer, query_planner, sink),
+        )
+        .expect("build FlareDB session");
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+
+        // Bind the server on an ephemeral port and serve — recovery is NOT
+        // complete (recovering_table is still gated), proving the listener
+        // serves during recovery (AC1).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let state = http_api::AppState {
+            ctx,
+            catalog: Arc::clone(&catalog_arc),
+            start_time: Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            task_health: Arc::new(RwLock::new(HashMap::new())),
+            recovery: Arc::clone(&recovery),
+            query_timeout: Duration::from_secs(30),
+            metrics_handle: None,
+        };
+        let router = http_api::create_router(state);
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("server runs");
+        });
+
+        let client = reqwest::Client::new();
+        wait_for_server_ready(&client, addr).await;
+
+        // AC1/AC4: /health responds 200 immediately and reports the recovering
+        // table with overall status "degraded".
+        let health = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("health request should succeed");
+        assert_eq!(health.status(), 200, "AC1: /health serves during recovery");
+        let health_body: serde_json::Value = health.json().await.expect("parse health JSON");
+        assert_eq!(
+            health_body["status"], "degraded",
+            "AC4: overall status degraded while a table recovers"
+        );
+        assert_eq!(
+            health_body["recovery"]["recovering_table"], "recovering",
+            "AC4: /health reports recovering_table as recovering"
+        );
+
+        // AC2: query the ready table — 200 with correct rows.
+        let ready_resp = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({
+                "sql": "SELECT COUNT(*) AS cnt FROM ready_table"
+            }))
+            .send()
+            .await
+            .expect("ready query request should succeed");
+        assert_eq!(ready_resp.status(), 200, "AC2: ready table serves");
+        let ready_json: serde_json::Value = ready_resp.json().await.expect("parse ready JSON");
+        assert_eq!(
+            ready_json["result_table"]["rows"][0][0],
+            serde_json::json!(3),
+            "AC2: ready_table returns its 3 rows"
+        );
+
+        // AC3: query the recovering table — clear error (not 200, not refused).
+        let recovering_resp = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({
+                "sql": "SELECT COUNT(*) AS cnt FROM recovering_table"
+            }))
+            .send()
+            .await
+            .expect("recovering query request should reach the server (not refused)");
+        assert!(
+            !recovering_resp.status().is_success(),
+            "AC3: recovering table must NOT return a (silently-wrong) 200"
+        );
+        let recovering_status = recovering_resp.status();
+        let recovering_body = recovering_resp.text().await.expect("read error body");
+        assert!(
+            recovering_status.is_client_error() || recovering_status.is_server_error(),
+            "AC3: recovering table returns a 4xx/5xx, got {recovering_status}"
+        );
+        assert!(
+            recovering_body.contains("recovering"),
+            "AC3: error message should mention recovering, got: {recovering_body}"
+        );
+
+        // AC5: flip recovering_table to Ready (recovery completed) — same query
+        // now returns 200 with complete results.
+        flaredb_engine::health::mark(
+            &recovery,
+            "recovering_table",
+            flaredb_engine::health::RecoveryStatus::Ready,
+        )
+        .expect("mark ready after recovery");
+        let recovered_resp = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({
+                "sql": "SELECT COUNT(*) AS cnt FROM recovering_table"
+            }))
+            .send()
+            .await
+            .expect("post-recovery query request should succeed");
+        assert_eq!(
+            recovered_resp.status(),
+            200,
+            "AC5: table serves after recovery"
+        );
+        let recovered_json: serde_json::Value =
+            recovered_resp.json().await.expect("parse recovered JSON");
+        assert_eq!(
+            recovered_json["result_table"]["rows"][0][0],
+            serde_json::json!(2),
+            "AC5: recovering_table returns its 2 rows after recovery completes"
+        );
+
+        // /health should now report healthy (no table recovering).
+        let health2 = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("second health request should succeed");
+        let health2_body: serde_json::Value = health2.json().await.expect("parse health2 JSON");
+        assert_eq!(
+            health2_body["status"], "healthy",
+            "AC5: status healthy once all tables recovered"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_server_stays_alive_and_serves_queries() {
+        use crate::http_api;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind to ephemeral port");
+        let addr = listener.local_addr().expect("should have local addr");
+        let ctx = SessionContext::new();
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let catalog = Catalog::new(tmp.path());
+        let state = http_api::AppState {
+            ctx,
+            catalog: Arc::new(RwLock::new(catalog)),
+            start_time: Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            task_health: Arc::new(RwLock::new(HashMap::new())),
+            recovery: flaredb_engine::health::new_recovery_registry(),
+            query_timeout: Duration::from_secs(30),
+            metrics_handle: None,
+        };
+        let router = http_api::create_router(state);
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("server should run");
+        });
+        let client = reqwest::Client::new();
+        wait_for_server_ready(&client, addr).await;
+        let response = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({ "sql": "SELECT 42 AS answer" }))
+            .send()
+            .await
+            .expect("request should succeed");
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.expect("should parse JSON");
+        let rows = body["result_table"]["rows"]
+            .as_array()
+            .expect("should have rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], serde_json::json!(42));
+        server_handle.abort();
+    }
+
+    #[test]
+    fn startup_failure_health_and_failed_recovery_status_are_preserved() {
+        let task_health = Arc::new(RwLock::new(HashMap::new()));
+        record_startup_error(
+            &Default::default(),
+            &task_health,
+            "table-config-loader",
+            &anyhow::anyhow!("source registration failed"),
+        );
+        assert_eq!(
+            task_health.read().unwrap()["table-config-loader"].status,
+            "error"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = Catalog::new(dir.path());
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+        cat.create_table("failed", schema).unwrap();
+        let cat = Arc::new(RwLock::new(cat));
+        let registry = flaredb_engine::health::new_recovery_registry();
+        flaredb_engine::health::mark(
+            &registry,
+            "failed",
+            flaredb_engine::health::RecoveryStatus::Failed,
+        )
+        .unwrap();
+        seed_unstarted_tables(&registry, &cat).unwrap();
+        assert_eq!(
+            flaredb_engine::health::status_nonblocking(&registry, "failed"),
+            Some(flaredb_engine::health::RecoveryStatus::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_index_config_from_file_syncs_star_tree_changes() {
+        use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "pop",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+
+        let old_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let sink = flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
+            &data_dir, None, "flaredb", None,
+        )
+        .await
+        .expect("open sink");
+        sink.create_table(
+            &catalog_arc,
+            "test_table",
+            &schema,
+            flaredb_engine::table_settings::TableSettings {
+                star_tree: Some(old_stc.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create table");
+
+        let new_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned(), "country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let table_config = TableConfig {
+            table_name: "test_table".to_owned(),
+            schema: vec![],
+            ingestion_config: None,
+            transform_configs: None,
+            index_config: Some(flaredb_engine::table_config::IndexConfig {
+                inverted_index_columns: None,
+                bloom_filter_columns: None,
+                range_index_columns: None,
+                star_tree_config: Some(new_stc.clone()),
+                sorted_column: None,
+            }),
+            upsert_config: None,
+        };
+
+        let updated =
+            sync_index_config_from_file(&catalog_arc, &table_config, &sink, &Default::default())
+                .await
+                .expect("sync should succeed");
+        assert!(updated, "config change should be detected");
+
+        let cat = catalog_arc.read().unwrap();
+        let table = cat.get_table("test_table").expect("table exists");
+        let stored_stc = table
+            .star_tree_config()
+            .expect("star-tree config should exist");
+        assert_eq!(
+            stored_stc.dimensions_split_order,
+            vec!["city", "country"],
+            "star-tree config should be updated to include 'country'"
+        );
+        let declared = sink
+            .table_definition("test_table")
+            .await
+            .expect("definition")
+            .1;
+        assert_eq!(
+            declared.star_tree.as_ref(),
+            Some(&new_stc),
+            "the new config is the one Iceberg holds"
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_indexes_queues_rebuild_after_config_sync() {
+        use flaredb_engine::indexer::IndexAction;
+        use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let catalog = Catalog::new(&data_dir);
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "pop",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+
+        let old_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+        let old_hash = old_stc.config_hash(&schema).expect("hash");
+
+        let sink = flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
+            &data_dir, None, "flaredb", None,
+        )
+        .await
+        .expect("open sink");
+        sink.create_table(
+            &catalog_arc,
+            "test_table",
+            &schema,
+            flaredb_engine::table_settings::TableSettings {
+                star_tree: Some(old_stc.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create table");
+
+        let seg_dir = data_dir.join("tables").join("test_table").join("seg_001");
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+        std::fs::write(seg_dir.join("data.parquet"), b"fake").expect("write parquet");
+
+        {
+            let mut cat = catalog_arc.write().unwrap();
+            cat.add_segment(
+                "test_table",
+                flaredb_engine::catalog::SegmentMetadata {
+                    id: "seg_001".to_owned(),
+                    row_count: 100,
+                    size_bytes: 1024,
+                    parquet_location: seg_dir.join("data.parquet").to_string_lossy().into_owned(),
+                    indexes: flaredb_engine::index_state::SegmentIndexes {
+                        star_tree: Some(flaredb_engine::index_state::IndexState::built_now(
+                            old_hash.clone(),
+                            None,
+                            1,
+                            vec![
+                                flaredb_engine::index_state::SidecarKind::StarTree
+                                    .file_name(None, 1),
+                            ],
+                        )),
+                        ..Default::default()
+                    },
+                },
+            )
+            .expect("add segment");
+        }
+
+        let new_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned(), "pop".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+        let new_hash = new_stc.config_hash(&schema).expect("hash");
+        assert_ne!(old_hash, new_hash, "config hashes must differ");
+
+        let table_config = TableConfig {
+            table_name: "test_table".to_owned(),
+            schema: vec![],
+            ingestion_config: None,
+            transform_configs: None,
+            index_config: Some(flaredb_engine::table_config::IndexConfig {
+                inverted_index_columns: None,
+                bloom_filter_columns: None,
+                range_index_columns: None,
+                star_tree_config: Some(new_stc.clone()),
+                sorted_column: None,
+            }),
+            upsert_config: None,
+        };
+
+        sync_index_config_from_file(&catalog_arc, &table_config, &sink, &Default::default())
+            .await
+            .expect("sync should succeed");
+
+        let table_info = {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("test_table").unwrap();
+            TableIndexInfo {
+                name: "test_table".to_owned(),
+                schema: Arc::clone(table.schema()),
+                star_tree_config: table.star_tree_config().cloned(),
+                inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+                range_columns: table.range_index_columns().map(<[String]>::to_vec),
+                segments: table.segments().to_vec(),
+            }
+        };
+
+        let table_dir = data_dir.join("tables").join("test_table");
+        let jobs = collect_star_tree_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "should queue exactly 1 rebuild job for the segment with stale hash"
+        );
+        assert_eq!(jobs[0].segment_id, "seg_001");
+        match &jobs[0].action {
+            IndexAction::StarTree { config_hash, .. } => {
+                assert_eq!(
+                    config_hash, &new_hash,
+                    "job should carry the new config hash"
+                );
+            }
+            other => panic!("expected StarTree action, got {other:?}"),
+        }
+    }
+
+    /// Build a real Parquet segment on disk plus its `inverted.idx`, then build
+    /// a `Catalog` whose segment carries the committed inverted index state,
+    /// and return the catalog as a restart rebuilds it. This models the exact state
+    /// at process restart: index files on local disk, state persisted in
+    /// `indexes.json`.
+    fn build_persisted_inverted_segment(
+        data_dir: &Path,
+        table: &str,
+        seg_id: &str,
+        columns: &[String],
+    ) -> (Arc<RwLock<Catalog>>, String) {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("pop", DataType::Int64, false),
+        ]));
+
+        let seg_dir = data_dir.join("tables").join(table).join(seg_id);
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+
+        // Write a real, readable Parquet segment.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["nyc", "sf", "nyc"])),
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3])),
+            ],
+        )
+        .expect("create batch");
+        let parquet_path = seg_dir.join("data.parquet");
+        let file = std::fs::File::create(&parquet_path).expect("create parquet");
+        let mut writer =
+            ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("create writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        // Build the REAL inverted index file the same way the indexer does.
+        let inverted_filename =
+            flaredb_engine::index_state::SidecarKind::Inverted.file_name(None, 1);
+        flaredb_engine::inverted_index::build_and_write(
+            &seg_dir,
+            std::slice::from_ref(&batch),
+            columns,
+            &inverted_filename,
+        )
+        .expect("build inverted index");
+        assert!(
+            seg_dir.join(&inverted_filename).exists(),
+            "the recorded inverted index must exist before save/reload"
+        );
+
+        let inverted_hash = flaredb_engine::catalog::compute_inverted_index_hash(columns);
+
+        let segment_location = parquet_path.to_string_lossy().into_owned();
+        let mut cat = Catalog::new(data_dir);
+        cat.create_table_with_settings(
+            table,
+            &schema,
+            flaredb_engine::table_settings::TableSettings {
+                ..Default::default()
+            },
+        )
+        .expect("create table");
+        cat.apply_config(table, |s| s.inverted_columns = Some(columns.to_vec()))
+            .expect("set inverted columns");
+        cat.add_segment(
+            table,
+            flaredb_engine::catalog::SegmentMetadata {
+                id: seg_id.to_owned(),
+                row_count: 3,
+                size_bytes: 1024,
+                parquet_location: segment_location.clone(),
+                indexes: Default::default(),
+            },
+        )
+        .expect("add segment");
+        // Commit the inverted-index state exactly as the background indexer does
+        // after it finishes building: into the segment's `indexes.json`.
+        cat.set_segment_index(
+            table,
+            seg_id,
+            flaredb_engine::index_state::SidecarKind::Inverted,
+            Some(flaredb_engine::index_state::IndexState::built_now(
+                inverted_hash.clone(),
+                None,
+                1,
+                vec![inverted_filename],
+            )),
+        )
+        .expect("commit inverted index state");
+
+        // Restart boundary: the segment list is rebuilt from Iceberg, the
+        // configuration comes from Iceberg, and the only local state is the
+        // segment's `indexes.json`.
+        let record = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
+            .expect("read index record")
+            .expect("the record is written beside the index file");
+        let mut reloaded = Catalog::new(data_dir);
+        reloaded
+            .create_table_with_settings(
+                table,
+                &schema,
+                flaredb_engine::table_settings::TableSettings::default(),
+            )
+            .expect("create table");
+        reloaded
+            .apply_config(table, |s| s.inverted_columns = Some(columns.to_vec()))
+            .expect("install the configuration Iceberg holds");
+        reloaded
+            .add_segment(
+                table,
+                flaredb_engine::catalog::SegmentMetadata {
+                    id: seg_id.to_owned(),
+                    row_count: record.row_count,
+                    size_bytes: 1024,
+                    parquet_location: record.parquet_location,
+                    indexes: record.indexes,
+                },
+            )
+            .expect("add segment");
+        (Arc::new(RwLock::new(reloaded)), inverted_hash)
+    }
+
+    fn table_index_info(catalog_arc: &Arc<RwLock<Catalog>>, table: &str) -> TableIndexInfo {
+        let cat = catalog_arc.read().unwrap();
+        let meta = cat.get_table(table).unwrap();
+        TableIndexInfo {
+            name: table.to_owned(),
+            schema: Arc::clone(meta.schema()),
+            star_tree_config: meta.star_tree_config().cloned(),
+            inverted_columns: meta.inverted_index_columns().map(<[String]>::to_vec),
+            range_columns: meta.range_index_columns().map(<[String]>::to_vec),
+            segments: meta.segments().to_vec(),
+        }
+    }
+
+    /// FLA-122: after a restart, a segment whose inverted index file is present
+    /// on disk AND whose `indexes.json` state survived the restart
+    /// must NOT be queued for a rebuild.
+    #[test]
+    fn inverted_index_skips_rebuild_when_persisted_and_valid() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let columns = vec!["city".to_owned()];
+        let (catalog_arc, inverted_hash) =
+            build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
+
+        // Sanity: the state actually round-tripped through indexes.json.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let seg = &cat.get_table("events").unwrap().segments()[0];
+            assert_eq!(
+                seg.indexes
+                    .config_hash(flaredb_engine::index_state::SidecarKind::Inverted),
+                Some(inverted_hash.as_str()),
+                "the inverted index state must survive a restart"
+            );
+        }
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_inverted_index_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            0,
+            "persisted+valid inverted index must NOT be rebuilt on restart, got {jobs:?}"
+        );
+    }
+
+    /// AC3 guard: a genuinely missing inverted index file (hash present) must
+    /// still be rebuilt.
+    #[test]
+    fn inverted_index_rebuilds_when_file_missing() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let columns = vec!["city".to_owned()];
+        let (catalog_arc, _hash) =
+            build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
+
+        // Delete the recorded index file to simulate a lost/corrupt index.
+        let seg_dir = data_dir.join("tables").join("events").join("seg_001");
+        let recorded = flaredb_engine::index_state::IndexRecord::read(&seg_dir)
+            .unwrap()
+            .expect("the persisted segment records its index")
+            .indexes
+            .inverted
+            .expect("inverted state");
+        std::fs::remove_file(seg_dir.join(&recorded.files[0])).expect("remove inverted index");
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_inverted_index_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "missing inverted index file MUST be rebuilt (AC3)"
+        );
+    }
+
+    /// AC3 guard: a hash mismatch (config changed) must still rebuild even when
+    /// the file is present.
+    #[test]
+    fn inverted_index_rebuilds_when_hash_mismatched() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let columns = vec!["city".to_owned()];
+        let (catalog_arc, _hash) =
+            build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
+
+        // Change the configured columns so the live config hash no longer
+        // matches the persisted segment hash.
+        {
+            let mut cat = catalog_arc.write().unwrap();
+            cat.apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["city".to_owned(), "pop".to_owned()])
+            })
+            .expect("update inverted columns");
+        }
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_inverted_index_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "hash-mismatched inverted index MUST be rebuilt (AC3)"
+        );
+    }
+
+    /// A bloom config applies to segments sealed after it is set. A table with an
+    /// already-sealed segment that has no bloom filter gets no index job on
+    /// restart: there is no in-place Parquet rewrite to queue.
+    #[tokio::test]
+    async fn bloom_config_on_sealed_segment_queues_no_index_job_after_restart() {
+        use flaredb_engine::catalog::BloomFilterColumnConfig;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+        ]));
+        let sealed = {
+            let mut cat = Catalog::new(&data_dir);
+            cat.create_table_with_settings(
+                "events",
+                &schema,
+                flaredb_engine::table_settings::TableSettings {
+                    ..Default::default()
+                },
+            )
+            .expect("create table");
+            cat.add_segment(
+                "events",
+                flaredb_engine::catalog::SegmentMetadata {
+                    id: "seg_001".to_owned(),
+                    row_count: 2,
+                    size_bytes: 1024,
+                    parquet_location: data_dir
+                        .join("tables/events/seg_001/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: Default::default(),
+                },
+            )
+            .expect("add sealed segment");
+            cat.apply_config("events", |s| {
+                s.bloom_columns = Some(vec![BloomFilterColumnConfig {
+                    column: "city".to_owned(),
+                    fpp: 0.01,
+                    ndv: None,
+                }])
+            })
+            .expect("set bloom columns");
+            cat
+        };
+
+        // Restart: the sealed segment list comes from Iceberg; run startup index
+        // recovery over it.
+        let reloaded = Arc::new(RwLock::new(sealed));
+        let mut repl_state = test_repl_state(&reloaded, &data_dir).await;
+        recover_indexes(&reloaded, &data_dir, &repl_state).expect("recover indexes");
+        let status = repl_state.indexer.status();
+        assert_eq!(status.total, 0, "no index job may be queued for bloom");
+        assert_eq!(status.pending, 0);
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// The writer options a server is started with for an `s3://` Iceberg
+    /// warehouse in the in-memory object store.
+    fn s3_warehouse_cli(data_dir: &Path, bucket: &str, warehouse: Option<&str>) -> Cli {
+        let mut args = vec![
+            "rust-olap".to_owned(),
+            "--data-dir".to_owned(),
+            data_dir.display().to_string(),
+        ];
+        if let Some(warehouse) = warehouse {
+            args.extend(["--iceberg-warehouse".to_owned(), warehouse.to_owned()]);
+        }
+        for (flag, value) in [
+            (
+                "--s3-endpoint",
+                flaredb_engine::object_storage::IN_MEMORY_ENDPOINT,
+            ),
+            ("--s3-bucket", bucket),
+            ("--s3-access-key-id", "test"),
+            ("--s3-secret-access-key", "test"),
+        ] {
+            args.extend([flag.to_owned(), value.to_owned()]);
+        }
+        args.push("--s3-allow-http".to_owned());
+        Cli::try_parse_from(args).expect("parse the writer options")
+    }
+
+    async fn sink_for(
+        cli: &Cli,
+        data_dir: &Path,
+    ) -> Result<Arc<flaredb_engine::iceberg_sink::IcebergSink>> {
+        let store = build_object_store_config(cli)?;
+        let catalog = iceberg_catalog(cli, store.is_some())?;
+        flaredb_engine::engine::open_iceberg_sink(
+            &catalog,
+            &cli.iceberg_sink_namespace,
+            data_dir,
+            store.as_ref(),
+        )
+        .await
+    }
+
+    fn events_batch() -> datafusion::arrow::record_batch::RecordBatch {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("events batch")
+    }
+
+    async fn keys(store: &Arc<dyn object_store::ObjectStore>) -> Vec<String> {
+        use futures::StreamExt as _;
+        store
+            .list(None)
+            .map(|meta| meta.expect("list object").location.to_string())
+            .collect()
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_s3_warehouse_writer_seals_into_the_store_and_keeps_its_pointers_local() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let bucket = "fla227-cli-warehouse";
+        let cli = s3_warehouse_cli(&data_dir, bucket, Some(&format!("s3://{bucket}/lake")));
+        let sink = sink_for(&cli, &data_dir).await.expect("open the sink");
+
+        sink.create_iceberg_table(
+            "events",
+            &events_batch().schema(),
+            &flaredb_engine::table_settings::TableSettings::default(),
+            "native-uuid",
+        )
+        .await
+        .expect("create the table");
+        let meta = {
+            let watermark =
+                flaredb_engine::iceberg_sink::OffsetWatermark::new("events", vec![(0, 5)]);
+            flaredb_engine::ingestion::flush::seal_segment(
+                &sink,
+                flaredb_engine::ingestion::flush::SealInput {
+                    batches: vec![events_batch()],
+                    table_name: "events",
+                    data_dir: &data_dir,
+                    schema: events_batch().schema(),
+                    indexes: flaredb_engine::ingestion::flush::SealIndexConfig::default(),
+                    segment_id: flaredb_engine::ingestion::flush::streaming_segment_id(
+                        "events", 0, 5,
+                    ),
+                    watermark: &watermark,
+                    native_uuid: None,
+                    write_config: flaredb_engine::iceberg_sink::SegmentWriteConfig::default(),
+                    deletes: &[],
+                    memory_pool: &(Arc::new(
+                        datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
+                    ) as Arc<dyn MemoryPool>),
+                    key_columns: None,
+                },
+            )
+            .await
+            .expect("seal")
+            .expect("rows were sealed")
+            .metadata
+        };
+
+        // The data file and the table's metadata files are objects in the store.
+        let store_config = Arc::new(build_object_store_config(&cli).unwrap().unwrap());
+        let store = flaredb_engine::object_storage::build_object_store(&store_config).unwrap();
+        let location = meta.parquet_location.clone();
+        assert!(
+            location.starts_with(&format!("s3://{bucket}/lake/")),
+            "{location}"
+        );
+        let objects = keys(&store).await;
+        let key = location.strip_prefix(&format!("s3://{bucket}/")).unwrap();
+        assert!(objects.iter().any(|k| k == key), "data file in the store");
+        assert!(
+            objects.iter().any(|k| k.ends_with(".metadata.json")),
+            "table metadata in the store: {objects:?}"
+        );
+        assert!(
+            objects.iter().all(|k| k.starts_with("lake/")),
+            "everything under the warehouse prefix: {objects:?}"
+        );
+        // The pointer and lock files are on local disk, not in the store.
+        let catalog_dir = data_dir.join("iceberg_catalog");
+        assert!(catalog_dir.is_dir());
+        assert!(!objects.iter().any(|k| k.contains("iceberg_catalog")));
+        assert!(!data_dir.join("warehouse").exists(), "no local warehouse");
+        // The pointer and lock files exist in the local catalog directory.
+        assert!(catalog_dir.join("LOCK").is_file());
+        let pointers = std::fs::read_dir(catalog_dir.join("tables"))
+            .expect("pointer directory")
+            .count();
+        assert_eq!(pointers, 1, "one pointer for the one table");
+
+        // A query returns the rows: the sealed segment served from the store.
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        {
+            let mut cat = catalog.write().expect("catalog lock");
+            cat.create_table("events", events_batch().schema())
+                .expect("create table");
+            cat.add_segment("events", meta.clone())
+                .expect("add segment");
+        }
+        let olap_schema = OlapSchema::new(
+            Arc::clone(&catalog),
+            Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(0)),
+            None,
+        )
+        .with_object_store_config(Some(Arc::clone(&store_config)));
+        let mut parts = flaredb_engine::session::SessionParts::new(
+            StarTreeOptimizer::new(Arc::clone(&catalog)),
+            StarTreeQueryPlanner {
+                extension_planners: vec![],
+            },
+            planner_sink(&data_dir),
+        );
+        parts.object_store = Some(Arc::clone(&store_config));
+        let ctx = flaredb_engine::session::build_session(parts).expect("session");
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+        let rows = ctx
+            .sql("SELECT COUNT(*), SUM(id) FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query the sealed segment");
+        let value = |column: usize| {
+            rows[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64")
+                .value(0)
+        };
+        assert_eq!((value(0), value(1)), (3, 6));
+
+        // Reopening from the same data directory sees the same snapshot.
+        let before = sink.current_snapshot_id("events").await;
+        assert!(before.is_some());
+        drop(sink);
+        let reopened = sink_for(&cli, &data_dir).await.expect("reopen the sink");
+        let after = reopened
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .expect("committed table after reopen");
+        assert_eq!(reopened.current_snapshot_id("events").await, before);
+        assert_eq!(after.data_files.len(), 1);
+        assert_eq!(after.data_files[0].url, location);
+    }
+
+    #[tokio::test]
+    async fn an_s3_warehouse_without_s3_options_is_a_startup_error() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cli = Cli::try_parse_from([
+            "rust-olap",
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--iceberg-warehouse",
+            "s3://bucket/lake",
+        ])
+        .expect("parse");
+        let error = sink_for(&cli, tmp.path())
+            .await
+            .expect_err("no S3 object store is configured");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no S3 object store is configured")
+                && message.contains("--s3-endpoint"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_s3_warehouse_in_another_bucket_is_a_startup_error() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cli = s3_warehouse_cli(tmp.path(), "configured", Some("s3://other/lake"));
+        let error = sink_for(&cli, tmp.path())
+            .await
+            .expect_err("the warehouse is not in the configured bucket");
+        assert!(format!("{error:#}").contains("not in the configured S3 bucket"));
+    }
+
+    #[tokio::test]
+    async fn without_an_iceberg_option_the_warehouse_is_under_the_data_directory() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cli = Cli::try_parse_from(["rust-olap", "--data-dir", tmp.path().to_str().unwrap()])
+            .expect("parse");
+        let _sink = sink_for(&cli, tmp.path()).await.expect("open the sink");
+        assert!(tmp.path().join("warehouse").is_dir());
+        assert!(tmp.path().join("iceberg_catalog").is_dir());
+    }
+}

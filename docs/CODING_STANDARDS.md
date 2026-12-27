@@ -29,7 +29,7 @@ Standards for writing performant, maintainable, idiomatic Rust in this codebase.
 
 ## Code organization
 
-- One module per logical concern. As `main.rs` grows, extract into `src/lib.rs` with focused modules (e.g., `repl`, `storage`, `index`).
+- One module per logical concern. Code an embedding program needs belongs in `flaredb-engine`, and command-line, listener and prompt code in `flaredb-server`, each in focused modules (e.g., `repl`, `storage`, `index`).
 - Public API surface should be minimal. Default to `pub(crate)` visibility; only use `pub` for items that need to be exposed externally.
 - Keep functions short and single-purpose. If a function has more than one reason to change, split it.
 
