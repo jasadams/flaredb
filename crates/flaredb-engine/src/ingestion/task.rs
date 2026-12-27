@@ -156,8 +156,11 @@ enum Delivery {
     Continue,
     /// It was stopped.
     Stopped,
-    /// The source went back: save what was accepted, then stop.
-    OffsetWentBack(WriteError),
+    /// The topic's offsets went back: stop the table.
+    OffsetWentBack {
+        offset: i64,
+        last: i64,
+    },
 }
 
 /// A record batch that cannot fit one segment's byte limit.
@@ -1110,13 +1113,8 @@ impl IngestionTask {
         match delivery {
             Delivery::Continue => {}
             Delivery::Stopped => stopped[index] = true,
-            Delivery::OffsetWentBack(error) => {
-                // What was accepted is good: save it before stopping.
-                if let Err(save) = ctx.writer.flush().await {
-                    Self::writer_failed(contexts, index, stopped, save);
-                }
-                Self::fail(ctx, "offset_not_increasing", &error.into());
-                stopped[index] = true;
+            Delivery::OffsetWentBack { offset, last } => {
+                Self::stop_for_offset(contexts, index, stopped, offset, last).await;
             }
         }
         if stopped[index] || ctx.abort.load(Ordering::Acquire) {
@@ -1269,6 +1267,37 @@ impl IngestionTask {
         Probe::Ready(())
     }
 
+    /// The topic gave an offset that does not follow the last one taken: it was
+    /// deleted and created again, or Kafka lost records. Rows taken under a
+    /// reused offset would be lost, so the table stops streaming. What it had
+    /// accepted is good and is saved first.
+    async fn stop_for_offset(
+        contexts: &[LoopContext],
+        index: usize,
+        stopped: &mut [bool],
+        offset: i64,
+        last: i64,
+    ) {
+        let ctx = &contexts[index];
+        let (table, topic) = (ctx.config.table_name.as_str(), ctx.config.topic.as_str());
+        let partition = ctx.partition;
+        if let Err((failed, error)) = Self::drain_table(contexts, table).await {
+            Self::fail(&contexts[failed], "persistence_failed", &error);
+        }
+        let error = format!(
+            "table '{table}' stopped streaming: topic '{topic}' partition {partition} returned \
+             offset {offset}, which does not come after {last}, the last offset taken from it. The \
+             topic was probably deleted and created again, or Kafka lost recent data. Rows already \
+             in the table stay. To stream the topic as it is now, drop the table and create it again."
+        );
+        tracing::error!(table, partition, "{error}");
+        Self::update_health(ctx, |health| {
+            "offset_went_back".clone_into(&mut health.status);
+            health.error = Some(error);
+        });
+        stop_table(contexts, stopped, table);
+    }
+
     /// Ingest one record already taken from a consumer's main queue. A held
     /// partition still ingests it (at most one over the limit) and then holds
     /// again if its table is busy saving.
@@ -1376,8 +1405,8 @@ impl IngestionTask {
                     return Delivery::Continue;
                 } else {
                     match error.downcast::<WriteError>() {
-                        Ok(error @ WriteError::OffsetNotIncreasing { .. }) => {
-                            return Delivery::OffsetWentBack(error);
+                        Ok(WriteError::OffsetNotIncreasing { offset, last }) => {
+                            return Delivery::OffsetWentBack { offset, last };
                         }
                         Ok(error) => ("publication_failed", error.into()),
                         Err(error) => ("publication_failed", error),

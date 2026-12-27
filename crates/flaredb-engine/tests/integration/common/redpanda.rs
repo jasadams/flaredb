@@ -98,6 +98,39 @@ impl Broker {
             .expect("create topic");
     }
 
+    /// Delete `topic` and create it again, empty, as an operator would.
+    pub async fn recreate_topic(&self, topic: &str, partitions: i32) {
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("admin client");
+        admin
+            .delete_topics(&[topic], &AdminOptions::new())
+            .await
+            .expect("delete topic")[0]
+            .as_ref()
+            .expect("delete topic");
+        // The deletion is applied after it is acknowledged.
+        let started = std::time::Instant::now();
+        loop {
+            let created = admin
+                .create_topics(
+                    &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
+                    &AdminOptions::new(),
+                )
+                .await
+                .expect("create topic");
+            if created[0].is_ok() {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "could not create '{topic}' again: {created:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// A producer for this broker.
     pub fn producer(&self) -> FutureProducer {
         ClientConfig::new()

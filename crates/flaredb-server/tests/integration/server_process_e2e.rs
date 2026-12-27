@@ -991,6 +991,94 @@ async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
     server.stop();
 }
 
+/// A topic deleted and created again restarts at offset 0. Its records would be
+/// saved under offsets the table already holds and be lost without a word, so
+/// the table stops streaming and says so, again after `.ingest` and a restart,
+/// until it is dropped and created again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_whose_offsets_go_back_stops_the_table_with_an_error() {
+    const OLD: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("moved", 1).await;
+    produce_ids(&broker, "moved", 0, &(0..10).collect::<Vec<_>>()).await;
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let configs = tmp.path().join("tables");
+    std::fs::create_dir_all(&configs).unwrap();
+    let config = serde_json::json!({
+        "tableName": "t",
+        "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+        "ingestionConfig": {"topic": "moved", "brokers": broker.brokers()},
+    });
+    std::fs::write(configs.join("t.json"), config.to_string()).unwrap();
+    let args = ["--load-tables", configs.to_str().unwrap()];
+
+    let mut server = Server::start_repl(&dir, &args).await;
+    wait_for_keys(&server, "t", &OLD).await;
+    server.repl(".flush t");
+
+    // Fewer records than were saved, so that however soon the consumer looks
+    // again its position is past the end. A new topic that already reaches the
+    // saved position cannot be told apart from the old one.
+    broker.recreate_topic("moved", 1).await;
+    produce_ids(&broker, "moved", 0, &(100..109).collect::<Vec<_>>()).await;
+    wait_for_stop(&server).await;
+    let status = server.repl(".status");
+    assert!(status.contains("partition 0: offset_went_back"), "{status}");
+    assert!(status.contains("records ingested: 10,"), "{status}");
+    let described = server.repl(".describe t");
+    assert!(described.contains("State:       error"), "{described}");
+    assert!(
+        described.contains("topic 'moved' partition 0 returned offset"),
+        "{described}"
+    );
+    wait_for_keys(&server, "t", &OLD).await;
+
+    // Streaming again from the saved position, past the end of a new topic,
+    // reaches the same error.
+    server.repl(".stop t");
+    broker.recreate_topic("moved", 1).await;
+    produce_ids(&broker, "moved", 0, &(200..205).collect::<Vec<_>>()).await;
+    server.repl(".ingest moved t");
+    wait_for_stop(&server).await;
+    wait_for_keys(&server, "t", &OLD).await;
+    server.stop();
+
+    let mut server = Server::start_repl(&dir, &args).await;
+    wait_for_stop(&server).await;
+    wait_for_keys(&server, "t", &OLD).await;
+
+    // What the error says to do.
+    server.repl(".drop t");
+    server.stop();
+    let server = Server::start_repl(&dir, &args).await;
+    wait_for_keys(&server, "t", &["200", "201", "202", "203", "204"]).await;
+    server.stop();
+}
+
+/// Wait until partition 0 of table `t` reports that its offsets went back.
+async fn wait_for_stop(server: &Server) {
+    let started = tokio::time::Instant::now();
+    loop {
+        let health = server.health().await;
+        let entry = &health["ingestion"]["t:p0"];
+        if entry["status"] == "offset_went_back" {
+            let error = entry["error"].as_str().unwrap_or_default();
+            for named in ["table 't'", "topic 'moved'", "partition 0", "after 9,"] {
+                assert!(error.contains(named), "{error}");
+            }
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the table never stopped: {health}\n{}",
+            server.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A table registered by `--load-tables` on an earlier start, whose commits
 /// Iceberg holds (the in-memory catalog never heard of it), is rebuilt from
 /// Iceberg before anything is served, and its ingestion resumes one past the

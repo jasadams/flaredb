@@ -7,6 +7,7 @@ use datafusion::prelude::SessionContext;
 use flaredb_engine::catalog::Catalog;
 use flaredb_engine::engine::EngineState;
 use flaredb_engine::engine::streaming::{IngestionRequest, ReadAheadArg, start_ingestion};
+use flaredb_engine::health::is_table_entry;
 
 pub async fn handle_ingest(
     ctx: &SessionContext,
@@ -74,6 +75,9 @@ pub fn handle_status(repl_state: &EngineState) {
                     .map_or_else(String::new, |error| format!(" ({error})"))
             );
         }
+        for line in partition_errors(repl_state, table_name) {
+            println!("{line}");
+        }
         println!("{}", run_counts(total_rows, total_errors, total_flushes));
         println!("    in memory, not yet saved: {seg_rows} rows ({seg_age_secs:.1}s old)");
         for task in &tasks {
@@ -83,6 +87,35 @@ pub fn handle_status(repl_state: &EngineState) {
             );
         }
     }
+}
+
+/// What stopped each partition that stopped, in partition order.
+fn partition_errors(repl_state: &EngineState, table_name: &str) -> Vec<String> {
+    let Ok(health) = repl_state.health_registry.read() else {
+        return Vec::new();
+    };
+    let mut stopped: Vec<_> = health
+        .iter()
+        .filter(|(name, entry)| {
+            is_table_entry(name, table_name)
+                && entry.partition.is_some()
+                && entry.status != "consuming"
+        })
+        .filter_map(|(_, entry)| {
+            let error = entry.error.as_deref()?;
+            Some((entry.partition, entry.status.clone(), error.to_owned()))
+        })
+        .collect();
+    stopped.sort_by_key(|(partition, ..)| *partition);
+    stopped
+        .into_iter()
+        .map(|(partition, status, error)| {
+            format!(
+                "    partition {}: {status} ({error})",
+                partition.unwrap_or_default()
+            )
+        })
+        .collect()
 }
 
 /// The counters of the running tasks. They are held in memory, so they start at
