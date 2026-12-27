@@ -5,12 +5,14 @@
 ```bash
 cargo test                    # run all tests (use scripts/dev-build, see .claude/build-test.md)
 cargo test --lib              # library unit tests only
-cargo test --test integration star_tree_e2e::    # star-tree query correctness
-cargo test --test integration index_lifecycle_e2e::  # index lifecycle operations
+cargo test -p flaredb-engine --test integration star_tree_e2e::    # star-tree query correctness
+cargo test -p flaredb-engine --test integration index_lifecycle_e2e::  # index lifecycle operations
 ```
 
-Every file under `tests/integration/` is a module of the one `integration` test binary
-(`tests/integration/main.rs`), so pick a file with its module name as the test filter. A new
+Every file under a crate's `tests/integration/` is a module of that crate's one `integration`
+test binary (`tests/integration/main.rs`), so pick a file with its module name as the test
+filter. Paths below are in `crates/flaredb-engine/` except `server_process_e2e.rs` and
+`s3_upsert_concurrent_e2e.rs`, which are in `crates/flaredb-server/`. A new
 test file needs a `mod <name>;` line in `main.rs`.
 
 Test suites:

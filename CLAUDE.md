@@ -58,7 +58,7 @@ This project is **pure Rust** — no C/C++ FFI, no JNI, no bindings to non-Rust 
 **This is a database. Correct results are table stakes — DataFusion + Parquet already returns correct results without any of our indexes. Every feature we build (star-tree, HLL, future indexes) exists to make queries faster. A feature that produces correct results but doesn't use the index shipped nothing.**
 
 Rules for every agent (implementation, triage, verification):
-- **Every ticket that adds or modifies index behavior MUST include tests that assert the query path**, not just result correctness. Use the query path harness in `tests/integration/query_path_e2e.rs` — it has `assert_uses_index()`, `assert_bypasses_optimizer()`, and `assert_partial_index()`.
+- **Every ticket that adds or modifies index behavior MUST include tests that assert the query path**, not just result correctness. Use the query path harness in `crates/flaredb-engine/tests/integration/query_path_e2e.rs` — it has `assert_uses_index()`, `assert_bypasses_optimizer()`, and `assert_partial_index()`.
 - **Correct results alone do not prove an index feature works.** If the test would pass identically without the index existing, it is not testing the feature.
 - **Verification agents must NEVER revise acceptance criteria.** If the implementation deviates from the spec, flag the deviation — do not rewrite the criterion to match what was built and stamp PASS. Changing the spec is the ticket author's decision, not the verifier's.
 - **Triage agents must include index-path assertions in acceptance criteria** for any ticket that touches optimizer, query planning, or index construction. Example criterion: "Query `X` uses `SegmentQuery` path (verified via `assert_uses_index`)".
@@ -89,10 +89,9 @@ Read `docs/CODING_STANDARDS.md` before writing any code. Key rules:
 - No fallback/degraded-mode code — fix root causes
 
 ## Project structure
-- `src/main.rs`, `src/cli.rs` — the server binary: CLI flags, startup wiring, HTTP and Flight SQL listeners, and the interactive REPL (`src/repl/`)
-- `src/lib.rs` — the engine library (`rust_olap`); `src/session.rs` builds the one query session
-- `src/` — engine modules: catalog, table providers, star-tree and other indexes, ingestion, upsert, Iceberg sink; `docs/ARCHITECTURE.md` maps them
-- `tests/` — integration tests, including `tests/integration/query_path_e2e.rs` and the plan snapshots in `tests/integration/snapshots/`
+- `crates/flaredb-engine/` — the engine library (`flaredb_engine`): catalog, table providers, star-tree and other indexes, ingestion, upsert, Iceberg sink, and `src/engine/` (`Engine`, the interface an embedding program uses); `src/session.rs` builds the one query session; `docs/ARCHITECTURE.md` maps them
+- `crates/flaredb-server/` — the server binary (`rust-olap`): CLI flags, HTTP and Flight SQL listeners, and the interactive REPL (`src/repl/`), each of the three a Cargo feature. It depends on the engine; the engine never depends on it
+- `crates/*/tests/` — integration tests, one binary per crate; a test goes in the crate whose behaviour it tests. The query path tests and plan snapshots are in the engine's
 - `benchmarks/` — ClickBench scripts and the committed baselines; `deploy/` — container and cluster configs; `vendor/iceberg-rust/` — patched Iceberg copy
 - `data/` — sample data files for testing
 - `docs/ARCHITECTURE.md` — what the code is today, read first
