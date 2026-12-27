@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The Kafka consumer loop: it reads records and writes them into a table
-//! through [`crate::write`].
+//! through [`flaredb_engine::write`].
 //!
 //! Each `IngestionTask` identifies one partition. One node-wide dispatcher:
 //!
@@ -38,11 +38,11 @@ use tokio::task::JoinHandle;
 mod polling;
 use polling::{Probe, ReceiverProbe};
 
-use super::config::IngestionConfig;
-use super::deserialize::deserialize_json_batch;
-use super::read_ahead::KafkaReadAhead;
-use crate::health::HealthRegistry;
-use crate::write::{PartitionStats, PartitionWriter, Permit, WriteError};
+use crate::deserialize::deserialize_json_batch;
+use crate::read_ahead::KafkaReadAhead;
+use flaredb_engine::health::HealthRegistry;
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::write::{PartitionStats, PartitionWriter, Permit, WriteError};
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
@@ -291,7 +291,7 @@ impl IngestionRuntime {
         let pending = Vec::new();
         let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            kafka_read_ahead_bytes: super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
+            kafka_read_ahead_bytes: crate::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
             incoming,
@@ -331,7 +331,7 @@ impl IngestionRuntime {
 
     /// Set the node default per-partition Kafka read-ahead (`--kafka-read-ahead`)
     /// that tables without their own setting use. The default is
-    /// [`super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES`].
+    /// [`crate::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES`].
     #[must_use]
     pub const fn with_kafka_read_ahead(mut self, bytes: usize) -> Self {
         self.kafka_read_ahead_bytes = bytes;
@@ -799,19 +799,20 @@ impl IngestionTask {
     }
 
     /// Update the health registry entry for this table.
-    fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut crate::health::TableHealth)) {
+    fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut flaredb_engine::health::TableHealth)) {
         if let Ok(mut registry) = ctx.health_registry.write() {
             let key = format!("{}:p{}", ctx.config.table_name, ctx.partition);
-            let entry = registry
-                .entry(key)
-                .or_insert_with(|| crate::health::TableHealth {
-                    status: "consuming".to_owned(),
-                    last_flush_at: None,
-                    flush_count: 0,
-                    latest_offset: None,
-                    partition: Some(ctx.partition),
-                    error: None,
-                });
+            let entry =
+                registry
+                    .entry(key)
+                    .or_insert_with(|| flaredb_engine::health::TableHealth {
+                        status: "consuming".to_owned(),
+                        last_flush_at: None,
+                        flush_count: 0,
+                        latest_offset: None,
+                        partition: Some(ctx.partition),
+                        error: None,
+                    });
             f(entry);
         }
     }
@@ -1426,7 +1427,7 @@ mod tests {
     }
 
     fn new_stats() -> IngestionStats {
-        IngestionStats::new(Arc::new(PartitionStats::new(None)), -1)
+        IngestionStats::new(Arc::new(PartitionStats::default()), -1)
     }
 
     #[test]

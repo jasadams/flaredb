@@ -10,7 +10,7 @@
 //! directory of its own.
 
 use crate::common;
-use crate::common::redpanda;
+use crate::redpanda;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -34,7 +34,6 @@ use flaredb_engine::ingestion::live_table::register_live_table;
 use flaredb_engine::ingestion::live_table::{LiveTable, new_live_table_registry};
 use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 use flaredb_engine::ingestion::reservation::IngestMemoryReservation;
-use flaredb_engine::ingestion::task::{IngestionRuntime, IngestionTask};
 use flaredb_engine::query_path::{QueryPath, extract_query_path};
 use flaredb_engine::star_tree::StarTreeConfig;
 use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
@@ -43,6 +42,7 @@ use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::manager::PartitionUpsertManager;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use flaredb_engine::write::{SegmentLimits, TableWriter, WriterParts};
+use flaredb_kafka::task::{IngestionRuntime, IngestionTask};
 use futures::TryStreamExt;
 use std::fmt::Write as _;
 use tempfile::TempDir;
@@ -144,7 +144,7 @@ struct Source {
 }
 
 impl Source {
-    fn stats(&self, partition: usize) -> &flaredb_engine::ingestion::task::IngestionStats {
+    fn stats(&self, partition: usize) -> &flaredb_kafka::task::IngestionStats {
         self.tasks[partition].stats()
     }
 

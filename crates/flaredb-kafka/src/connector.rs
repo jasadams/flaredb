@@ -7,11 +7,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use super::config::IngestionConfig;
-use super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES;
-use super::source::{LiveSource, TableSource};
-use super::task::{IngestionRuntime, TopicMetadata};
-use crate::write::{RunningStream, StreamConnector, StreamStart, StreamStats};
+use crate::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES;
+use crate::source::{LiveSource, TableSource};
+use crate::task::{IngestionRuntime, TopicMetadata};
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::write::{RunningStream, StreamConnector, StreamStart, StreamStats};
 
 /// How often a source asks the brokers about its topic.
 pub const DEFAULT_INGESTION_METADATA_REFRESH_SECS: u64 = 10;

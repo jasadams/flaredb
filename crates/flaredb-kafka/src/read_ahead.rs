@@ -73,7 +73,7 @@
 
 use anyhow::{Context, Result};
 
-use super::config::check_kafka_read_ahead;
+use flaredb_engine::ingestion::config::check_kafka_read_ahead;
 
 /// Default read-ahead per partition: a few MiB, enough to keep one ingest lane
 /// fed at the FLA-214 measured rate without holding a topic's backlog.
@@ -155,7 +155,9 @@ impl KafkaReadAhead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingestion::config::{MAX_KAFKA_READ_AHEAD_BYTES, MIN_KAFKA_READ_AHEAD_BYTES};
+    use flaredb_engine::ingestion::config::{
+        MAX_KAFKA_READ_AHEAD_BYTES, MIN_KAFKA_READ_AHEAD_BYTES,
+    };
 
     #[test]
     fn the_default_maps_onto_librdkafka_limits() {

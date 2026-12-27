@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use flaredb_engine::engine::notice::{Notice, Notices};
 use flaredb_engine::engine::{Engine, EngineOptions, IcebergCatalog};
-use flaredb_engine::ingestion::connector::KafkaConnector;
+use flaredb_kafka::connector::KafkaConnector;
 
 use cli::{
     Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
@@ -44,7 +44,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("flaredb_engine=info,rust_olap=info")
+                tracing_subscriber::EnvFilter::new(
+                    "flaredb_engine=info,flaredb_kafka=info,rust_olap=info",
+                )
             }),
         )
         .with_target(false)

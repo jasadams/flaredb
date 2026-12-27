@@ -3,6 +3,8 @@
 
 #[path = "../../../flaredb-engine/tests/integration/common/mod.rs"]
 mod common;
+#[path = "../../../flaredb-kafka/tests/integration/redpanda.rs"]
+mod redpanda;
 
 #[path = "../../src/flight_sql.rs"]
 mod flight_sql;

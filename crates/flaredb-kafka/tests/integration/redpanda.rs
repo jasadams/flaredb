@@ -1,11 +1,12 @@
 //! A private Redpanda broker for the tests that ingest from real Kafka
 //! (`kafka_ingest_e2e`).
 //!
-//! Declared in `common/mod.rs`; a test that needs it writes
-//! `use crate::common::redpanda;`.
+//! The server's tests include this file too, by path.
 //!
 //! Each test starts its own broker and owns it: dropping it removes the container.
 //! At most two run at once in a test binary (see [`Broker`]).
+
+#![allow(dead_code, reason = "the server's tests use part of this file")]
 
 use std::time::Duration;
 

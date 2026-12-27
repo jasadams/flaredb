@@ -112,6 +112,13 @@ pub struct PartitionStats {
     saved_offset: AtomicI64,
 }
 
+/// A partition nothing has been written to or saved for.
+impl Default for PartitionStats {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
 impl PartitionStats {
     pub(crate) const fn new(saved_offset: Option<i64>) -> Self {
         Self {

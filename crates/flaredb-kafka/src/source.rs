@@ -15,16 +15,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::Notify;
 
-use crate::health::{HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
-use crate::ingestion::config::IngestionConfig;
-use crate::ingestion::reservation::IngestReservationError;
-use crate::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
-use crate::write::{PartitionWriter, TableWriter};
+use crate::task::{IngestionRuntime, IngestionTask, TopicMetadata};
+use flaredb_engine::health::{HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
+use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::ingestion::reservation::IngestReservationError;
+use flaredb_engine::write::{PartitionWriter, TableWriter};
 
 /// Everything needed to add a partition to a running table.
 #[derive(Debug)]
 pub(crate) struct TableSource {
-    pub notices: crate::engine::notice::Notices,
+    pub notices: flaredb_engine::engine::notice::Notices,
     pub config: IngestionConfig,
     pub health_registry: HealthRegistry,
     pub runtime: Arc<IngestionRuntime>,
