@@ -3,6 +3,7 @@
 //! (https://matklad.github.io/2021/02/27/delete-cargo-integration-tests.html).
 
 mod common;
+mod embedding_e2e;
 
 mod admitted_filter_pushdown_e2e;
 mod column_cache_memory_pressure;

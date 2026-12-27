@@ -22,6 +22,7 @@ use crate::catalog::Catalog;
 use crate::file_load::{LoadProgress, load_files};
 use crate::health::{HealthRegistry, RecoveryRegistry, TaskHealthRegistry};
 use crate::iceberg_sink::{IcebergSink, IcebergSinkConfig};
+use crate::indexer::IndexerStatus;
 use crate::ingestion::transform::TransformConfig;
 use crate::object_storage::ObjectStorageConfig;
 use crate::schema_provider::OlapSchema;
@@ -707,10 +708,12 @@ impl Engine {
         set
     }
 
-    /// Index builds still queued or running for a table.
+    /// The progress of index builds, over all tables. Every build asked for has
+    /// finished when `completed` reaches `total`; a failing one is retried and
+    /// stays outstanding.
     #[must_use]
-    pub fn pending_index_builds(&self, table: &str) -> usize {
-        self.state.indexer.pending_for_table(table)
+    pub fn index_status(&self) -> IndexerStatus {
+        self.state.indexer.status()
     }
 
     /// Drop a table: stop its ingestion and delete its data.
