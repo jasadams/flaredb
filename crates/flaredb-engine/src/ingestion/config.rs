@@ -15,10 +15,10 @@ use std::time::Duration;
 
 /// Default maximum number of rows before a mutable segment is flushed to
 /// Parquet.
-const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 500_000;
+pub(crate) const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 500_000;
 
 /// Default: no time-based flush — segments flush on row count only.
-const DEFAULT_MAX_SEGMENT_DURATION: Option<Duration> = None;
+pub(crate) const DEFAULT_MAX_SEGMENT_DURATION: Option<Duration> = None;
 
 /// Default maximum byte size of a mutable segment.
 ///
@@ -106,6 +106,42 @@ fn validate_environment_values(rows: Option<&str>, bytes: Option<&str>) -> Resul
             bytes.unwrap_or("unset"),
         )
     })
+}
+
+/// The bounds a segment's limits must be within, for a table's ingestion
+/// settings and for a program's own writer.
+///
+/// # Errors
+/// A limit is outside its bounds.
+pub(crate) fn validate_segment_limits(
+    max_rows: usize,
+    max_duration: Option<Duration>,
+    max_bytes: u64,
+) -> Result<()> {
+    // max_rows_per_segment: 1,000 to 10,000,000
+    if max_rows < 1_000 {
+        anyhow::bail!("max_rows_per_segment ({max_rows}) is below minimum (1,000)");
+    }
+    if max_rows > 10_000_000 {
+        anyhow::bail!("max_rows_per_segment ({max_rows}) exceeds maximum (10,000,000)");
+    }
+
+    // max_segment_duration: 10s to 86,400s (1 day)
+    if let Some(duration) = max_duration {
+        let secs = duration.as_secs();
+        if secs < 10 {
+            anyhow::bail!("max_segment_duration ({secs}s) is below minimum (10s)");
+        }
+        if secs > 86_400 {
+            anyhow::bail!("max_segment_duration ({secs}s) exceeds maximum (86,400s / 1 day)");
+        }
+    }
+
+    // max_segment_bytes: always present, at least 1 MB.
+    if max_bytes < 1_024 * 1_024 {
+        anyhow::bail!("max_segment_bytes ({max_bytes}) is below minimum (1,048,576 / 1 MB)");
+    }
+    Ok(())
 }
 
 impl IngestionConfig {
@@ -216,38 +252,11 @@ impl IngestionConfig {
     /// - `topic`: must not be empty
     /// - `group_id`: must not be empty
     pub fn validate(&self) -> Result<()> {
-        // max_rows_per_segment: 1,000 to 10,000,000
-        if self.max_rows_per_segment < 1_000 {
-            anyhow::bail!(
-                "max_rows_per_segment ({}) is below minimum (1,000)",
-                self.max_rows_per_segment
-            );
-        }
-        if self.max_rows_per_segment > 10_000_000 {
-            anyhow::bail!(
-                "max_rows_per_segment ({}) exceeds maximum (10,000,000)",
-                self.max_rows_per_segment
-            );
-        }
-
-        // max_segment_duration: 10s to 86,400s (1 day)
-        if let Some(duration) = self.max_segment_duration {
-            let secs = duration.as_secs();
-            if secs < 10 {
-                anyhow::bail!("max_segment_duration ({secs}s) is below minimum (10s)");
-            }
-            if secs > 86_400 {
-                anyhow::bail!("max_segment_duration ({secs}s) exceeds maximum (86,400s / 1 day)");
-            }
-        }
-
-        // max_segment_bytes: always present, at least 1 MB.
-        if self.max_segment_bytes < 1_024 * 1_024 {
-            anyhow::bail!(
-                "max_segment_bytes ({}) is below minimum (1,048,576 / 1 MB)",
-                self.max_segment_bytes
-            );
-        }
+        validate_segment_limits(
+            self.max_rows_per_segment,
+            self.max_segment_duration,
+            self.max_segment_bytes,
+        )?;
 
         // A table's read-ahead override must be a size the derivation accepts;
         // an invalid setting is a table error, never a silent default.

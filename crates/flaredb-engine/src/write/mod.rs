@@ -7,6 +7,9 @@
 //! returns. It is saved once a segment holding it has been committed to Iceberg
 //! together with that position, which [`PartitionWriter::saved_offset`] then
 //! reports, also after a restart: resend everything after it.
+//!
+//! A save that has started runs to its end in a task of its own. Dropping the
+//! call that was waiting for it, as a timeout does, only stops the waiting.
 
 mod save;
 mod stream;
@@ -24,11 +27,14 @@ use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryPool;
-use tokio::sync::MutexGuard;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::catalog::Catalog;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
 use crate::indexer::IndexQueue;
+use crate::ingestion::config::{
+    DEFAULT_MAX_ROWS_PER_SEGMENT, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENT_DURATION,
+};
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::ingestion::reservation::IngestMemoryReservation;
@@ -46,6 +52,17 @@ pub struct SegmentLimits {
     pub max_bytes: u64,
     /// The oldest a segment may get. It is checked when the writer is called.
     pub max_duration: Option<Duration>,
+}
+
+impl Default for SegmentLimits {
+    /// What a table with no settings of its own is saved by.
+    fn default() -> Self {
+        Self {
+            max_rows: DEFAULT_MAX_ROWS_PER_SEGMENT,
+            max_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+            max_duration: DEFAULT_MAX_SEGMENT_DURATION,
+        }
+    }
 }
 
 /// Why a write was not accepted, or a save did not happen.
@@ -170,6 +187,9 @@ struct TableCore {
     /// The table's worst-case memory, grown as partitions open.
     reservation: Mutex<Option<IngestMemoryReservation>>,
     aborted: AtomicBool,
+    /// Set while the writer is being closed: no more rows are taken, and what
+    /// was taken is still saved.
+    refusing: AtomicBool,
     /// Set by [`TableWriter::close`], once everything was saved.
     saved_at_close: AtomicBool,
     /// Why saving failed, once it has.
@@ -182,7 +202,7 @@ struct Partition {
     stats: Arc<PartitionStats>,
     abandoned: AtomicBool,
     /// Held while a batch is added and while the segment is saved.
-    state: tokio::sync::Mutex<PartitionState>,
+    state: Arc<tokio::sync::Mutex<PartitionState>>,
 }
 
 struct PartitionState {
@@ -231,6 +251,7 @@ impl TableWriter {
                 input_schema,
                 reservation: Mutex::new(Some(reservation)),
                 aborted: AtomicBool::new(false),
+                refusing: AtomicBool::new(false),
                 saved_at_close: AtomicBool::new(false),
                 failure: Mutex::new(None),
                 partitions: Mutex::new(Vec::new()),
@@ -254,6 +275,11 @@ impl TableWriter {
     /// to the table.
     pub fn open_partitions(&self, partitions: Range<i32>) -> Result<Vec<PartitionWriter>> {
         let mut open = self.core.partitions();
+        // Looked at under the list's lock, so a close sees every partition.
+        anyhow::ensure!(
+            !self.core.refusing.load(Ordering::Acquire),
+            "the writer is closed"
+        );
         let added: Vec<i32> = partitions
             .clone()
             .filter(|id| !open.iter().any(|partition| partition.id == *id))
@@ -314,16 +340,40 @@ impl TableWriter {
         self.core.aborted.load(Ordering::Acquire)
     }
 
-    /// Save everything, then close the writer and give its memory back.
+    /// Take no more rows, save everything, then close the writer and give its
+    /// memory back. A write made meanwhile is refused with
+    /// [`WriteError::Closed`].
     ///
     /// # Errors
-    /// As [`Self::flush`]; the writer is then left open.
+    /// As [`Self::flush`]; the writer is then left open, as it is when the
+    /// call is dropped before it returns.
     pub async fn close(&self) -> Result<(), WriteError> {
+        let refusal = self.refuse_writes();
         self.flush().await?;
         self.core.saved_at_close.store(true, Ordering::Release);
+        refusal.keep();
         self.abort();
         self.release_memory();
         Ok(())
+    }
+
+    /// Take no more rows until the returned guard is dropped, or for good once
+    /// it is kept. Every row accepted before is in a segment by the time the
+    /// partition it went to can be locked.
+    pub(crate) fn refuse_writes(&self) -> Refusal<'_> {
+        self.core.refusing.store(true, Ordering::Release);
+        Refusal {
+            core: &self.core,
+            kept: false,
+        }
+    }
+
+    /// Wait until no save is running: one whose caller stopped waiting runs on.
+    pub(crate) async fn settle(&self) {
+        let partitions = self.core.partitions().clone();
+        for partition in partitions {
+            drop(partition.state.lock().await);
+        }
     }
 
     /// Stop taking and saving rows, for a table that is being dropped. A save
@@ -339,6 +389,26 @@ impl TableWriter {
             Err(poison) => poison.into_inner().take(),
         };
         drop(reservation);
+    }
+}
+
+/// Writes refused for as long as this lives, see [`TableWriter::refuse_writes`].
+pub(crate) struct Refusal<'a> {
+    core: &'a TableCore,
+    kept: bool,
+}
+
+impl Refusal<'_> {
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Refusal<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.core.refusing.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -398,10 +468,10 @@ impl TableCore {
             id,
             stats: Arc::new(PartitionStats::new(saved)),
             abandoned: AtomicBool::new(false),
-            state: tokio::sync::Mutex::new(PartitionState {
+            state: Arc::new(tokio::sync::Mutex::new(PartitionState {
                 segment,
                 last_offset: saved,
-            }),
+            })),
         }))
     }
 
@@ -427,6 +497,14 @@ impl TableCore {
             )));
         }
         Ok(())
+    }
+
+    /// Whether rows may still be taken.
+    fn check_takes_rows(&self, partition: &Partition) -> Result<(), WriteError> {
+        if self.refusing.load(Ordering::Acquire) {
+            return Err(WriteError::Closed);
+        }
+        self.check_open(partition)
     }
 
     /// Whether the segment has reached a limit.
@@ -484,27 +562,32 @@ impl TableCore {
     /// Refuse a batch no empty segment could hold.
     fn check_size(&self, batch: &RecordBatch) -> Result<(), WriteError> {
         let limit = self.parts.limits.max_bytes;
-        let allocated: u64 = batch
-            .columns()
-            .iter()
-            .map(|column| column.get_array_memory_size() as u64)
-            .sum();
-        if allocated <= limit {
-            return Ok(());
-        }
-        // A slice of a larger batch reports its whole parent's buffers; what is
-        // added to the segment is only the slice.
-        let required = batch
-            .columns()
-            .iter()
-            .map(|column| column.to_data().get_slice_memory_size())
-            .try_fold(0_u64, |sum, size| size.map(|size| sum + size as u64))
-            .map_err(|e| WriteError::Other(e.into()))?;
+        let required = batch_bytes(batch, limit)?;
         if required > limit {
             return Err(WriteError::TooLarge { required, limit });
         }
         Ok(())
     }
+}
+
+/// The bytes `batch`'s own rows take. The size of its buffers is cheaper to ask
+/// for and never less, so it is the answer while it fits in `room`; a slice of a
+/// larger batch reports its whole parent's, and is then measured by its rows.
+fn batch_bytes(batch: &RecordBatch, room: u64) -> Result<u64, WriteError> {
+    let allocated: u64 = batch
+        .columns()
+        .iter()
+        .map(|column| column.get_array_memory_size() as u64)
+        .sum();
+    if allocated <= room {
+        return Ok(allocated);
+    }
+    batch
+        .columns()
+        .iter()
+        .map(|column| column.to_data().get_slice_memory_size())
+        .try_fold(0_u64, |sum, size| size.map(|size| sum + size as u64))
+        .map_err(|e| WriteError::Other(e.into()))
 }
 
 /// One partition of a [`TableWriter`]. Cloning shares the partition.
@@ -529,7 +612,7 @@ impl fmt::Debug for PartitionWriter {
 pub struct Permit<'a> {
     core: &'a TableCore,
     partition: &'a Partition,
-    state: MutexGuard<'a, PartitionState>,
+    state: OwnedMutexGuard<PartitionState>,
 }
 
 impl fmt::Debug for Permit<'_> {
@@ -601,13 +684,29 @@ impl PartitionWriter {
         self.partition.abandoned.store(true, Ordering::Release);
     }
 
-    async fn lock(&self) -> Result<MutexGuard<'_, PartitionState>, WriteError> {
-        let state = self.partition.state.lock().await;
-        self.core.check_open(&self.partition)?;
+    async fn lock(&self) -> OwnedMutexGuard<PartitionState> {
+        Arc::clone(&self.partition.state).lock_owned().await
+    }
+
+    /// The partition, locked for adding rows.
+    async fn lock_for_rows(&self) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
+        let state = self.lock().await;
+        self.core.check_takes_rows(&self.partition)?;
         Ok(state)
     }
 
-    fn permit<'a>(&'a self, state: MutexGuard<'a, PartitionState>) -> Permit<'a> {
+    /// Save the segment, waiting for the table's turn to commit: one save at a
+    /// time per table, with `.load`, from the capture through publication, so
+    /// the Iceberg commit order is the publication order.
+    async fn save_in_turn(
+        &self,
+        state: OwnedMutexGuard<PartitionState>,
+    ) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
+        let seal = self.core.parts.provider.seal_lock().lock_owned().await;
+        self.core.save_to_end(&self.partition, state, seal).await
+    }
+
+    fn permit(&self, state: OwnedMutexGuard<PartitionState>) -> Permit<'_> {
         Permit {
             core: &self.core,
             partition: &self.partition,
@@ -619,6 +718,9 @@ impl PartitionWriter {
     /// the partition's segment is full. Offsets must increase. The whole batch
     /// is added or none of it, and it is visible to queries on `Ok`, which does
     /// not mean saved: see [`Self::saved_offset`] and [`Self::flush`].
+    ///
+    /// A call dropped before it returns may have added the batch: sending it
+    /// again is then refused with [`WriteError::OffsetNotIncreasing`].
     ///
     /// # Errors
     /// See [`WriteError`].
@@ -640,23 +742,30 @@ impl PartitionWriter {
 
     /// Leave to add `batch`, waiting while the segment has no room for it.
     async fn room_for(&self, batch: &RecordBatch) -> Result<Permit<'_>, WriteError> {
-        let mut state = self.lock().await?;
-        if self.core.due(&state.segment) || self.would_overflow(&state.segment, batch) {
-            let _seal = self.core.parts.provider.seal_lock().lock_owned().await;
-            self.core.save(&self.partition, &mut state).await?;
+        let mut state = self.lock_for_rows().await?;
+        if self.core.due(&state.segment) || self.would_overflow(&state.segment, batch)? {
+            state = self.save_in_turn(state).await?;
         }
         Ok(self.permit(state))
     }
 
     /// Whether adding `batch` to a segment that has rows could take it past what
     /// is reserved for it.
-    fn would_overflow(&self, segment: &MutableSegment, batch: &RecordBatch) -> bool {
-        batch.num_rows() > 1
-            && segment.num_rows() > 0
-            && segment
-                .estimated_bytes()
-                .saturating_add(batch.get_array_memory_size() as u64)
-                > self.core.parts.limits.max_bytes
+    fn would_overflow(
+        &self,
+        segment: &MutableSegment,
+        batch: &RecordBatch,
+    ) -> Result<bool, WriteError> {
+        if batch.num_rows() <= 1 || segment.num_rows() == 0 {
+            return Ok(false);
+        }
+        let room = self
+            .core
+            .parts
+            .limits
+            .max_bytes
+            .saturating_sub(segment.estimated_bytes());
+        Ok(batch_bytes(batch, room)? > room)
     }
 
     /// Get leave to add a batch without ever waiting, for a caller that serves
@@ -666,26 +775,28 @@ impl PartitionWriter {
     /// # Errors
     /// The writer is closed or failed, or the save failed.
     pub async fn try_ready(&self) -> Result<Option<Permit<'_>>, WriteError> {
-        let Ok(mut state) = self.partition.state.try_lock() else {
+        let Ok(mut state) = Arc::clone(&self.partition.state).try_lock_owned() else {
             return Ok(None);
         };
-        self.core.check_open(&self.partition)?;
+        self.core.check_takes_rows(&self.partition)?;
         if self.core.due(&state.segment) {
-            let Ok(_seal) = self.core.parts.provider.seal_lock().try_lock_owned() else {
+            let Ok(seal) = self.core.parts.provider.seal_lock().try_lock_owned() else {
                 return Ok(None);
             };
-            self.core.save(&self.partition, &mut state).await?;
+            state = self.core.save_to_end(&self.partition, state, seal).await?;
         }
         Ok(Some(self.permit(state)))
     }
 
     /// Get leave to add a batch that has already been taken off its source and
     /// cannot be put back: a segment over its limit still takes it.
+    /// [`Self::write`] is the normal way in; this is only for a caller that
+    /// cannot put a record back.
     ///
     /// # Errors
     /// The writer is closed or failed.
     pub async fn claim(&self) -> Result<Permit<'_>, WriteError> {
-        let state = self.lock().await?;
+        let state = self.lock_for_rows().await?;
         Ok(self.permit(state))
     }
 
@@ -695,16 +806,13 @@ impl PartitionWriter {
     /// # Errors
     /// The writer is closed or failed, or the save failed.
     pub async fn flush(&self) -> Result<(), WriteError> {
-        let mut state = self.lock().await?;
-        if state.segment.num_rows() > 0 {
-            // One save at a time per table, with `.load`: from the capture
-            // through publication, so the Iceberg commit order is the
-            // publication order.
-            let _seal = self.core.parts.provider.seal_lock().lock_owned().await;
-            self.core.save(&self.partition, &mut state).await?;
+        let state = self.lock().await;
+        self.core.check_open(&self.partition)?;
+        if state.segment.num_rows() == 0 {
+            drop(state);
+            return Ok(());
         }
-        drop(state);
-        Ok(())
+        self.save_in_turn(state).await.map(drop)
     }
 }
 

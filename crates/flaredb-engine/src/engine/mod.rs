@@ -71,11 +71,14 @@ impl ActiveIngestion {
         {
             failures.push(format!("{error:#}"));
         }
+        // Before the save, so that no row is accepted that it does not cover.
+        self.writer.refuse_writes().keep();
         if let Err(error) = self.writer.flush().await {
             failures.push(format!("{error:#}"));
         }
         // Whatever the outcome, nothing more is written.
         self.writer.abort();
+        self.writer.settle().await;
         // A failed stop leaves unsealed rows in the provider: keep the table's
         // worst-case reservation until they leave memory.
         if failures.is_empty() {
@@ -106,6 +109,7 @@ impl ActiveIngestion {
                 "ingestion did not stop cleanly before a DROP; its tasks have ended and the DROP continues: {error:#}"
             );
         }
+        self.writer.settle().await;
         self.writer.release_memory();
     }
 }

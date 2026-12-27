@@ -3,21 +3,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Streaming ingestion task — Kafka consumer loop that writes into a
-//! [`MutableSegment`] and periodically flushes to Parquet.
+//! The Kafka consumer loop: it reads records and writes them into a table
+//! through [`crate::write`].
 //!
-//! Each `IngestionTask` identifies a single partition inside a finite startup
-//! consumer pool. One node-wide dispatcher:
+//! Each `IngestionTask` identifies one partition. One node-wide dispatcher:
 //!
-//! 1. Polls one record from the next eligible split partition queue
-//! 2. Deserializes JSON payloads into Arrow `RecordBatch`es
-//! 3. Appends batches to the shared [`MutableSegment`]
-//! 4. Checks flush triggers (row count threshold, time elapsed)
-//! 5. On trigger: freezes the segment, flushes to Parquet, updates the
-//!    catalog, and writes the offset checkpoint
+//! 1. Asks the partition's writer for room, which first runs a save that is due
+//! 2. Polls one record from the partition's split queue
+//! 3. Turns the JSON payload into an Arrow `RecordBatch`
+//! 4. Writes it, with its offset
 //!
-//! Shutdown is cooperative: an `AtomicBool` flag is set, the loop exits, and
-//! any remaining data is flushed before the task completes.
+//! Shutdown is cooperative: an `AtomicBool` flag is set and the partition is
+//! retired. Nothing is saved here; whoever holds the table's writer saves it.
 
 use rdkafka::consumer::DefaultConsumerContext;
 use rdkafka::consumer::stream_consumer::StreamPartitionQueue;
@@ -990,8 +987,9 @@ impl IngestionTask {
         }
     }
 
-    /// The writer itself cannot continue: stop the whole table. A writer closed
-    /// by a DROP is retired by its abort flag.
+    /// The writer itself cannot continue: stop the whole table. A closed writer
+    /// needs nothing here: whoever closed it, a DROP or a stop, ends the stream
+    /// next, which sets the partitions' shutdown flags.
     fn writer_failed(
         contexts: &[LoopContext],
         index: usize,

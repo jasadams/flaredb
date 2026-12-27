@@ -66,3 +66,4 @@ mod table_snapshot_e2e;
 mod upsert_e2e;
 mod upsert_key_store_spike;
 mod upsert_scan_bitmap_order;
+mod write_interface_e2e;

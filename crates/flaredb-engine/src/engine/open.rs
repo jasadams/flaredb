@@ -215,7 +215,7 @@ impl Engine {
     /// Open the database in `options.data_dir`: apply its table configs, then
     /// rebuild every table's saved state from Iceberg. No ingestion is started:
     /// an upsert table that was ingesting refuses queries and
-    /// [`Engine::start_ingestion`] until [`Engine::resume`] or
+    /// [`Engine::open_writer`] until [`Engine::resume`] or
     /// [`Engine::resume_tracked`] is called.
     ///
     /// # Errors
@@ -784,6 +784,9 @@ impl Engine {
 
     /// Save what a table has taken in and stop its ingestion.
     ///
+    /// Run it to completion: a call dropped part way can leave the table
+    /// neither written nor marked stopped.
+    ///
     /// # Errors
     /// The table is not ingesting, or its rows cannot be saved.
     pub async fn stop_ingestion(&mut self, table: &str) -> Result<()> {
@@ -803,6 +806,9 @@ impl Engine {
     }
 
     /// Stop ingestion, saving the rows in memory, and stop index builds.
+    ///
+    /// Run it to completion: a call dropped part way leaves rows that were not
+    /// yet saved unsaved.
     pub async fn shutdown(&mut self) {
         startup::shutdown_state(&mut self.state).await;
     }

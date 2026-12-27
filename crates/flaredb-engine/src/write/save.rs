@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
+use tokio::sync::OwnedMutexGuard;
 
 use super::{Partition, PartitionState, TableCore, WriteError};
 use crate::iceberg_sink::{OffsetWatermark, PositionDeletes, SegmentWriteConfig};
@@ -42,11 +43,44 @@ struct FlushIndexConfig {
 }
 
 impl TableCore {
+    /// [`Self::save`] in a task of its own, so that a caller that stops waiting
+    /// cannot stop a save between its commit and its publication. The partition
+    /// comes back locked, for the caller to carry on with.
+    pub(super) async fn save_to_end(
+        self: &Arc<Self>,
+        partition: &Arc<Partition>,
+        mut state: OwnedMutexGuard<PartitionState>,
+        seal: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
+        let (core, saving) = (Arc::clone(self), Arc::clone(partition));
+        let save = tokio::spawn(async move {
+            let saved = core.save(&saving, &mut state).await;
+            drop(seal);
+            saved.map(|()| state)
+        });
+        match save.await {
+            Ok(saved) => saved,
+            // How far the save got is unknown, so nothing more is written.
+            Err(error) => Err(self.fail(anyhow::Error::new(error).context("the save panicked"))),
+        }
+    }
+
+    /// Fail the writer, and give the error that says why.
+    fn fail(&self, error: anyhow::Error) -> WriteError {
+        match self.failure.lock() {
+            Ok(mut failure) => {
+                failure.get_or_insert_with(|| format!("{error:#}"));
+                WriteError::Failed(error)
+            }
+            Err(poison) => WriteError::Other(anyhow::anyhow!("writer state poisoned: {poison}")),
+        }
+    }
+
     /// Save the partition's segment. The caller holds the table's seal lock.
     ///
     /// A save that fails for good fails the writer; one cut short by a DROP
     /// reports the writer closed.
-    pub(super) async fn save(
+    async fn save(
         &self,
         partition: &Partition,
         state: &mut PartitionState,
@@ -62,11 +96,7 @@ impl TableCore {
             );
             return Err(WriteError::Closed);
         }
-        self.failure
-            .lock()
-            .map_err(|e| WriteError::Other(anyhow::anyhow!("writer state poisoned: {e}")))?
-            .get_or_insert_with(|| format!("{error:#}"));
-        Err(WriteError::Failed(error))
+        Err(self.fail(error))
     }
 
     async fn try_save(&self, partition: &Partition, state: &mut PartitionState) -> Result<()> {
@@ -418,8 +448,8 @@ impl TableCore {
 
 fn aborted_seal_error(last_error: Option<&anyhow::Error>) -> anyhow::Error {
     last_error.map_or_else(
-        || anyhow::anyhow!("ingestion task aborted for DROP"),
-        |error| anyhow::anyhow!("ingestion task aborted for DROP: {error:#}"),
+        || anyhow::anyhow!("the save was given up: the writer is closed"),
+        |error| anyhow::anyhow!("the save was given up, the writer is closed: {error:#}"),
     )
 }
 

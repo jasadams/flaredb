@@ -9,7 +9,7 @@ use datafusion::prelude::SessionContext;
 use super::recovery::{NO_STREAM_CONNECTOR, open_table_writer, start_ingestion_pipeline};
 use super::{ActiveIngestion, EngineState};
 use crate::catalog::Catalog;
-use crate::ingestion::config::IngestionConfig;
+use crate::ingestion::config::{IngestionConfig, validate_segment_limits};
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::write::{SegmentLimits, TableWriter};
@@ -147,8 +147,9 @@ pub async fn start_ingestion(
 /// against it, and a table that has one saved under another name is refused.
 ///
 /// # Errors
-/// The table does not exist, is being written, is unavailable or does not fit
-/// the memory limit.
+/// The source name or a limit is not allowed, or the table does not exist, is
+/// being written, is recovering or unavailable, or does not fit the memory
+/// limit.
 pub async fn open_writer(
     ctx: &SessionContext,
     data_dir: &Path,
@@ -158,6 +159,17 @@ pub async fn open_writer(
     source: &str,
     limits: SegmentLimits,
 ) -> Result<TableWriter> {
+    // Saved positions are recorded as `source:partition=offset,...`.
+    anyhow::ensure!(
+        !source.is_empty() && !source.contains([':', '=', ',']),
+        "source name '{source}' must not be empty or contain ':', '=' or ','"
+    );
+    validate_segment_limits(limits.max_rows, limits.max_duration, limits.max_bytes)?;
+    anyhow::ensure!(
+        crate::health::status_nonblocking(&state.recovery, table_name)
+            != Some(crate::health::RecoveryStatus::Recovering),
+        "table '{table_name}' is still recovering: call `resume` or `resume_tracked` first"
+    );
     release_closed_writer(table_name, data_dir, catalog, state).await?;
     anyhow::ensure!(
         !state.active_ingestions.contains_key(table_name),
