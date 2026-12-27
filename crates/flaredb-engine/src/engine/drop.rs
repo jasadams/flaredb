@@ -56,6 +56,11 @@ pub async fn drop_table_command(
         },
     )
     .await;
+    if dropped.is_ok() {
+        state
+            .notices
+            .info(format_args!("Dropped table '{table_name}'"));
+    }
     let refusal = dropped.as_ref().err().and_then(|error| {
         error
             .downcast_ref::<crate::storage_drop::DropNotPublished>()

@@ -1,10 +1,12 @@
 //! A program that embeds the engine, using only its supported interface
 //! (FLA-275).
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use flaredb_engine::engine::notice::{Notice, Notices};
 use flaredb_engine::engine::{Engine, EngineOptions};
 use flaredb_engine::query_path::{QueryPath, extract_query_path};
 use flaredb_engine::star_tree::StarTreeConfig;
@@ -98,10 +100,18 @@ async fn an_embedding_program_loads_indexes_and_reopens_a_table() {
 
     engine.shutdown().await;
     drop(engine);
-    let mut engine = Engine::open(EngineOptions::new(&data_dir))
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&notices);
+    let mut options = EngineOptions::new(&data_dir);
+    options.notices = Notices::new(move |notice| received.lock().unwrap().push(notice));
+    let mut engine = Engine::open(options)
         .await
         .expect("open the database again");
     engine.resume();
     assert_eq!(totals_from_the_star_tree(&engine).await, expected);
+    engine.drop_table("sales").await.expect("drop the table");
+    let dropped = Notice::Info("Dropped table 'sales'".to_owned());
+    assert!(notices.lock().unwrap().contains(&dropped), "{notices:?}");
+    assert!(engine.session().sql(QUERY).await.is_err());
     engine.shutdown().await;
 }
