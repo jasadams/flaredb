@@ -100,6 +100,11 @@ pub async fn prepare_committed_state(
 ) -> Result<()> {
     let load =
         crate::committed_recovery::load_catalog_from_iceberg(catalog, &state.iceberg_sink).await?;
+    for name in &load.not_in_iceberg {
+        state.notices.warn(format_args!(
+            "Table '{name}' is in the catalog but not in Iceberg, so it is dropped from memory"
+        ));
+    }
     let definition_failures = load.failures;
     let iceberg_tables = load.iceberg_tables;
     if let Some(dir) = config_dir
@@ -312,6 +317,19 @@ pub(crate) fn recover_ingestions_tracked(
         crate::health::status_nonblocking(&state.recovery, name)
             != Some(crate::health::RecoveryStatus::Unavailable)
     });
+
+    // A table that is already ingesting keeps its pipeline: a second one would
+    // replace it without stopping it.
+    for (table_name, _) in &tables_to_recover {
+        if state.active_ingestions.contains_key(table_name) {
+            crate::health::mark(
+                &state.recovery,
+                table_name,
+                crate::health::RecoveryStatus::Ready,
+            )?;
+        }
+    }
+    tables_to_recover.retain(|(name, _)| !state.active_ingestions.contains_key(name));
 
     if tables_to_recover.is_empty() {
         return Ok(());

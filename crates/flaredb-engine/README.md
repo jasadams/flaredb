@@ -42,4 +42,4 @@ C_INCLUDE_PATH = { value = ".cargo/stub-includes", relative = true }
 
 Open and use an `Engine` inside a multi-thread tokio runtime. It reports progress
 and warnings through `EngineOptions::notices`, which logs them with `tracing`
-unless replaced.
+unless replaced. Reports of internal bugs go straight to stderr.

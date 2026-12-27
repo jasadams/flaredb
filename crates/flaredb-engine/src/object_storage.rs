@@ -28,8 +28,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 /// Configuration for S3-compatible object storage.
 ///
 /// All fields must be valid at construction time; there is no lazy validation.
-/// Build this from CLI args (see `cli.rs`) when `s3_endpoint` and `s3_bucket`
-/// are both set.
+/// Build this when an S3 endpoint and bucket are both configured.
 ///
 /// Serializable because the Iceberg storage adapter
 /// ([`crate::iceberg_object_store`]) carries it as its serialized state; the

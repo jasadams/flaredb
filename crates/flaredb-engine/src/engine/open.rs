@@ -215,7 +215,10 @@ impl std::fmt::Debug for SessionContextDebug {
 
 impl Engine {
     /// Open the database in `options.data_dir`: apply its table configs, then
-    /// rebuild every table's saved state from Iceberg. No ingestion is started.
+    /// rebuild every table's saved state from Iceberg. No ingestion is started:
+    /// an upsert table that was ingesting refuses queries and
+    /// [`Engine::start_ingestion`] until [`Engine::resume`] or
+    /// [`Engine::resume_tracked`] is called.
     ///
     /// # Errors
     /// The data directory, the Iceberg catalog or the memory settings cannot be
@@ -556,6 +559,7 @@ impl Engine {
         schema: &Schema,
         settings: TableSettings,
     ) -> Result<()> {
+        tables::ensure_has_fields(schema)?;
         tables::create_table_with_key_index(
             &self.catalog,
             &self.state.iceberg_sink,
@@ -595,6 +599,8 @@ impl Engine {
         table: &str,
         progress: impl FnMut(&LoadProgress<'_>),
     ) -> Result<usize> {
+        self.state
+            .ensure_rebuilt(table, "call `stop_ingestion` or `start_ingestion` for it")?;
         load_files(
             &self.catalog,
             &self.data_dir,
@@ -738,14 +744,17 @@ impl Engine {
     /// # Errors
     /// The table is missing or already ingesting, or ingestion cannot start.
     pub async fn start_ingestion(&mut self, request: IngestionRequest<'_>) -> Result<()> {
-        streaming::start_ingestion(
+        let started = streaming::start_ingestion(
             &self.ctx.0,
             &self.data_dir,
             &self.catalog,
             &mut self.state,
             request,
         )
-        .await
+        .await;
+        // It may first rebuild a table that a failed stop left unbuilt.
+        self.state.indexer.cancel_stale_jobs();
+        started
     }
 
     /// Save what a table has taken in and stop its ingestion.
@@ -753,7 +762,11 @@ impl Engine {
     /// # Errors
     /// The table is not ingesting, or its rows cannot be saved.
     pub async fn stop_ingestion(&mut self, table: &str) -> Result<()> {
-        streaming::handle_stop(table, &self.data_dir, &self.catalog, &mut self.state).await
+        let stopped =
+            streaming::handle_stop(table, &self.data_dir, &self.catalog, &mut self.state).await;
+        // A failed stop rebuilds the table.
+        self.state.indexer.cancel_stale_jobs();
+        stopped
     }
 
     /// Save the rows a table's ingestion holds in memory.

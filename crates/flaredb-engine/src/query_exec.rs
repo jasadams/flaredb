@@ -92,7 +92,7 @@ tokio::task_local! {
 
 /// Shared registry mapping table names to their active mutable segments.
 ///
-/// Used by `main.rs` to register
+/// Used by the engine to register
 /// and unregister mutable segments as ingestion starts and stops.
 pub type MutableSegmentsRegistry =
     Arc<RwLock<HashMap<String, Arc<RwLock<Vec<Arc<MutableSegment>>>>>>>;

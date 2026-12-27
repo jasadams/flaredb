@@ -18,6 +18,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 
 use crate::catalog::{Catalog, SegmentMetadata};
+use crate::engine::notice::Notices;
 use crate::iceberg_sink::{CommittedDataFile, CommittedSnapshot, IcebergSink};
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
@@ -43,6 +44,8 @@ pub struct RecoveryTargets<'a> {
     pub inverted_cache: &'a InvertedIndexCache,
     pub bloom_cache: &'a BloomFilterCache,
     pub range_cache: Option<&'a RangeIndexCache>,
+    /// Hears of each primary-key index rebuilt.
+    pub notices: &'a Notices,
 }
 
 /// A table whose committed state could not be rebuilt.
@@ -66,14 +69,16 @@ pub struct CatalogLoad {
     /// a table here keeps its local state even when its definition failed.
     pub iceberg_tables: Vec<String>,
     pub failures: Vec<TableRecoveryFailure>,
+    /// Tables dropped from memory because Iceberg does not hold them.
+    pub not_in_iceberg: Vec<String>,
 }
 
 /// Make the in-memory catalog hold exactly the tables Iceberg holds, returning
 /// the complete listing for startup's local-state sweep.
 ///
 /// Each table gets the schema and settings its Iceberg table declares. A table
-/// the catalog holds that Iceberg does not is dropped from memory, one line each
-/// naming it. A table whose definition cannot be read
+/// the catalog holds that Iceberg does not is dropped from memory and named in
+/// [`CatalogLoad::not_in_iceberg`]. A table whose definition cannot be read
 /// is not installed and is returned in the failures.
 ///
 /// # Errors
@@ -109,14 +114,14 @@ pub async fn load_catalog_from_iceberg(
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
         .retain_tables(&installed)?;
-    for name in removed.iter().filter(|name| !held.contains(*name)) {
-        eprintln!(
-            "Table '{name}' is in the catalog but not in Iceberg, so it is dropped from memory"
-        );
-    }
+    let not_in_iceberg = removed
+        .into_iter()
+        .filter(|name| !held.contains(name))
+        .collect();
     Ok(CatalogLoad {
         iceberg_tables,
         failures,
+        not_in_iceberg,
     })
 }
 
@@ -374,11 +379,11 @@ fn install_committed_state(
     crate::bitmap_registry::register_bitmaps(targets.bitmap_registry, table, upsert.validity)?;
     catalog.replace_segments(table, segments)?;
     drop(catalog);
-    println!(
+    targets.notices.info(format_args!(
         "Rebuilt PK index for '{table}': {} entries from {} segments",
         upsert.manager.len(),
         files.len(),
-    );
+    ));
     targets.pk_index_registry.insert(table, upsert.manager)
 }
 

@@ -1389,6 +1389,7 @@ mod key_store {
                 inverted_cache: &caches.inverted,
                 bloom_cache: &caches.bloom,
                 range_cache: None,
+                notices: &flaredb_engine::engine::notice::Notices::default(),
             },
         )
         .await
@@ -1506,6 +1507,7 @@ mod key_store {
                             inverted_cache: &caches.inverted,
                             bloom_cache: &caches.bloom,
                             range_cache: None,
+                            notices: &flaredb_engine::engine::notice::Notices::default(),
                         },
                         &rig.provider,
                         TABLE,
@@ -1575,6 +1577,7 @@ mod key_store {
                 inverted_cache: &caches.inverted,
                 bloom_cache: &caches.bloom,
                 range_cache: None,
+                notices: &flaredb_engine::engine::notice::Notices::default(),
             },
             &rig.provider,
             TABLE,

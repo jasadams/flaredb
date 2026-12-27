@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use flaredb_engine::bitmap_registry::BitmapRegistry;
 use flaredb_engine::catalog::{Catalog, FieldDef, SegmentMetadata};
 use flaredb_engine::engine::tables::{
-    create_table_with_key_index, published_contents, saved_data_bytes,
+    create_table_with_key_index, ensure_has_fields, published_contents, saved_data_bytes,
 };
 use flaredb_engine::health::unavailable_tables;
 use flaredb_engine::ingestion::live_table::LiveTableRegistry;
@@ -114,16 +114,13 @@ pub async fn handle_create(
     let field_defs: Vec<FieldDef> =
         serde_json::from_str(&schema_json).context("failed to parse schema JSON")?;
 
-    if field_defs.is_empty() {
-        bail!("schema must have at least one field");
-    }
-
     let fields: Vec<datafusion::arrow::datatypes::Field> = field_defs
         .iter()
         .map(FieldDef::to_arrow_field)
         .collect::<anyhow::Result<_>>()?;
 
     let schema = datafusion::arrow::datatypes::Schema::new(fields);
+    ensure_has_fields(&schema)?;
 
     let upsert_config: Option<UpsertConfig> = upsert_json
         .map(|json| serde_json::from_str(&json))

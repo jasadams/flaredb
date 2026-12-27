@@ -973,6 +973,7 @@ async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
             inverted_cache: &caches.inverted,
             bloom_cache: &caches.bloom,
             range_cache: None,
+            notices: &flaredb_engine::engine::notice::Notices::default(),
         },
         "sales",
     )

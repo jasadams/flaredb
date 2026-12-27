@@ -301,6 +301,7 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
             inverted_cache: &inverted,
             bloom_cache: &bloom,
             range_cache: None,
+            notices: &flaredb_engine::engine::notice::Notices::default(),
         },
     )
     .await

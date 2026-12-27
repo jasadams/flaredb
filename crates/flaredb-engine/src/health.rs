@@ -56,8 +56,8 @@ pub fn clear_table_health(registry: &HealthRegistry, table: &str) -> anyhow::Res
 
 /// Health snapshot for a single background task (indexer, ingestion).
 ///
-/// Written by the task monitor spawned in `main.rs` and read by the `/health`
-/// endpoint.
+/// Written by the task monitor [`Engine::open`](crate::engine::Engine::open)
+/// starts, and read by the server's `/health` endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct BackgroundTaskHealth {
     /// Human-readable task name (e.g. "indexer").

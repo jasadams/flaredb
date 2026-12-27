@@ -12,6 +12,18 @@ use crate::table_settings::TableSettings;
 use crate::table_snapshot::{MutableSegmentView, RowCounts};
 use crate::upsert::PkIndexRegistry;
 
+/// Refuse a schema given by a caller that has no columns.
+///
+/// # Errors
+/// The schema is empty.
+pub fn ensure_has_fields(schema: &datafusion::arrow::datatypes::Schema) -> Result<()> {
+    anyhow::ensure!(
+        !schema.fields().is_empty(),
+        "schema must have at least one field"
+    );
+    Ok(())
+}
+
 /// Create a table with its settings, in Iceberg and in memory.
 ///
 /// Every way of

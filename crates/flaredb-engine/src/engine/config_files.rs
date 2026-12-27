@@ -666,6 +666,7 @@ mod tests {
                     inverted_cache: &targets.3,
                     bloom_cache: &targets.4,
                     range_cache: None,
+                    notices: &crate::engine::notice::Notices::default(),
                 },
             )
             .await

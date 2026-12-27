@@ -367,10 +367,10 @@ async fn run_input(
             println!("Usage: .load <path> <table_name>");
             return Ok(false);
         };
-        anyhow::ensure!(
-            !repl_state.stop_recovery_pending.contains(table_name),
-            "table '{table_name}' has not been rebuilt since its failed stop: run `.stop {table_name}` or `.ingest <topic> {table_name}` first"
-        );
+        repl_state.ensure_rebuilt(
+            table_name,
+            &format!("run `.stop {table_name}` or `.ingest <topic> {table_name}`"),
+        )?;
         handle_load(
             catalog,
             data_dir,

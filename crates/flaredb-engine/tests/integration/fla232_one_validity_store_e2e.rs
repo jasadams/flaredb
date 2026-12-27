@@ -85,6 +85,7 @@ async fn start(data_dir: &Path) -> Server {
             inverted_cache: &inverted,
             bloom_cache: &bloom,
             range_cache: None,
+            notices: &flaredb_engine::engine::notice::Notices::default(),
         },
     )
     .await

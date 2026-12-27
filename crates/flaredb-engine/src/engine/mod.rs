@@ -235,7 +235,7 @@ pub struct EngineState {
     pub(crate) decoded_column_cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
     /// Process-wide star-tree LRU cache, shared with live tables so all four
     /// index caches are threaded from the single construction point in
-    /// `main.rs` (FLA-113).
+    /// [`Engine::open`] (FLA-113).
     pub star_tree_cache: Arc<crate::index_cache::StarTreeIndexCache>,
     /// Process-wide LRU cache for inverted indexes. The same `Arc` is shared
     /// with `OlapSchema` and the `SegmentQuery` path so the live
@@ -257,11 +257,24 @@ pub struct EngineState {
     /// point so they all see the same state.
     pub iceberg_startree_registry: Arc<crate::iceberg_startree::IcebergStarTreeRegistry>,
     /// The Iceberg sink every writer seals through: the file catalog by default,
-    /// the REST catalog when configured. Built from startup config in `main.rs`.
+    /// the REST catalog when configured. Built by [`Engine::open`].
     pub iceberg_sink: Arc<crate::iceberg_sink::IcebergSink>,
 }
 
 impl EngineState {
+    /// Refuse to add rows to a table that a failed stop left unbuilt. `remedy`
+    /// names the caller's way to rebuild it.
+    ///
+    /// # Errors
+    /// The table is waiting on its rebuild.
+    pub fn ensure_rebuilt(&self, table_name: &str, remedy: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.stop_recovery_pending.contains(table_name),
+            "table '{table_name}' has not been rebuilt since its failed stop: {remedy} first"
+        );
+        Ok(())
+    }
+
     /// The in-memory state `.load` updates for upsert tables.
     pub fn load_registries(&self, table_name: &str) -> crate::file_load::LoadRegistries {
         crate::file_load::LoadRegistries {
@@ -430,5 +443,6 @@ pub(crate) fn recovery_targets(
         inverted_cache: &state.inverted_cache,
         bloom_cache: &state.bloom_cache,
         range_cache: state.range_cache.as_deref(),
+        notices: &state.notices,
     }
 }

@@ -1374,6 +1374,7 @@ pub async fn recover_from_iceberg_in(
             inverted_cache: &caches.inverted,
             bloom_cache: &caches.bloom,
             range_cache: None,
+            notices: &flaredb_engine::engine::notice::Notices::default(),
         },
     )
     .await

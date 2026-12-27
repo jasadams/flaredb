@@ -4,6 +4,7 @@
 
 mod common;
 mod embedding_e2e;
+mod engine_lifecycle_e2e;
 
 mod admitted_filter_pushdown_e2e;
 mod column_cache_memory_pressure;
