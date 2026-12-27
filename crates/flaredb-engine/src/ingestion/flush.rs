@@ -1242,10 +1242,11 @@ mod tests {
         assert_eq!(record.parquet_location, meta.parquet_location);
         assert_eq!(record.row_count, meta.row_count);
         let inverted_state = record.indexes.inverted.as_ref().expect("inverted state");
-        let mut file =
-            std::fs::File::open(dir.join(&inverted_state.files[0])).expect("inverted index");
-        let index = crate::inverted_index::InvertedIndex::read_from(&mut file).unwrap();
-        assert!(index.lookup("name", "a").is_some());
+        let index = dir.join(&inverted_state.files[0]);
+        assert!(
+            crate::inverted_index::rows_in_file(&index, "name", "a")
+                .is_some_and(|rows| !rows.is_empty())
+        );
         let range_state = record.indexes.range.as_ref().expect("range state");
         let mut file = std::fs::File::open(dir.join(&range_state.files[0])).expect("range index");
         let bitmap = crate::range_bitmap::RangeBitmap::deserialize(&mut file).unwrap();

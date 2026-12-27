@@ -34,6 +34,7 @@ use crate::iceberg_startree::source::IcebergTableRef;
 use crate::parquet_segment::{ParquetSegment, SegmentAnswer};
 use crate::query_exec::QueryStatsSlot;
 use crate::segment_query::{AggregationRequest, Segment as _, is_filtered_count_star};
+use crate::table_provider::ScanPredicate;
 use crate::table_snapshot::TableSnapshot;
 
 /// A foreign Iceberg table pinned when the statement resolved it, together with
@@ -247,7 +248,10 @@ impl StarTreePlanner {
                 if cancel.is_cancelled() {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
-                match segment.answer(&request) {
+                match segment
+                    .answer(&request)
+                    .map_err(|error| DataFusionError::External(error.into()))?
+                {
                     SegmentAnswer::Pruned => {}
                     SegmentAnswer::StarTree(request) => {
                         parts.sources.push(StateSource::Segment(segment, request));
@@ -369,7 +373,16 @@ impl StarTreePlanner {
         // The partial aggregate over what no index covers.
         let scanned = match &scan {
             Some(scan) if !parts.scanned.is_empty() || parts.in_memory > 0 => {
-                Some(scan.plan(session, parts.scanned, true).await?)
+                // Part of the physical plan, so the optimizer rules run on it.
+                Some(
+                    scan.plan(
+                        session,
+                        parts.scanned,
+                        true,
+                        ScanPredicate::PushedByOptimizer,
+                    )
+                    .await?,
+                )
             }
             _ => None,
         };

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 
 use crate::bloom_filter::BloomFilterSet;
-use crate::inverted_index::InvertedIndex;
+use crate::inverted_index::InvertedDirectory;
 use crate::range_bitmap::RangeBitmap;
 use crate::star_tree::builder::StarTreeIndex;
 
@@ -43,12 +43,11 @@ impl CacheableIndex for StarTreeIndex {
     }
 }
 
-impl CacheableIndex for InvertedIndex {
+impl CacheableIndex for InvertedDirectory {
     fn load_from_path(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open inverted index: {}", path.display()))?;
-        // Parsed a few bytes at a time, so unbuffered it is a system call each.
-        Self::read_from(&mut BufReader::new(file))
+        Self::read(&file)
     }
 
     fn estimated_byte_size(&self) -> usize {
@@ -146,6 +145,11 @@ impl IndexFileGeneration {
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("read immutable index generation: {}", path.display()))?;
+        Self::of(&metadata)
+    }
+
+    /// The identity `metadata` describes; of an open file, the one it holds.
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Result<Self> {
         Ok(Self {
             size: metadata.len(),
             modified: metadata.modified()?,
@@ -252,6 +256,53 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         );
 
         self.insert_loaded(idx_path, generation, arc, byte_size)
+    }
+
+    /// [`Self::get_or_load`] for a caller that holds the file open: the cached
+    /// value is used only if it was read from that `generation`, and `load`
+    /// reads it from the caller's handle, so the two cannot differ.
+    pub(crate) fn get_or_load_open(
+        &self,
+        idx_path: &Path,
+        generation: IndexFileGeneration,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        if let Some(value) = self.cached(idx_path, &generation)? {
+            return Ok(value);
+        }
+        self.miss_count.fetch_add(1, Ordering::Relaxed);
+        let value = Arc::new(load()?);
+        admit(
+            &mut *self.lock()?,
+            idx_path,
+            LruEntry {
+                value: Arc::clone(&value),
+                byte_size: value.estimated_byte_size(),
+                generation: Some(generation),
+            },
+        );
+        Ok(value)
+    }
+
+    /// The resident value of `key`, if it was read from `generation`.
+    fn cached(&self, key: &Path, generation: &IndexFileGeneration) -> Result<Option<Arc<T>>> {
+        let mut inner = self.lock()?;
+        let value = inner
+            .entries
+            .get(key)
+            .filter(|entry| entry.generation.as_ref() == Some(generation))
+            .map(|entry| Arc::clone(&entry.value));
+        if value.is_some() {
+            touch_access_order(&mut inner.access_order, key);
+        }
+        drop(inner);
+        Ok(value)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, LruCacheInner<T>>> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("{} index cache lock poisoned", T::cache_name()))
     }
 
     fn insert_loaded(
@@ -430,7 +481,7 @@ impl<T: CacheableIndex> std::fmt::Debug for IndexLruCache<T> {
 pub type StarTreeIndexCache = IndexLruCache<StarTreeIndex>;
 
 /// Shared LRU cache for inverted indexes across all segments.
-pub type InvertedIndexCache = IndexLruCache<InvertedIndex>;
+pub type InvertedIndexCache = IndexLruCache<InvertedDirectory>;
 
 /// Shared LRU cache for bloom filters across all segments.
 pub type BloomFilterCache = IndexLruCache<BloomFilterSet>;
@@ -448,6 +499,7 @@ mod tests {
 
     use super::*;
     use crate::ingestion::flush::SealIndexConfig;
+    use crate::inverted_index::{InvertedIndex, InvertedIndexReader};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
     fn test_star_tree_config() -> StarTreeConfig {
@@ -600,7 +652,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inverted_same_path_rebuild_refreshes_row_ids_while_old_arc_remains_valid() {
+    fn inverted_same_path_rebuild_refreshes_row_ids_while_an_open_reader_keeps_its_own() {
         let root = TempDir::new().expect("fixture root");
         let path = root.path().join("inverted.idx");
         let replacement = root.path().join("replacement.idx");
@@ -614,23 +666,26 @@ mod tests {
                 .write_to(&mut std::fs::File::create(file).expect("sidecar file"))
                 .expect("write inverted index");
         }
-        let (original, current) = replace_warm_generation::<InvertedIndex>(&path, &replacement);
-        assert_eq!(
-            original
-                .lookup("key", "old")
-                .expect("old row IDs")
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![0, 2]
-        );
-        assert_eq!(
-            current
-                .lookup("key", "old")
-                .expect("new row IDs")
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
+        let cache = InvertedIndexCache::new(usize::MAX);
+        let open = || {
+            InvertedIndexReader::open(&path, &cache)
+                .expect("open")
+                .expect("the file exists")
+        };
+        let rows = |reader: &InvertedIndexReader| -> Vec<u32> {
+            let found = reader.lookup("key", &["old"]).expect("read");
+            found.expect("covered").iter().flatten().collect()
+        };
+
+        let original = open();
+        std::fs::rename(&replacement, &path).expect("publish replacement at same path");
+        let current = open();
+        assert_eq!(rows(&original), [0, 2]);
+        assert_eq!(rows(&current), [1]);
+        assert_eq!(cache.miss_count(), 2, "a new file reloads the block lists");
+        assert_eq!(rows(&open()), [1]);
+        assert_eq!(cache.miss_count(), 2, "the same file does not");
+        assert_eq!(cache.entry_count(), 1);
     }
 
     #[cfg(unix)]
@@ -1088,7 +1143,7 @@ mod tests {
         );
         // Verify the loaded index has content — the CSV has city and country columns.
         assert!(
-            index.lookup("city", "NYC").is_some(),
+            index.covers("city"),
             "loaded inverted index should have city=NYC"
         );
     }
@@ -1151,10 +1206,7 @@ mod tests {
             1,
             "cache should have one entry after A"
         );
-        assert!(
-            first.lookup("city", "NYC").is_some(),
-            "index A should be valid"
-        );
+        assert!(first.covers("city"), "index A should be valid");
 
         // Load second index — should evict the first.
         let second = cache
@@ -1165,10 +1217,7 @@ mod tests {
             1,
             "cache should still have exactly one entry after eviction"
         );
-        assert!(
-            second.lookup("city", "Paris").is_some(),
-            "index B should be valid"
-        );
+        assert!(second.covers("city"), "index B should be valid");
 
         // The surviving entry should be the second index (B), not the first.
         let reloaded_b = cache
@@ -1201,7 +1250,7 @@ mod tests {
             .expect("get_or_load with zero budget should succeed");
 
         assert!(
-            index.lookup("city", "NYC").is_some(),
+            index.covers("city"),
             "loaded index should be usable even with zero-budget cache"
         );
         assert_eq!(

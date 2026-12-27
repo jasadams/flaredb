@@ -6,26 +6,61 @@
 //! Inverted (bitmap) indexes for fast equality filtering on dimension columns.
 //!
 //! An inverted index maps each distinct value of a column to a `RoaringBitmap`
-//! of row indices where that value appears. Multiple column indexes are stored
-//! together in a single `InvertedIndex`, which can be serialized to and read
-//! from a compact binary file (`inverted.{generation}.idx`) alongside segment
-//! Parquet data.
+//! of row indices where that value appears. One file per segment
+//! (`inverted.{generation}.idx`) holds every indexed column, and a lookup reads
+//! only the parts of it that it needs:
+//!
+//! ```text
+//! magic "FLIDX\x03"
+//! per column, in name order:
+//!   one serialized RoaringBitmap per value, in value order
+//!   value blocks of up to 512 values in byte order:
+//!     count u32, then per value: length u32, bytes, extent of its bitmap
+//!   block list: count u32, then per block: length u32, first value, extent of it
+//! directory: count u32, then per column: length u32, name, extent of its block list
+//! trailer: extent of the directory, magic "FLIDX\x03"
+//! ```
+//!
+//! An extent is an offset (u64), a length (u32) and the xxHash64 of those bytes
+//! (u64); all integers are little-endian. Every extent is checked against its
+//! checksum before it is decoded, so a damaged file is an error and never a
+//! wrong set of rows.
 //!
 //! The index is built during segment creation for columns specified in the
 //! table's `inverted_index_columns` catalog config.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufWriter, ErrorKind, Write};
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, ensure};
 use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 use roaring::RoaringBitmap;
+use xxhash_rust::xxh64::xxh64;
+
+use crate::index_cache::{IndexFileGeneration, InvertedIndexCache};
 
 /// Magic bytes identifying a `FlareDB` inverted index file, plus a format version byte.
-const MAGIC: &[u8; 6] = b"FLIDX\x02";
+const MAGIC: &[u8; 6] = b"FLIDX\x03";
 
-/// Inverted index covering one or more columns within a segment.
+/// The magic of the formats older builds wrote. Such a file is not read: the
+/// startup rebuild replaces it.
+const OLDER_MAGIC: [&[u8; 6]; 2] = [b"FLIDX\x01", b"FLIDX\x02"];
+
+/// Values in one value block: what one lookup reads besides its bitmap.
+const BLOCK_VALUES: usize = 512;
+
+/// Bytes of a serialized [`Extent`].
+const EXTENT_BYTES: usize = 20;
+
+/// Bytes of the trailer: the directory's extent and the magic.
+const TRAILER_BYTES: usize = EXTENT_BYTES + MAGIC.len();
+
+/// An inverted index being built over one or more columns of a segment.
 ///
 /// Each indexed column maps its distinct string-encoded values to a
 /// `RoaringBitmap` of matching row offsets. The bitmaps use absolute row
@@ -94,210 +129,386 @@ impl InvertedIndex {
         Ok(Self { columns })
     }
 
-    /// Serialize the inverted index to a writer.
+    /// Serialize the inverted index to a writer, in the layout the module
+    /// documentation describes.
     ///
-    /// Binary format:
-    /// ```text
-    /// Magic: b"FLIDX\x01"  (6 bytes)
-    /// Num columns: u32 LE
-    /// For each column:
-    ///   Column name length: u32 LE
-    ///   Column name: [u8; name_len]
-    ///   Num values: u32 LE
-    ///   For each value:
-    ///     Value length: u32 LE
-    ///     Value bytes: [u8; val_len]
-    ///     Bitmap serialized length: u32 LE
-    ///     Bitmap bytes: [u8; bitmap_len]
-    /// ```
+    /// # Errors
+    /// Writing fails, or a length does not fit its field.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer
-            .write_all(MAGIC)
-            .context("failed to write inverted index magic")?;
+        let mut output = Output {
+            writer,
+            position: 0,
+        };
+        output.append(MAGIC)?;
 
-        let num_columns = u32::try_from(self.columns.len()).context("column count exceeds u32")?;
-        writer
-            .write_all(&num_columns.to_le_bytes())
-            .context("failed to write column count")?;
+        // Sorted for deterministic output, and so lookups can search.
+        let mut columns: Vec<_> = self.columns.iter().collect();
+        columns.sort_unstable_by_key(|(name, _)| name.as_str());
 
-        // Sort columns by name for deterministic output.
-        let mut sorted_columns: Vec<(&String, &HashMap<String, RoaringBitmap>)> =
-            self.columns.iter().collect();
-        sorted_columns.sort_by_key(|(name, _)| name.as_str());
+        let mut directory = Vec::new();
+        put_count(&mut directory, columns.len())?;
+        for (name, value_map) in columns {
+            let mut values: Vec<_> = value_map.iter().collect();
+            values.sort_unstable_by_key(|(value, _)| value.as_str());
 
-        for (col_name, value_map) in sorted_columns {
-            let name_bytes = col_name.as_bytes();
-            let name_len =
-                u32::try_from(name_bytes.len()).context("column name length exceeds u32")?;
-            writer
-                .write_all(&name_len.to_le_bytes())
-                .context("failed to write column name length")?;
-            writer
-                .write_all(name_bytes)
-                .context("failed to write column name")?;
-
-            let num_values = u32::try_from(value_map.len()).context("value count exceeds u32")?;
-            writer
-                .write_all(&num_values.to_le_bytes())
-                .context("failed to write value count")?;
-
-            // Sort values for deterministic output.
-            let mut sorted_values: Vec<(&String, &RoaringBitmap)> = value_map.iter().collect();
-            sorted_values.sort_by_key(|(val, _)| val.as_str());
-
-            for (val, bitmap) in sorted_values {
-                let val_bytes = val.as_bytes();
-                let val_len = u32::try_from(val_bytes.len()).context("value length exceeds u32")?;
-                writer
-                    .write_all(&val_len.to_le_bytes())
-                    .context("failed to write value length")?;
-                writer
-                    .write_all(val_bytes)
-                    .context("failed to write value bytes")?;
-
-                let bitmap_size = u32::try_from(bitmap.serialized_size())
-                    .context("bitmap serialized size exceeds u32")?;
-                writer
-                    .write_all(&bitmap_size.to_le_bytes())
-                    .context("failed to write bitmap size")?;
-
-                let mut bitmap_buf = Vec::with_capacity(bitmap.serialized_size());
+            let mut buffer = Vec::new();
+            let mut bitmaps = Vec::with_capacity(values.len());
+            for (_, bitmap) in &values {
+                buffer.clear();
                 bitmap
-                    .serialize_into(&mut bitmap_buf)
+                    .serialize_into(&mut buffer)
                     .context("failed to serialize RoaringBitmap")?;
-                writer
-                    .write_all(&bitmap_buf)
-                    .context("failed to write bitmap data")?;
+                bitmaps.push(output.append(&buffer)?);
             }
+
+            let mut block_list = Vec::new();
+            put_count(&mut block_list, values.len().div_ceil(BLOCK_VALUES))?;
+            for (block, extents) in values
+                .chunks(BLOCK_VALUES)
+                .zip(bitmaps.chunks(BLOCK_VALUES))
+            {
+                buffer.clear();
+                put_count(&mut buffer, block.len())?;
+                for ((value, _), extent) in block.iter().zip(extents) {
+                    put_str(&mut buffer, value)?;
+                    extent.put(&mut buffer);
+                }
+                let extent = output.append(&buffer)?;
+                put_str(&mut block_list, block[0].0)?;
+                extent.put(&mut block_list);
+            }
+            put_str(&mut directory, name)?;
+            output.append(&block_list)?.put(&mut directory);
         }
 
+        let mut trailer = Vec::with_capacity(TRAILER_BYTES);
+        output.append(&directory)?.put(&mut trailer);
+        trailer.extend_from_slice(MAGIC);
+        output.append(&trailer)?;
         Ok(())
     }
+}
 
-    /// Deserialize an inverted index from a reader.
-    ///
-    /// Validates the magic bytes and format version. Returns an error if the
-    /// data is corrupt or uses an unsupported format version.
-    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut magic = [0u8; 6];
-        reader
-            .read_exact(&mut magic)
-            .context("failed to read inverted index magic bytes")?;
-        if &magic != MAGIC {
-            bail!("invalid inverted index magic: expected {MAGIC:?}, got {magic:?}");
-        }
+/// A writer that knows where the next bytes go.
+struct Output<'a, W: Write> {
+    writer: &'a mut W,
+    position: u64,
+}
 
-        let num_columns = read_u32_le(reader).context("failed to read column count")?;
-        let mut columns: HashMap<String, HashMap<String, RoaringBitmap>> =
-            HashMap::with_capacity(num_columns as usize);
+impl<W: Write> Output<'_, W> {
+    fn append(&mut self, bytes: &[u8]) -> Result<Extent> {
+        let extent = Extent {
+            offset: self.position,
+            len: u32::try_from(bytes.len()).context("inverted index part exceeds u32")?,
+            checksum: xxh64(bytes, 0),
+        };
+        self.writer
+            .write_all(bytes)
+            .context("failed to write inverted index")?;
+        self.position += u64::from(extent.len);
+        Ok(extent)
+    }
+}
 
-        for _ in 0..num_columns {
-            let col_name =
-                read_length_prefixed_string(reader).context("failed to read column name")?;
+fn put_count(buffer: &mut Vec<u8>, count: usize) -> Result<()> {
+    let count = u32::try_from(count).context("inverted index count exceeds u32")?;
+    buffer.extend_from_slice(&count.to_le_bytes());
+    Ok(())
+}
 
-            let num_values = read_u32_le(reader).context("failed to read value count")?;
-            let mut value_map: HashMap<String, RoaringBitmap> =
-                HashMap::with_capacity(num_values as usize);
+fn put_str(buffer: &mut Vec<u8>, value: &str) -> Result<()> {
+    put_count(buffer, value.len())?;
+    buffer.extend_from_slice(value.as_bytes());
+    Ok(())
+}
 
-            for _ in 0..num_values {
-                let val = read_length_prefixed_string(reader).context("failed to read value")?;
+/// One checksummed run of bytes of the file.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    offset: u64,
+    len: u32,
+    checksum: u64,
+}
 
-                let bitmap_size = read_u32_le(reader).context("failed to read bitmap size")?;
-                let mut bitmap_buf = vec![0u8; bitmap_size as usize];
-                reader
-                    .read_exact(&mut bitmap_buf)
-                    .context("failed to read bitmap data")?;
-
-                let bitmap = RoaringBitmap::deserialize_from(&bitmap_buf[..])
-                    .context("failed to deserialize RoaringBitmap")?;
-
-                value_map.insert(val, bitmap);
-            }
-
-            columns.insert(col_name, value_map);
-        }
-
-        Ok(Self { columns })
+impl Extent {
+    fn put(self, buffer: &mut Vec<u8>) {
+        buffer.extend_from_slice(&self.offset.to_le_bytes());
+        buffer.extend_from_slice(&self.len.to_le_bytes());
+        buffer.extend_from_slice(&self.checksum.to_le_bytes());
     }
 
-    /// Look up the bitmap of row indices matching a single column/value pair.
-    ///
-    /// Returns `None` if the column is not indexed or the value does not
-    /// appear in the index.
-    pub fn lookup(&self, column: &str, value: &str) -> Option<&RoaringBitmap> {
-        self.columns.get(column)?.get(value)
+    /// The bytes, once they are shown to be those that were written.
+    fn read(self, file: &File, file_len: u64) -> Result<Vec<u8>> {
+        ensure!(
+            self.offset
+                .checked_add(u64::from(self.len))
+                .is_some_and(|end| end <= file_len),
+            "{} bytes at offset {} are beyond the end of the file",
+            self.len,
+            self.offset
+        );
+        let mut bytes = vec![0; self.len as usize];
+        file.read_exact_at(&mut bytes, self.offset)
+            .with_context(|| format!("failed to read at offset {}", self.offset))?;
+        ensure!(
+            xxh64(&bytes, 0) == self.checksum,
+            "checksum mismatch at offset {}",
+            self.offset
+        );
+        Ok(bytes)
+    }
+}
+
+/// The unread part of a section already checked against its checksum.
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let (taken, rest) = self
+            .0
+            .split_at_checked(len)
+            .context("section is too short")?;
+        self.0 = rest;
+        Ok(taken)
     }
 
-    /// Compute the intersection of bitmaps for multiple equality predicates.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().context("section is too short")
+    }
+
+    fn count(&mut self) -> Result<usize> {
+        Ok(u32::from_le_bytes(self.array()?) as usize)
+    }
+
+    fn str(&mut self) -> Result<&'a str> {
+        let len = self.count()?;
+        std::str::from_utf8(self.take(len)?).context("invalid UTF-8 in inverted index string")
+    }
+
+    fn extent(&mut self) -> Result<Extent> {
+        Ok(Extent {
+            offset: u64::from_le_bytes(self.array()?),
+            len: u32::from_le_bytes(self.array()?),
+            checksum: u64::from_le_bytes(self.array()?),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// Where the value blocks of each indexed column are: what is kept in memory of
+/// an index file. Bitmaps and values are read when they are asked for.
+#[derive(Debug)]
+pub struct InvertedDirectory {
+    columns: Vec<(String, Vec<Block>)>,
+    file_len: u64,
+}
+
+#[derive(Debug)]
+struct Block {
+    first: Box<str>,
+    extent: Extent,
+}
+
+impl InvertedDirectory {
+    /// Read the block lists of an open index file. A file of an older format
+    /// covers no column.
     ///
-    /// Returns `None` if any predicate references a column that is not indexed.
-    /// Returns an empty bitmap if any predicate value is not found in the index
-    /// (no rows can match).
-    pub fn matching_rows(&self, predicates: &[(&str, &str)]) -> Option<RoaringBitmap> {
-        let mut result: Option<RoaringBitmap> = None;
-
-        for (col, val) in predicates {
-            let value_map = self.columns.get(*col)?;
-            let bitmap = value_map.get(*val);
-
-            match (bitmap, &mut result) {
-                (Some(bm), None) => {
-                    result = Some(bm.clone());
-                }
-                (Some(bm), Some(acc)) => {
-                    *acc &= bm;
-                }
-                (None, _) => {
-                    // Value not in index -> no rows match.
-                    return Some(RoaringBitmap::new());
-                }
-            }
+    /// # Errors
+    /// The file cannot be read, or is not a whole, undamaged index file.
+    pub(crate) fn read(file: &File) -> Result<Self> {
+        let file_len = file.metadata().context("failed to read file size")?.len();
+        let mut magic = [0; MAGIC.len()];
+        file.read_exact_at(&mut magic, 0)
+            .context("failed to read magic bytes")?;
+        if OLDER_MAGIC.contains(&&magic) {
+            tracing::debug!("inverted index of an older format is not read");
+            return Ok(Self {
+                columns: Vec::new(),
+                file_len,
+            });
         }
+        ensure!(
+            &magic == MAGIC,
+            "invalid inverted index magic: expected {MAGIC:?}, got {magic:?}"
+        );
 
-        result
+        let trailer_at = file_len
+            .checked_sub(TRAILER_BYTES as u64)
+            .context("the file is truncated")?;
+        let mut trailer = [0; TRAILER_BYTES];
+        file.read_exact_at(&mut trailer, trailer_at)
+            .context("failed to read the trailer")?;
+        ensure!(
+            trailer.ends_with(MAGIC),
+            "the file is truncated: it does not end with its trailer"
+        );
+
+        let directory = Input(&trailer).extent()?.read(file, file_len)?;
+        let mut directory = Input(&directory);
+        let mut columns = Vec::new();
+        for _ in 0..directory.count()? {
+            let name = directory.str()?.to_owned();
+            let block_list = directory.extent()?.read(file, file_len)?;
+            let mut block_list = Input(&block_list);
+            let count = block_list.count()?;
+            let mut blocks = Vec::new();
+            for _ in 0..count {
+                blocks.push(Block {
+                    first: block_list.str()?.into(),
+                    extent: block_list.extent()?,
+                });
+            }
+            blocks.shrink_to_fit();
+            columns.push((name, blocks));
+        }
+        Ok(Self { columns, file_len })
     }
 
     /// Whether `column` is indexed.
     #[must_use]
     pub fn covers(&self, column: &str) -> bool {
-        self.columns.contains_key(column)
+        self.blocks(column).is_some()
     }
 
-    /// The set of column names indexed.
-    pub fn indexed_columns(&self) -> Vec<&str> {
-        self.columns.keys().map(String::as_str).collect()
+    fn blocks(&self, column: &str) -> Option<&[Block]> {
+        self.columns
+            .iter()
+            .find(|(name, _)| name == column)
+            .map(|(_, blocks)| blocks.as_slice())
     }
 
-    /// Estimate the in-memory byte size of this inverted index.
-    ///
-    /// Accounts for string heap allocations, `RoaringBitmap` serialized sizes,
-    /// and `HashMap` per-entry overhead. The estimate is an approximation
-    /// (`serialized_size()` can both over- and under-count depending on
-    /// container types) but avoids expensive exact measurement.
+    /// Bytes this holds in memory, for the cache's accounting.
+    #[must_use]
     pub fn estimated_byte_size(&self) -> usize {
-        /// Rough per-entry overhead for a `HashMap` bucket (pointer + hash +
-        /// control byte, rounded up). Exact overhead depends on the allocator
-        /// and load factor, but 48 bytes is a reasonable conservative estimate.
-        const HASHMAP_ENTRY_OVERHEAD: usize = 48;
-
-        let mut total: usize = 0;
-
-        for (col_name, value_map) in &self.columns {
-            total += col_name.len() + std::mem::size_of::<String>();
-            for (val, bitmap) in value_map {
-                total += val.len() + std::mem::size_of::<String>();
-                total += bitmap.serialized_size();
-                total += std::mem::size_of::<RoaringBitmap>();
-            }
-            // Inner HashMap per-entry overhead.
-            total += value_map.len() * HASHMAP_ENTRY_OVERHEAD;
-        }
-
-        // Outer HashMap per-entry overhead.
-        total += self.columns.len() * HASHMAP_ENTRY_OVERHEAD;
-
-        total
+        self.columns
+            .iter()
+            .map(|(name, blocks)| {
+                std::mem::size_of::<(String, Vec<Block>)>()
+                    + name.len()
+                    + blocks
+                        .iter()
+                        .map(|block| std::mem::size_of::<Block>() + block.first.len())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+            + std::mem::size_of::<Self>()
     }
+}
+
+/// One open index file, for the lookups of one predicate.
+///
+/// The handle and the block lists are of the same file, whatever happens to the
+/// path meanwhile. It is closed when this is dropped.
+#[derive(Debug)]
+pub struct InvertedIndexReader {
+    file: File,
+    path: PathBuf,
+    directory: Arc<InvertedDirectory>,
+}
+
+impl InvertedIndexReader {
+    /// Open the index file at `path`, taking its block lists from `cache` when
+    /// they were read from this same file. `None` when there is no file: the
+    /// segment has no index.
+    ///
+    /// # Errors
+    /// The file is there but cannot be read, or is damaged.
+    pub fn open(path: &Path, cache: &InvertedIndexCache) -> Result<Option<Self>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unreadable(path, &error.into())),
+        };
+        let directory = file
+            .metadata()
+            .context("failed to read file metadata")
+            .and_then(|metadata| IndexFileGeneration::of(&metadata))
+            .and_then(|generation| {
+                cache.get_or_load_open(path, generation, || InvertedDirectory::read(&file))
+            })
+            .map_err(|error| unreadable(path, &error))?;
+        Ok(Some(Self {
+            file,
+            path: path.to_path_buf(),
+            directory,
+        }))
+    }
+
+    /// Whether `column` is indexed.
+    #[must_use]
+    pub fn covers(&self, column: &str) -> bool {
+        self.directory.covers(column)
+    }
+
+    /// The rows of each of `values` that `column` holds, one bitmap per value
+    /// found. `None` when the column is not indexed. Reads each value block a
+    /// value can be in once, and the bitmaps of the values found.
+    ///
+    /// # Errors
+    /// A part of the file it reads cannot be read, or is damaged.
+    pub fn lookup(&self, column: &str, values: &[&str]) -> Result<Option<Vec<RoaringBitmap>>> {
+        self.directory
+            .blocks(column)
+            .map(|blocks| self.find(blocks, values))
+            .transpose()
+            .map_err(|error| unreadable(&self.path, &error))
+    }
+
+    fn find(&self, blocks: &[Block], values: &[&str]) -> Result<Vec<RoaringBitmap>> {
+        let mut wanted = values.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+
+        let mut found = Vec::new();
+        let mut rest = wanted.as_slice();
+        while let Some(&value) = rest.first() {
+            // The block that can hold `value`: the last to start at or before it.
+            let Some(index) = blocks
+                .partition_point(|block| &*block.first <= value)
+                .checked_sub(1)
+            else {
+                rest = &rest[1..];
+                continue;
+            };
+            let in_block = blocks.get(index + 1).map_or(rest.len(), |next| {
+                rest.partition_point(|value| *value < &*next.first)
+            });
+            let (here, later) = rest.split_at(in_block);
+            rest = later;
+
+            let bytes = blocks[index]
+                .extent
+                .read(&self.file, self.directory.file_len)?;
+            let mut block = Input(&bytes);
+            let mut entries = Vec::with_capacity(BLOCK_VALUES);
+            for _ in 0..block.count()? {
+                entries.push((block.str()?, block.extent()?));
+            }
+            for value in here {
+                if let Ok(entry) = entries.binary_search_by(|(held, _)| held.cmp(value)) {
+                    let bytes = entries[entry].1.read(&self.file, self.directory.file_len)?;
+                    found.push(
+                        RoaringBitmap::deserialize_from(bytes.as_slice())
+                            .context("failed to deserialize RoaringBitmap")?,
+                    );
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The error for an index file that is there but cannot be used. Queries fail
+/// with it, so it says how to recover.
+fn unreadable(path: &Path, error: &anyhow::Error) -> anyhow::Error {
+    anyhow!(
+        "inverted index file {} is damaged or unreadable: {error:#}. Delete that file and \
+         restart FlareDB to rebuild it",
+        path.display()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -404,21 +615,6 @@ fn add_array_to_value_map(
     )
 }
 
-/// Read a u32 in little-endian from a reader.
-fn read_u32_le<R: Read>(reader: &mut R) -> Result<u32> {
-    let mut buf = [0u8; 4];
-    reader.read_exact(&mut buf)?;
-    Ok(u32::from_le_bytes(buf))
-}
-
-/// Read a length-prefixed UTF-8 string from a reader.
-fn read_length_prefixed_string<R: Read>(reader: &mut R) -> Result<String> {
-    let len = read_u32_le(reader)? as usize;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-    String::from_utf8(buf).context("invalid UTF-8 in inverted index string")
-}
-
 /// Build an inverted index from record batches and write it to disk.
 ///
 /// This is the canonical entry point for constructing and persisting an
@@ -434,16 +630,20 @@ pub fn build_and_write(
     let index = InvertedIndex::build(batches, columns)?;
     let final_path = segment_dir.join(file_name);
     let tmp_path = segment_dir.join(format!("{file_name}.tmp"));
-    let mut file = std::fs::File::create(&tmp_path).with_context(|| {
+    let file = File::create(&tmp_path).with_context(|| {
         format!(
             "failed to create temp inverted index file: {}",
             tmp_path.display()
         )
     })?;
+    let mut writer = BufWriter::new(file);
     index
-        .write_to(&mut file)
+        .write_to(&mut writer)
         .context("failed to write inverted index")?;
-    file.sync_all()
+    writer
+        .into_inner()
+        .context("failed to flush temp inverted index file")?
+        .sync_all()
         .context("failed to fsync temp inverted index file")?;
     std::fs::rename(&tmp_path, &final_path).with_context(|| {
         format!(
@@ -475,6 +675,18 @@ pub const fn is_indexable_type(dt: &DataType) -> bool {
     )
 }
 
+/// The rows `column` = `value` selects in the index file at `path`; `None` when
+/// the column is not indexed.
+#[cfg(test)]
+pub(crate) fn rows_in_file(path: &Path, column: &str, value: &str) -> Option<Vec<u32>> {
+    InvertedIndexReader::open(path, &InvertedIndexCache::new(0))
+        .expect("open inverted index")
+        .expect("the index file exists")
+        .lookup(column, &[value])
+        .expect("read inverted index")
+        .map(|bitmaps| bitmaps.iter().flatten().collect())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -484,27 +696,19 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use std::io::Cursor;
+    use roaring::MultiOps as _;
     use std::sync::Arc;
+    use tempfile::TempDir;
 
-    fn test_schema() -> Arc<Schema> {
-        Arc::new(Schema::new(vec![
+    fn batch(cities: &[&str], countries: &[&str], pops: &[i64], areas: &[f64]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
             Field::new("city", DataType::Utf8, true),
             Field::new("country", DataType::Utf8, true),
             Field::new("population", DataType::Int64, false),
             Field::new("area", DataType::Float64, false),
-        ]))
-    }
-
-    fn make_batch(
-        schema: &Arc<Schema>,
-        cities: &[&str],
-        countries: &[&str],
-        pops: &[i64],
-        areas: &[f64],
-    ) -> RecordBatch {
+        ]));
         RecordBatch::try_new(
-            Arc::clone(schema),
+            schema,
             vec![
                 Arc::new(StringArray::from(cities.to_vec())),
                 Arc::new(StringArray::from(countries.to_vec())),
@@ -515,318 +719,219 @@ mod tests {
         .expect("failed to create test batch")
     }
 
-    #[test]
-    fn build_creates_correct_bitmaps_for_string_columns() {
-        let schema = test_schema();
-        let batch = make_batch(
-            &schema,
+    fn cities() -> RecordBatch {
+        batch(
             &["NYC", "LA", "Berlin", "NYC"],
             &["US", "US", "DE", "US"],
             &[8_000_000, 4_000_000, 3_700_000, 8_000_000],
             &[783.0, 1302.0, 891.0, 783.0],
-        );
+        )
+    }
 
-        let index = InvertedIndex::build(&[batch], &["city".to_owned(), "country".to_owned()])
-            .expect("build should succeed");
+    fn written(batches: &[RecordBatch], columns: &[&str]) -> (TempDir, PathBuf) {
+        let dir = TempDir::new().expect("temp dir");
+        let columns: Vec<String> = columns.iter().map(|&c| c.to_owned()).collect();
+        build_and_write(dir.path(), batches, &columns, "inverted.idx").expect("build and write");
+        let path = dir.path().join("inverted.idx");
+        (dir, path)
+    }
 
-        // city = "NYC" -> rows 0, 3
-        let nyc = index.lookup("city", "NYC").expect("NYC should be indexed");
-        assert!(nyc.contains(0), "NYC should contain row 0");
-        assert!(nyc.contains(3), "NYC should contain row 3");
-        assert_eq!(nyc.len(), 2, "NYC should have 2 rows");
-
-        // city = "LA" -> row 1
-        let la = index.lookup("city", "LA").expect("LA should be indexed");
-        assert!(la.contains(1));
-        assert_eq!(la.len(), 1);
-
-        // country = "US" -> rows 0, 1, 3
-        let us = index.lookup("country", "US").expect("US should be indexed");
-        assert_eq!(us.len(), 3);
-        assert!(us.contains(0));
-        assert!(us.contains(1));
-        assert!(us.contains(3));
-
-        // country = "DE" -> row 2
-        let de = index.lookup("country", "DE").expect("DE should be indexed");
-        assert_eq!(de.len(), 1);
-        assert!(de.contains(2));
+    fn open(path: &Path) -> Result<Option<InvertedIndexReader>> {
+        InvertedIndexReader::open(path, &InvertedIndexCache::new(0))
     }
 
     #[test]
-    fn build_creates_correct_bitmaps_for_numeric_columns() {
-        let schema = test_schema();
-        let batch = make_batch(
-            &schema,
-            &["NYC", "LA", "Berlin"],
-            &["US", "US", "DE"],
-            &[8_000_000, 4_000_000, 8_000_000],
-            &[783.0, 1302.0, 891.0],
-        );
+    fn lookup_returns_the_rows_of_each_column_and_type() {
+        let (_dir, path) = written(&[cities()], &["city", "country", "population", "area"]);
 
-        let index = InvertedIndex::build(&[batch], &["population".to_owned()])
-            .expect("build should succeed");
-
-        // population = 8000000 -> rows 0, 2
-        let pop = index
-            .lookup("population", "8000000")
-            .expect("8000000 should be indexed");
-        assert_eq!(pop.len(), 2);
-        assert!(pop.contains(0));
-        assert!(pop.contains(2));
-
-        // population = 4000000 -> row 1
-        let pop4m = index
-            .lookup("population", "4000000")
-            .expect("4000000 should be indexed");
-        assert_eq!(pop4m.len(), 1);
-        assert!(pop4m.contains(1));
+        assert_eq!(rows_in_file(&path, "city", "NYC"), Some(vec![0, 3]));
+        assert_eq!(rows_in_file(&path, "city", "LA"), Some(vec![1]));
+        assert_eq!(rows_in_file(&path, "country", "US"), Some(vec![0, 1, 3]));
+        assert_eq!(rows_in_file(&path, "population", "3700000"), Some(vec![2]));
+        assert_eq!(rows_in_file(&path, "area", "891"), Some(vec![2]));
     }
 
     #[test]
-    fn build_handles_multiple_batches() {
-        let schema = test_schema();
-        let batch1 = make_batch(
-            &schema,
-            &["NYC", "LA"],
-            &["US", "US"],
-            &[8_000_000, 4_000_000],
-            &[783.0, 1302.0],
-        );
-        let batch2 = make_batch(
-            &schema,
+    fn row_ids_continue_across_batches() {
+        let second = batch(
             &["Berlin", "NYC"],
             &["DE", "US"],
             &[3_700_000, 8_000_000],
             &[891.0, 783.0],
         );
+        let (_dir, path) = written(&[cities(), second], &["city"]);
 
-        let index = InvertedIndex::build(
-            &[batch1, batch2],
-            &["city".to_owned(), "country".to_owned()],
-        )
-        .expect("build should succeed");
-
-        // NYC appears at row 0 in batch1 and row 1 in batch2 (global row 3).
-        let nyc = index.lookup("city", "NYC").expect("NYC should be indexed");
-        assert_eq!(nyc.len(), 2);
-        assert!(nyc.contains(0), "NYC row 0 from batch1");
-        assert!(nyc.contains(3), "NYC row 3 from batch2");
-
-        // Berlin at global row 2.
-        let berlin = index
-            .lookup("city", "Berlin")
-            .expect("Berlin should be indexed");
-        assert_eq!(berlin.len(), 1);
-        assert!(berlin.contains(2));
+        assert_eq!(rows_in_file(&path, "city", "NYC"), Some(vec![0, 3, 5]));
+        assert_eq!(rows_in_file(&path, "city", "Berlin"), Some(vec![2, 4]));
     }
 
     #[test]
-    fn build_handles_empty_batches() {
-        let _schema = test_schema();
-        let index = InvertedIndex::build(&[], &["city".to_owned()])
-            .expect("build should succeed for empty batches");
+    fn a_missing_value_has_no_rows_and_a_missing_column_is_not_covered() {
+        let (_dir, path) = written(&[cities()], &["city", "nonexistent"]);
 
-        assert!(
-            index.lookup("city", "anything").is_none(),
-            "empty index should return None for any lookup"
-        );
+        // Before the first value, between two and after the last.
+        for value in ["Aachen", "Kyoto", "Zurich"] {
+            assert_eq!(rows_in_file(&path, "city", value), Some(vec![]));
+        }
+        assert_eq!(rows_in_file(&path, "country", "US"), None);
+        assert_eq!(rows_in_file(&path, "nonexistent", "x"), None);
     }
 
     #[test]
-    fn serialization_round_trip() {
-        let schema = test_schema();
-        let batch = make_batch(
-            &schema,
-            &["NYC", "LA", "Berlin", "NYC"],
-            &["US", "US", "DE", "US"],
-            &[8_000_000, 4_000_000, 3_700_000, 8_000_000],
-            &[783.0, 1302.0, 891.0, 783.0],
-        );
-
-        let index = InvertedIndex::build(&[batch], &["city".to_owned(), "country".to_owned()])
-            .expect("build should succeed");
-
-        // Serialize
-        let mut buf = Vec::new();
-        index.write_to(&mut buf).expect("write_to should succeed");
-
-        // Deserialize
-        let mut cursor = Cursor::new(&buf);
-        let restored = InvertedIndex::read_from(&mut cursor).expect("read_from should succeed");
-
-        // Verify round-trip
-        let nyc = restored
-            .lookup("city", "NYC")
-            .expect("NYC should exist after round-trip");
-        assert_eq!(nyc.len(), 2);
-        assert!(nyc.contains(0));
-        assert!(nyc.contains(3));
-
-        let us = restored
-            .lookup("country", "US")
-            .expect("US should exist after round-trip");
-        assert_eq!(us.len(), 3);
-
-        let de = restored
-            .lookup("country", "DE")
-            .expect("DE should exist after round-trip");
-        assert_eq!(de.len(), 1);
-        assert!(de.contains(2));
+    fn an_index_of_no_rows_covers_no_column() {
+        let (_dir, path) = written(&[], &["city"]);
+        assert!(!open(&path).unwrap().unwrap().covers("city"));
     }
 
     #[test]
-    fn read_from_rejects_invalid_magic() {
-        let bad_data = b"BADMG\x01\x00\x00\x00\x00";
-        let mut cursor = Cursor::new(bad_data.as_ref());
-        let result = InvertedIndex::read_from(&mut cursor);
-        assert!(result.is_err(), "should reject invalid magic bytes");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("invalid inverted index magic"),
-            "error should mention invalid magic, got: {err}"
-        );
+    fn no_file_is_no_index() {
+        let dir = TempDir::new().unwrap();
+        assert!(open(&dir.path().join("inverted.idx")).unwrap().is_none());
+    }
+
+    /// Three value blocks of `key` and one column of another name.
+    fn many_values() -> (TempDir, PathBuf, Vec<String>) {
+        let keys: Vec<String> = (0..BLOCK_VALUES * 2 + 100)
+            .map(|i| format!("k{i:05}"))
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("other", DataType::Utf8, false),
+        ]));
+        let column = Arc::new(StringArray::from(keys.clone()));
+        let batch = RecordBatch::try_new(schema, vec![column.clone(), column]).unwrap();
+        let (dir, path) = written(&[batch], &["key", "other"]);
+        (dir, path, keys)
     }
 
     #[test]
-    fn read_from_rejects_truncated_data() {
-        // Valid magic but truncated after that.
-        let mut buf = Vec::new();
-        buf.extend_from_slice(MAGIC);
-        // No column count follows — read should fail.
-        let mut cursor = Cursor::new(&buf);
-        let result = InvertedIndex::read_from(&mut cursor);
-        assert!(result.is_err(), "should fail on truncated data after magic");
+    fn a_list_of_values_is_found_across_blocks() {
+        let (_dir, path, keys) = many_values();
+        let reader = open(&path).unwrap().unwrap();
+        // The ends of each block, a repeat and two absent values, unsorted.
+        let wanted = [
+            keys[BLOCK_VALUES].as_str(),
+            keys[0].as_str(),
+            keys[BLOCK_VALUES - 1].as_str(),
+            "a-before-everything",
+            keys[BLOCK_VALUES * 2 + 99].as_str(),
+            keys[0].as_str(),
+            "k00000-between",
+        ];
+        let rows: Vec<u32> = reader
+            .lookup("key", &wanted)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .union()
+            .iter()
+            .collect();
+        let block = u32::try_from(BLOCK_VALUES).unwrap();
+        assert_eq!(rows, [0, block - 1, block, block * 2 + 99]);
     }
 
-    #[test]
-    fn lookup_returns_none_for_missing_column() {
-        let schema = test_schema();
-        let batch = make_batch(&schema, &["NYC"], &["US"], &[8_000_000], &[783.0]);
-
-        let index =
-            InvertedIndex::build(&[batch], &["city".to_owned()]).expect("build should succeed");
-
-        assert!(
-            index.lookup("nonexistent", "NYC").is_none(),
-            "lookup on non-indexed column should return None"
-        );
+    /// The extents of every value block of `column`, each with its values'
+    /// bitmap extents.
+    fn extents(path: &Path, column: &str) -> Vec<(Extent, Vec<(String, Extent)>)> {
+        let file = File::open(path).unwrap();
+        let directory = InvertedDirectory::read(&file).unwrap();
+        directory
+            .blocks(column)
+            .unwrap()
+            .iter()
+            .map(|block| {
+                let bytes = block.extent.read(&file, directory.file_len).unwrap();
+                let mut input = Input(&bytes);
+                let entries = (0..input.count().unwrap())
+                    .map(|_| (input.str().unwrap().to_owned(), input.extent().unwrap()))
+                    .collect();
+                (block.extent, entries)
+            })
+            .collect()
     }
 
-    #[test]
-    fn lookup_returns_none_for_missing_value() {
-        let schema = test_schema();
-        let batch = make_batch(&schema, &["NYC"], &["US"], &[8_000_000], &[783.0]);
-
-        let index =
-            InvertedIndex::build(&[batch], &["city".to_owned()]).expect("build should succeed");
-
-        assert!(
-            index.lookup("city", "Tokyo").is_none(),
-            "lookup for value not in index should return None"
-        );
+    fn garble(path: &Path, extent: Extent) {
+        let file = File::options().write(true).open(path).unwrap();
+        file.write_all_at(&vec![0xff; extent.len as usize], extent.offset)
+            .unwrap();
     }
 
+    /// A lookup reads its own value block and bitmap and nothing else of any
+    /// column: everything else is overwritten and would fail its checksum.
     #[test]
-    fn matching_rows_intersects_predicates() {
-        let schema = test_schema();
-        let batch = make_batch(
-            &schema,
-            &["NYC", "LA", "Berlin", "Chicago"],
-            &["US", "US", "DE", "US"],
-            &[8_000_000, 4_000_000, 3_700_000, 2_700_000],
-            &[783.0, 1302.0, 891.0, 606.0],
-        );
+    fn a_lookup_reads_no_other_block_or_bitmap() {
+        let (_dir, path, keys) = many_values();
+        let wanted = BLOCK_VALUES + 7;
+        for column in ["key", "other"] {
+            for (number, (block, entries)) in extents(&path, column).into_iter().enumerate() {
+                for (value, bitmap) in entries {
+                    if column != "key" || value != keys[wanted] {
+                        garble(&path, bitmap);
+                    }
+                }
+                if column != "key" || number != 1 {
+                    garble(&path, block);
+                }
+            }
+        }
 
-        let index = InvertedIndex::build(&[batch], &["city".to_owned(), "country".to_owned()])
-            .expect("build should succeed");
-
-        // Single predicate: country = "US" -> rows 0, 1, 3
-        let result = index
-            .matching_rows(&[("country", "US")])
-            .expect("should return Some for indexed column");
-        assert_eq!(result.len(), 3);
-
-        // Two predicates: country = "US" AND city = "NYC" -> row 0
-        let result = index
-            .matching_rows(&[("country", "US"), ("city", "NYC")])
-            .expect("should return Some for indexed columns");
-        assert_eq!(result.len(), 1);
-        assert!(result.contains(0));
-
-        // Two predicates: country = "US" AND city = "Berlin" -> empty
-        let result = index
-            .matching_rows(&[("country", "US"), ("city", "Berlin")])
-            .expect("should return Some for indexed columns");
-        assert_eq!(result.len(), 0, "Berlin is not in US");
+        let row = u32::try_from(wanted).unwrap();
+        assert_eq!(rows_in_file(&path, "key", &keys[wanted]), Some(vec![row]));
+        let reader = open(&path).unwrap().unwrap();
+        for (column, value) in [
+            ("key", &keys[wanted + 1]),
+            ("key", &keys[0]),
+            ("other", &keys[wanted]),
+        ] {
+            let error = reader.lookup(column, &[value]).unwrap_err().to_string();
+            assert!(error.contains("checksum mismatch"), "{error}");
+        }
     }
 
-    #[test]
-    fn matching_rows_returns_none_for_non_indexed_column() {
-        let schema = test_schema();
-        let batch = make_batch(&schema, &["NYC"], &["US"], &[8_000_000], &[783.0]);
-
-        let index =
-            InvertedIndex::build(&[batch], &["city".to_owned()]).expect("build should succeed");
-
-        let result = index.matching_rows(&[("country", "US")]);
-        assert!(
-            result.is_none(),
-            "matching_rows should return None when a predicate column is not indexed"
-        );
+    /// The error of opening the file and looking up one value.
+    fn failure(path: &Path) -> String {
+        open(path)
+            .and_then(|reader| reader.unwrap().lookup("city", &["NYC"]))
+            .unwrap_err()
+            .to_string()
     }
 
+    /// Truncation at any length and a changed byte anywhere the lookup reads
+    /// are errors, never a different answer.
     #[test]
-    fn matching_rows_returns_empty_for_missing_value() {
-        let schema = test_schema();
-        let batch = make_batch(&schema, &["NYC"], &["US"], &[8_000_000], &[783.0]);
+    fn a_damaged_file_is_an_error_naming_it_and_the_recovery() {
+        let (_dir, path) = written(&[cities()], &["city"]);
+        let whole = std::fs::read(&path).unwrap();
 
-        let index =
-            InvertedIndex::build(&[batch], &["city".to_owned()]).expect("build should succeed");
-
-        let result = index
-            .matching_rows(&[("city", "Tokyo")])
-            .expect("should return Some (column is indexed)");
-        assert_eq!(
-            result.len(),
-            0,
-            "should return empty bitmap for value not in index"
-        );
+        for length in 0..whole.len() {
+            std::fs::write(&path, &whole[..length]).unwrap();
+            let error = failure(&path);
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("Delete that file and restart"), "{error}");
+        }
+        for at in 0..whole.len() {
+            let mut changed = whole.clone();
+            changed[at] ^= 0x10;
+            std::fs::write(&path, changed).unwrap();
+            let outcome = open(&path).and_then(|reader| reader.unwrap().lookup("city", &["NYC"]));
+            // A byte of a bitmap this lookup does not read changes nothing.
+            if let Ok(found) = outcome {
+                let rows: Vec<u32> = found.unwrap().iter().flatten().collect();
+                assert_eq!(rows, [0, 3], "byte {at} changed the answer");
+            }
+        }
     }
 
+    /// A file an older build wrote is not decoded: it covers no column until the
+    /// startup rebuild replaces it.
     #[test]
-    fn build_skips_non_existing_columns() {
-        let schema = test_schema();
-        let batch = make_batch(&schema, &["NYC"], &["US"], &[8_000_000], &[783.0]);
-
-        let index = InvertedIndex::build(&[batch], &["city".to_owned(), "nonexistent".to_owned()])
-            .expect("build should succeed");
-
-        // "city" was indexed, "nonexistent" was skipped.
-        assert!(index.lookup("city", "NYC").is_some());
-        assert!(
-            index.lookup("nonexistent", "anything").is_none(),
-            "non-existing column should not be indexed"
-        );
-    }
-
-    #[test]
-    fn serialization_of_empty_index() {
-        let index =
-            InvertedIndex::build(&[], &["city".to_owned()]).expect("build empty should succeed");
-
-        let mut buf = Vec::new();
-        index
-            .write_to(&mut buf)
-            .expect("write empty should succeed");
-
-        let mut cursor = Cursor::new(&buf);
-        let restored = InvertedIndex::read_from(&mut cursor).expect("read empty should succeed");
-
-        assert!(
-            restored.indexed_columns().is_empty(),
-            "restored empty index should have no columns"
-        );
+    fn a_file_of_an_older_format_covers_no_column() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inverted.idx");
+        for magic in OLDER_MAGIC {
+            std::fs::write(&path, magic).unwrap();
+            assert!(!open(&path).unwrap().unwrap().covers("city"));
+        }
     }
 
     #[test]

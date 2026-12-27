@@ -102,7 +102,9 @@ table that is ingesting publishes a new one as it changes (`LiveTable`,
 
 - **Sealed segments.** It groups them by storage, prunes (below), turns the inverted-index and
   upsert-validity bitmaps into a Parquet `RowSelection`, and returns DataFusion's own Parquet
-  scan. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
+  scan. The query's filters reach that scan by DataFusion's physical filter pushdown; the one
+  plan no optimizer runs over (the raw scan of a segment whose star-tree is gone at execution)
+  sets them itself. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
   DataFusion's plan shape and adds the decoded-column cache. Footers come from DataFusion's
   file metadata cache (section 10).
 - **Rows in memory.** Only the columns the scan asks for are read and cast to the table's
@@ -186,9 +188,21 @@ and described in the catalog by a config hash so a config change triggers a rebu
 | Index | Code | File | Used for |
 |---|---|---|---|
 | Star-tree | `src/star_tree/` (`builder`, `state`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated. Metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` and `DISTINCT_COUNT_HLL`, stored as DataFusion's own partial-aggregate state: one column per state field, in the type and nullability DataFusion gives it after input coercion, filled by DataFusion's accumulators (`state.rs`). `max_leaf_records` defaults to 10,000. Binary format version 8 in `format.rs` (`VERSION`). The header records the state layout and both are part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
-| Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. String, integer and float columns; a column of another type is left out, so its predicates are scanned. |
+| Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. String, integer and float columns; a column of another type is left out, so its predicates are scanned. Only what a lookup needs is read (below). |
 | Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates on `Int64` columns. Each value is stored as its offset from the segment's minimum, so negative values order correctly; NULLs satisfy no range. |
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
+
+An inverted file holds, per column, one bitmap per value, the sorted values in blocks of 512
+with the place of each value's bitmap, and a list of the blocks by first value; a directory
+and a trailer at the end locate the lists. Opening it reads the lists. A lookup reads the one
+block that can hold the value and the value's bitmap, with positioned reads; the values of an
+`IN` list that fall in one block share its read. Every part is checked against an xxHash64
+checksum. The file is opened for each predicate of each segment and closed again, so no handle
+outlives a lookup; the cache keeps only the block lists, checked against the identity of the
+opened file. A file that is not there is no index, and the segment is scanned. A file that is
+there and cannot be read or fails a check fails the query, and the error says to delete it and
+restart, which rebuilds it. A file of an older format is not read: its segment is scanned until
+the startup rebuild has replaced it.
 
 Where they are built:
 - At seal (streaming and `.load`), inline from the in-memory batch (`src/ingestion/flush.rs`:
@@ -578,7 +592,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
 
 - **Index caches** (`src/index_cache.rs`): byte-bounded LRUs for star-tree, inverted, bloom
   and range indexes (`--index-cache-size`, `--inverted-index-cache-size`,
-  `--bloom-filter-cache-size`). The bloom cache also holds the filters read from data files in
+  `--bloom-filter-cache-size`). The inverted entry of a segment is its block lists, not its
+  bitmaps or values; repeated reads of those come from the operating system's file cache. The bloom cache also holds the filters read from data files in
   object storage, one entry per file and column.
 - **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
   decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.

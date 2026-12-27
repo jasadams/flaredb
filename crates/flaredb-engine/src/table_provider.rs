@@ -40,6 +40,7 @@ pub struct FlareTable {
     schema: SchemaRef,
     rows: TableRows,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
+    scan_predicate: ScanPredicate,
 }
 
 /// Where a provider's rows come from.
@@ -86,9 +87,23 @@ fn resolve_plan_stores(
         .collect()
 }
 
+/// Who puts a query's filters into the Parquet scan, where they prune row
+/// groups and pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanPredicate {
+    /// `DataFusion`'s physical filter pushdown, which runs over the plan this
+    /// scan is built into. A predicate set by the scan as well would be
+    /// evaluated twice.
+    PushedByOptimizer,
+    /// The scan itself: the caller runs its plan without optimizing it.
+    SetByScan,
+}
+
 /// Query options shared by each homogeneous storage group.
 struct GroupScanOptions<'a> {
     predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    /// Whether the query filters this scan, whoever sets the predicate.
+    filtered: bool,
     projection: Option<&'a [usize]>,
     limit: Option<usize>,
     statistics: Option<(Option<usize>, bool)>,
@@ -171,6 +186,7 @@ impl FlareTable {
             schema,
             rows,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
+            scan_predicate: ScanPredicate::PushedByOptimizer,
         }
     }
 
@@ -207,6 +223,11 @@ impl FlareTable {
         policy: crate::cached_parquet_source::DecodedScanPolicy,
     ) -> Self {
         self.scan_policy = policy;
+        self
+    }
+
+    pub(crate) const fn with_scan_predicate(mut self, scan_predicate: ScanPredicate) -> Self {
+        self.scan_predicate = scan_predicate;
         self
     }
 
@@ -475,21 +496,22 @@ impl FlareTable {
 
         let t_plan = std::time::Instant::now();
 
-        // Convert logical filter expressions to a single physical predicate
-        // that the Parquet reader can use for row-group and page pruning.
-        // The predicate is cloned into each per-store group's `ParquetSource`.
-        let predicate = if filters.is_empty() {
-            None
-        } else {
-            let df_schema = self.schema.clone().to_dfschema_ref()?;
-            let physical_exprs = filters
-                .iter()
-                .map(|expr| state.create_physical_expr(expr.clone(), &df_schema))
-                .collect::<datafusion::common::Result<Vec<_>>>()?;
+        // For a plan no optimizer will run over: the filters as one physical
+        // predicate, which the Parquet reader prunes row groups and pages by.
+        // It is cloned into each per-store group's `ParquetSource`.
+        let predicate =
+            if filters.is_empty() || self.scan_predicate == ScanPredicate::PushedByOptimizer {
+                None
+            } else {
+                let df_schema = self.schema.clone().to_dfschema_ref()?;
+                let physical_exprs = filters
+                    .iter()
+                    .map(|expr| state.create_physical_expr(expr.clone(), &df_schema))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
 
-            // Conjoin all predicates with AND.
-            Some(datafusion::physical_expr::conjunction(physical_exprs))
-        };
+                // Conjoin all predicates with AND.
+                Some(datafusion::physical_expr::conjunction(physical_exprs))
+            };
 
         // Group surviving segments by their resolved ObjectStoreUrl. A table
         // mid-migration to object storage holds BOTH local segments and S3
@@ -533,6 +555,7 @@ impl FlareTable {
                     files,
                     GroupScanOptions {
                         predicate: predicate.clone(),
+                        filtered: !filters.is_empty(),
                         projection,
                         limit,
                         statistics: single_group.then_some((total_rows, filters.is_empty())),
@@ -655,7 +678,7 @@ impl FlareTable {
         // planning (the per-file loop) and every later query share.
         let footers = state.runtime_env().cache_manager.get_file_metadata_cache();
         let page_index =
-            source.filter().is_some() && state.config_options().execution.parquet.enable_page_index;
+            options.filtered && state.config_options().execution.parquet.enable_page_index;
         source = source.with_parquet_file_reader_factory(Arc::new(FooterReaderFactory::new(
             Arc::clone(&store),
             Arc::clone(&footers),
@@ -1037,7 +1060,7 @@ async fn acquire_scan_snapshot(
         let bitmap = if remote {
             None
         } else {
-            indexes.scan_index_bitmap(&initial_request)
+            indexes.scan_index_bitmap(&initial_request)?
         };
         Ok(Some((indexes, validity, bitmap, location)))
     })
@@ -1059,7 +1082,7 @@ async fn acquire_scan_snapshot(
         indexes.ensure_bloom(&footers, &request).await?;
     }
     tokio::task::spawn_blocking(move || {
-        let bitmap = indexes.scan_index_bitmap(&request);
+        let bitmap = indexes.scan_index_bitmap(&request)?;
         Ok(Some((indexes, validity, bitmap, location)))
     })
     .await
@@ -1391,6 +1414,46 @@ mod tests {
             .downcast_ref::<datafusion::arrow::array::Int64Array>()
             .expect("count column should be Int64");
         assert_eq!(count_col.value(0), 0, "empty table should have 0 rows");
+    }
+
+    /// The scan carries the filters only for a plan no optimizer runs over;
+    /// otherwise the physical pushdown adds them, and they would be there twice.
+    #[tokio::test]
+    async fn a_scan_sets_the_predicate_only_when_no_optimizer_will() {
+        let tmp = TempDir::new().expect("tmp");
+        let data_dir = tmp.path().join("data");
+        let csv = write_csv(tmp.path(), "t.csv", "city,population\nOslo,1\nRome,2\n");
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "t",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
+        )
+        .await;
+        let segment = Arc::new(crate::test_utils::sealed_parquet_segment(
+            crate::test_utils::segment_dir(&data_dir, "t", &meta),
+            Arc::clone(&schema),
+            &meta,
+        ));
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        let filters = [col("population").gt(lit(1_i64))];
+
+        for (placement, predicates) in [
+            (ScanPredicate::PushedByOptimizer, 0),
+            (ScanPredicate::SetByScan, 1),
+        ] {
+            let table = FlareTable::new(Arc::clone(&schema), vec![Arc::clone(&segment)])
+                .with_scan_predicate(placement);
+            let plan = table
+                .scan(&ctx.state(), None, &filters, None)
+                .await
+                .unwrap();
+            let plan = datafusion::physical_plan::displayable(plan.as_ref())
+                .one_line()
+                .to_string();
+            assert_eq!(plan.matches(" predicate=").count(), predicates, "{plan}");
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 ---
-source: tests/integration/common/mod.rs
+source: crates/flaredb-engine/tests/integration/common/mod.rs
 description: "SELECT COUNT(*) FROM t WHERE (i = 100 OR i = 99) AND i NOT IN (5, 6, 7, 8)"
 expression: text
 ---
@@ -8,4 +8,4 @@ ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
     CoalescePartitionsExec
       AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=i@1 IN (SET) ([100, 99]) AND i@1 IN (SET) ([100, 99]), pruning_predicate=(i_null_count@2 != row_count@3 AND i_min@0 <= 100 AND 100 <= i_max@1 OR i_null_count@2 != row_count@3 AND i_min@0 <= 99 AND 99 <= i_max@1) AND (i_null_count@2 != row_count@3 AND i_min@0 <= 100 AND 100 <= i_max@1 OR i_null_count@2 != row_count@3 AND i_min@0 <= 99 AND 99 <= i_max@1), required_guarantees=[i in (100, 99)]
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=i@1 IN (SET) ([100, 99]), pruning_predicate=i_null_count@2 != row_count@3 AND i_min@0 <= 100 AND 100 <= i_max@1 OR i_null_count@2 != row_count@3 AND i_min@0 <= 99 AND 99 <= i_max@1, required_guarantees=[i in (100, 99)]
