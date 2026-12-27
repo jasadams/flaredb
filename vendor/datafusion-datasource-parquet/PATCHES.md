@@ -53,3 +53,10 @@ So a one-sided, `<>`, `NOT` or NaN filter reads every row group and page that
 holds NaN or records no count (files from `parquet` before 60 or from
 `pyarrow`). FlareDB's own whole-file check (`src/segment_index.rs`) applies the
 same rule to a column's conditions.
+
+## A marker the engine refers to (FLA-275)
+
+`src/mod.rs` adds `pub const FLAREDB_PATCHED`. `[patch]` entries apply only from the
+top workspace, so a program that embeds the engine without this one would get the
+published crate, and wrong results with no error. `flaredb-engine` names the
+constant, so that build fails instead. Drop it together with the patch.

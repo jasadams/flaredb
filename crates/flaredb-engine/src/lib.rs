@@ -74,6 +74,12 @@ mod table_snapshot;
 pub mod udaf;
 pub mod upsert;
 
+// Fails the build when a workspace lacks FlareDB's [patch] entries (README.md).
+const _: ((), ()) = (
+    datafusion_datasource_parquet::FLAREDB_PATCHED,
+    datafusion_physical_plan::FLAREDB_PATCHED,
+);
+
 pub fn default_session_config() -> datafusion::prelude::SessionConfig {
     datafusion::prelude::SessionConfig::new()
         .set_bool("datafusion.execution.parquet.pushdown_filters", true)

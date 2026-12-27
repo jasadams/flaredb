@@ -11,6 +11,10 @@
 #![cfg_attr(not(test), deny(clippy::clone_on_ref_ptr))]
 #![cfg_attr(test, allow(clippy::needless_pass_by_value))]
 
+/// FlareDB: exists only in this patched copy, so that the engine does not
+/// compile against the published crate. See PATCHES.md.
+pub const FLAREDB_PATCHED: () = ();
+
 pub mod access_plan;
 mod bloom_filter;
 mod decoder_projection;
