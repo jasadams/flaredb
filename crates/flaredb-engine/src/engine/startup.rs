@@ -16,7 +16,7 @@ use crate::health::TaskHealthRegistry;
 /// A table whose PK index must be rebuilt on restart (has an `ingestion_config`
 /// AND an upsert config) is gated `Recovering`; every other table is seeded
 /// `Ready` so it serves immediately.
-pub fn seed_recovery_registry(
+pub(crate) fn seed_recovery_registry(
     registry: &crate::health::RecoveryRegistry,
     catalog: &Arc<RwLock<Catalog>>,
 ) -> Result<()> {
@@ -49,7 +49,7 @@ pub fn seed_recovery_registry(
 
 /// Mark every table currently in the catalog `Ready` (used by the REPL branch,
 /// which is never gated).
-pub fn mark_all_ready(
+pub(crate) fn mark_all_ready(
     notices: &Notices,
     registry: &crate::health::RecoveryRegistry,
     catalog: &Arc<RwLock<Catalog>>,
@@ -132,7 +132,7 @@ pub fn seed_unstarted_tables(
 /// Run startup recovery in the background, flipping each table to `Ready` as its
 /// ingestion pipeline resumes (`Failed` on a per-table error). A single table's
 /// failure never aborts the others or process startup (FLA-121).
-pub fn run_background_recovery(
+pub(crate) fn run_background_recovery(
     ctx: &SessionContext,
     data_dir: &std::path::Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -155,7 +155,7 @@ pub fn run_background_recovery(
 
 /// Orderly shutdown of ingestion tasks and background workers owned by
 /// `state`.
-pub async fn shutdown_state(state: &mut EngineState) {
+pub(crate) async fn shutdown_state(state: &mut EngineState) {
     for ingestion in state.active_ingestions.values() {
         ingestion.source.request_shutdown();
     }

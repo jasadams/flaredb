@@ -550,11 +550,6 @@ impl SegmentIndexes {
             .is_some_and(|path| path.is_file())
     }
 
-    /// The resolved star-tree sidecar path of the recorded generation.
-    pub fn star_tree_path(&self) -> Result<Option<PathBuf>> {
-        self.resolve_local(IndexKind::StarTree, None)
-    }
-
     /// Return the inverted index for this segment, loading it through the
     /// shared cache on first access.
     ///

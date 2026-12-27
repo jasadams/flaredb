@@ -33,7 +33,7 @@ pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
 
 /// Everything needed to add a partition to a running table.
 #[derive(Debug)]
-pub struct TableSource {
+pub(crate) struct TableSource {
     pub notices: crate::engine::notice::Notices,
     pub config: IngestionConfig,
     pub schema: SchemaRef,
@@ -42,7 +42,7 @@ pub struct TableSource {
     pub catalog: Arc<RwLock<Catalog>>,
     pub data_dir: PathBuf,
     pub provider: Arc<LiveTable>,
-    pub upsert_manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
+    pub(crate) upsert_manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
     pub health_registry: HealthRegistry,
     pub bitmap_registry: crate::bitmap_registry::BitmapRegistry,
     pub iceberg_sink: Arc<IcebergSink>,
@@ -82,7 +82,7 @@ impl std::fmt::Debug for LiveSource {
 
 impl LiveSource {
     #[must_use]
-    pub fn new(spec: TableSource, reservation: IngestMemoryReservation) -> Arc<Self> {
+    pub(crate) fn new(spec: TableSource, reservation: IngestMemoryReservation) -> Arc<Self> {
         Arc::new(Self {
             spec,
             reservation: Arc::new(Mutex::new(Some(reservation))),

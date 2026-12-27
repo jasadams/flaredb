@@ -39,7 +39,7 @@ pub const DEFAULT_INGESTION_METADATA_REFRESH_SECS: u64 = 10;
 pub struct ActiveIngestion {
     pub source: Arc<crate::ingestion::source::LiveSource>,
     /// The metadata watcher; ended by [`ActiveIngestion::stop`].
-    pub watcher: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) watcher: Option<tokio::task::JoinHandle<()>>,
     pub mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     pub topic: String,
 }
@@ -200,14 +200,14 @@ pub struct EngineState {
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     /// How often each ingestion source asks the brokers whether its topic or
     /// partition count changed.
-    pub source_refresh_interval: std::time::Duration,
+    pub(crate) source_refresh_interval: std::time::Duration,
     /// How long one topic metadata request may take before it fails.
-    pub source_metadata_timeout: std::time::Duration,
+    pub(crate) source_metadata_timeout: std::time::Duration,
     /// Node default per-partition Kafka read-ahead for tables without their own
     /// setting, from `--kafka-read-ahead`.
     pub kafka_read_ahead_bytes: usize,
     pub indexer: BackgroundIndexer,
-    pub mutable_segments_registry: crate::query_exec::MutableSegmentsRegistry,
+    pub(crate) mutable_segments_registry: crate::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
     /// Per-table recovery status. A server replaces it with the registry its
     /// query path reads; an `Unavailable` table starts no ingestion.
@@ -232,7 +232,7 @@ pub struct EngineState {
     /// background tasks so file replacements and deletions can invalidate
     /// stale entries.
     /// Shared storage cache, invalidated by DROP.
-    pub decoded_column_cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
+    pub(crate) decoded_column_cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
     /// Process-wide star-tree LRU cache, shared with live tables so all four
     /// index caches are threaded from the single construction point in
     /// `main.rs` (FLA-113).
@@ -347,7 +347,7 @@ impl EngineState {
 /// Spawn a monitoring task that awaits a background task's `JoinHandle` and
 /// updates the [`TaskHealthRegistry`] when the task completes (normally, via
 /// panic, or via cancellation).
-pub fn spawn_task_monitor(
+pub(crate) fn spawn_task_monitor(
     name: &str,
     handle: tokio::task::JoinHandle<()>,
     registry: &TaskHealthRegistry,
@@ -419,7 +419,9 @@ pub async fn rebuild_table_from_iceberg(
 }
 
 /// The process state a rebuild from Iceberg fills or invalidates.
-pub fn recovery_targets(state: &EngineState) -> crate::committed_recovery::RecoveryTargets<'_> {
+pub(crate) fn recovery_targets(
+    state: &EngineState,
+) -> crate::committed_recovery::RecoveryTargets<'_> {
     crate::committed_recovery::RecoveryTargets {
         sink: &state.iceberg_sink,
         bitmap_registry: &state.bitmap_registry,

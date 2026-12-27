@@ -130,7 +130,7 @@ pub async fn start_ingestion(
 /// settings (it was stopped, or its start failed) resumes from them: only what
 /// the command line names (topic, brokers, read-ahead) changes. A table without
 /// settings starts from the defaults.
-pub fn resume_config(
+pub(crate) fn resume_config(
     stored: Option<&IngestionConfig>,
     table_name: &str,
     topic: &str,
@@ -165,7 +165,7 @@ pub fn resume_config(
 
 /// Capture only the table being started. Registry values are cloned handles, so
 /// refusal restores the exact previously published provider/validity identities.
-pub fn capture_table_registrations(
+pub(crate) fn capture_table_registrations(
     ctx: &SessionContext,
     state: &EngineState,
     table: &str,
@@ -211,7 +211,7 @@ pub fn capture_table_registrations(
     })
 }
 
-pub fn capture_health(
+pub(crate) fn capture_health(
     registry: &crate::health::HealthRegistry,
     table: &str,
 ) -> Result<impl FnOnce() -> Result<()> + use<>> {
@@ -235,7 +235,7 @@ pub fn capture_health(
     })
 }
 
-pub fn capture_entry<T: Clone>(
+pub(crate) fn capture_entry<T: Clone>(
     registry: &Arc<RwLock<std::collections::HashMap<String, T>>>,
     table: &str,
 ) -> Result<impl FnOnce() -> Result<()> + use<T>> {
@@ -353,7 +353,7 @@ pub async fn handle_stop(
 /// Tell an upsert table's key index that its unsealed mutable segments are gone:
 /// their buffers are released and the keys whose latest row was in them are
 /// removed (one scan of the keyspace).
-pub fn forget_discarded(
+pub(crate) fn forget_discarded(
     table_name: &str,
     state: &EngineState,
     discarded: &[Arc<MutableSegment>],
@@ -375,7 +375,7 @@ pub fn forget_discarded(
 /// from Iceberg, because those rows had superseded committed ones. The caller
 /// releases the reservation after this, so unsealed memory is accounted until it
 /// is actually gone.
-pub async fn clear_stopped_table(
+pub(crate) async fn clear_stopped_table(
     table_name: &str,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -400,7 +400,7 @@ pub async fn clear_stopped_table(
     }
 }
 
-pub fn stopped_provider(table_name: &str, state: &EngineState) -> Result<Arc<LiveTable>> {
+pub(crate) fn stopped_provider(table_name: &str, state: &EngineState) -> Result<Arc<LiveTable>> {
     crate::ingestion::live_table::get_live_table(&state.table_provider_registry, table_name)
         .context("published ingestion provider missing while finishing a failed stop")
 }
@@ -408,7 +408,7 @@ pub fn stopped_provider(table_name: &str, state: &EngineState) -> Result<Arc<Liv
 /// Rebuild an upsert table from Iceberg after a failed stop. A rebuild that
 /// fails leaves the table `Unavailable` and pending, so that `.stop` or
 /// `.ingest` retries it once the cause is gone.
-pub async fn recover_stopped_table(
+pub(crate) async fn recover_stopped_table(
     table_name: &str,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -477,7 +477,7 @@ pub async fn handle_flush(
     Ok(())
 }
 
-pub const DEFAULT_BROKERS: &str = "localhost:9092";
+pub(crate) const DEFAULT_BROKERS: &str = "localhost:9092";
 
 /// What `--read-ahead` asked for on `.ingest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

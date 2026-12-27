@@ -284,7 +284,7 @@ pub async fn recover_committed_tables(
 /// lifts. A per-table failure marks it [`RecoveryStatus::Failed`] and logs, but
 /// never aborts the remaining tables or process startup. Tables without an
 /// ingestion config are left as the registry seeded them (Ready).
-pub fn recover_ingestions_tracked(
+pub(crate) fn recover_ingestions_tracked(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -357,7 +357,7 @@ pub fn recover_ingestions_tracked(
 ///
 /// # Errors
 /// A health registry lock is poisoned.
-pub fn record_unavailable_table(
+pub(crate) fn record_unavailable_table(
     state: &EngineState,
     table_name: &str,
     error: &anyhow::Error,
@@ -371,7 +371,7 @@ pub fn record_unavailable_table(
 ///
 /// # Errors
 /// The health registry lock is poisoned.
-pub fn record_ingestion_start_failure(
+pub(crate) fn record_ingestion_start_failure(
     state: &EngineState,
     table_name: &str,
     error: &anyhow::Error,
@@ -392,7 +392,7 @@ pub fn record_ingestion_start_failure(
     }
 }
 
-pub fn record_ingestion_failure(
+pub(crate) fn record_ingestion_failure(
     registry: &crate::health::HealthRegistry,
     table_name: &str,
     error: &anyhow::Error,
@@ -417,7 +417,7 @@ pub fn record_ingestion_failure(
 /// Recover ingestions for callers that have no listener to gate (the REPL),
 /// against the recovery registry the state carries so an `Unavailable` table is
 /// still skipped.
-pub fn recover_ingestions(
+pub(crate) fn recover_ingestions(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,

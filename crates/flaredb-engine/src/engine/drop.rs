@@ -281,7 +281,7 @@ async fn restart_refused_drop(
 
 /// Stop a failed restart's new source completely (its tasks are aborted and
 /// awaited) and remove its session, provider and mutable-segment registrations.
-pub async fn undo_started_source(
+pub(crate) async fn undo_started_source(
     ctx: &SessionContext,
     table_name: &str,
     state: &mut EngineState,
@@ -317,7 +317,7 @@ pub async fn undo_started_source(
 
 /// Whether every partition the broker reports for the table is registered on its
 /// restarted source. A missing topic has nothing to register.
-pub fn all_partitions_registered(
+pub(crate) fn all_partitions_registered(
     state: &EngineState,
     table_name: &str,
     config: &crate::ingestion::config::IngestionConfig,
@@ -342,7 +342,7 @@ pub fn all_partitions_registered(
 
 /// Re-register the captured provider and mutable-segment list in the session and
 /// the registries, so they agree with what queries and the planner see.
-pub fn restore_captured_provider(
+pub(crate) fn restore_captured_provider(
     ctx: &SessionContext,
     table_name: &str,
     session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
@@ -379,7 +379,7 @@ pub fn restore_captured_provider(
 /// and awaited with no deadline; a task that ended with an error has still
 /// ended, which is all the DROP needs. The Iceberg ingestion configuration is
 /// not rewritten: the table is about to be dropped.
-pub async fn stop_ingestion_for_drop(table_name: &str, state: &mut EngineState) {
+pub(crate) async fn stop_ingestion_for_drop(table_name: &str, state: &mut EngineState) {
     let Some(mut active) = state.active_ingestions.remove(table_name) else {
         return;
     };
@@ -397,7 +397,7 @@ pub async fn stop_ingestion_for_drop(table_name: &str, state: &mut EngineState) 
 
 /// Point the captured provider at the rebuilt catalog: its mutable rows belong
 /// to the aborted tasks and its sealed segments may predate an in-flight seal.
-pub fn refresh_captured_provider(
+pub(crate) fn refresh_captured_provider(
     provider: Option<&Arc<crate::ingestion::live_table::LiveTable>>,
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
@@ -448,7 +448,7 @@ pub async fn handle_drop(
 /// Drop the name's disposable state: decoded-cache entries for its data files
 /// and its recovery mark. The name may be created again, and nothing recorded
 /// about the dropped table applies to the new one.
-pub fn cleanup_dropped_table(
+pub(crate) fn cleanup_dropped_table(
     cache: Option<&crate::column_cache::DecodedColumnCache>,
     recovery: &crate::health::RecoveryRegistry,
     table_name: &str,

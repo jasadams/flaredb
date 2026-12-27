@@ -30,7 +30,7 @@ pub async fn apply_table_config(
     apply_parsed_table_config(ctx, &config, data_dir, catalog, state).await
 }
 
-pub async fn apply_parsed_table_config(
+pub(crate) async fn apply_parsed_table_config(
     ctx: &SessionContext,
     config: &TableConfig,
     data_dir: &Path,

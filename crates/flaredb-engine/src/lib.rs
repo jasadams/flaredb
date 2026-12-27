@@ -3,8 +3,23 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+//! FlareDB's storage and queries as a library (FLA-275).
+//!
+//! # Supported interface
+//!
+//! [`engine::Engine`] is what a program embedding FlareDB uses, together with
+//! what its methods take and return: [`engine::EngineOptions`] and the types in
+//! it, [`engine::notice`], `catalog`, `table_settings`, `table_config`,
+//! `star_tree`'s config types, `ingestion`'s config types, `file_load`'s
+//! progress, `indexer`'s status, the `health` registries, `query_path` and
+//! `DataFusion`'s `SessionContext`.
+//!
+//! Every other public item, [`engine::EngineState`] and
+//! [`Engine::parts`](engine::Engine::parts) included, is open only for this
+//! repository's server and tests, and may change at any time.
+
 pub mod bitmap_registry;
-pub mod blocking;
+mod blocking;
 pub mod bloom_filter;
 pub mod bounded_query;
 pub mod cache_memory_pool;
@@ -25,8 +40,8 @@ pub mod iceberg_sink;
 pub mod iceberg_startree;
 pub mod index_cache;
 pub mod index_catalog;
-pub mod index_filter;
-pub mod index_staging;
+mod index_filter;
+mod index_staging;
 pub mod index_state;
 pub mod indexer;
 pub mod ingestion;
@@ -41,21 +56,21 @@ pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;
 pub mod query_tmp;
-pub mod range_bitmap;
+mod range_bitmap;
 pub mod scan_bloom_policy;
 pub mod schema_provider;
 pub mod segment;
 pub(crate) mod segment_index;
-pub mod segment_indexes;
+mod segment_indexes;
 pub mod segment_query;
 pub mod session;
 pub mod star_tree;
 pub mod storage_drop;
-pub mod system_memory;
+mod system_memory;
 pub mod table_config;
 pub mod table_provider;
 pub mod table_settings;
-pub mod table_snapshot;
+mod table_snapshot;
 pub mod udaf;
 pub mod upsert;
 
