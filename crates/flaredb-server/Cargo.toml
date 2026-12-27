@@ -1,0 +1,64 @@
+[package]
+name = "flaredb-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# One integration-test binary: every file under tests/integration/ is a module.
+autotests = false
+
+[[bin]]
+name = "rust-olap"
+path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+flaredb-engine = { workspace = true }
+anyhow = { workspace = true }
+arrow-flight = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+datafusion = { workspace = true }
+futures = { workspace = true }
+glob = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+object_store = { workspace = true }
+prost = { workspace = true }
+rustyline = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ulid = { workspace = true }
+uuid = { workspace = true }
+iceberg = { workspace = true }
+
+# FLA-262: jemalloc, the second approved FFI dependency, on Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true }
+
+[dev-dependencies]
+iceberg-catalog-rest = { workspace = true }
+expectrl = { workspace = true }
+insta = { workspace = true }
+parquet = { workspace = true }
+rdkafka = { workspace = true }
+reqwest = { workspace = true }
+roaring = { workspace = true }
+tempfile = { workspace = true }
+testcontainers = { workspace = true }
+tower = { workspace = true }
+
+[lints]
+workspace = true

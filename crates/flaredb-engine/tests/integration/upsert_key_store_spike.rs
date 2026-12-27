@@ -771,7 +771,7 @@ fn report_environment(base: &Path, arm: &str, sizes: &[usize]) {
 
 /// Resolved version of `name` from this package's `Cargo.lock`.
 fn lockfile_package_version(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
     let lock = std::fs::read_to_string(&path).expect("read Cargo.lock");
     let version = lock
         .split("[[package]]")
@@ -817,7 +817,7 @@ fn rustc_version() -> String {
 
 fn spike_base() -> PathBuf {
     std::env::var("FLA250_BASE").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fla250-spike"),
+        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fla250-spike"),
         PathBuf::from,
     )
 }

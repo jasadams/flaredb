@@ -314,7 +314,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path();
 
-        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
         let (schema, metadata) = crate::test_utils::seal_csv_segment(

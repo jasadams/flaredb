@@ -4,11 +4,6 @@
 
 mod common;
 
-#[path = "../../src/flight_sql.rs"]
-mod flight_sql;
-#[path = "../../src/http_api.rs"]
-mod http_api;
-
 mod admitted_filter_pushdown_e2e;
 mod column_cache_memory_pressure;
 mod concurrent_ingest_query_e2e;
@@ -44,11 +39,8 @@ mod index_count_startree_gate;
 mod index_lifecycle_e2e;
 mod information_schema_e2e;
 mod ingest_crash_restart_e2e;
-mod ingestion_env_e2e;
 mod initial_bitmap_publication;
 mod inlist_null_e2e;
-#[cfg(target_os = "linux")]
-mod jemalloc_e2e;
 mod join_cancel_e2e;
 mod kafka_ingest_e2e;
 mod load_file_e2e;
@@ -62,12 +54,9 @@ mod plan_baseline;
 mod prune_probe_cache;
 mod prune_probe_startree_gate;
 mod query_path_e2e;
-mod query_timeout_e2e;
 mod s3_inmemory_e2e;
-mod s3_upsert_concurrent_e2e;
 mod segment_pruning_e2e;
 mod selective_scan_cache_e2e;
-mod server_process_e2e;
 mod shared_scan_provider_e2e;
 mod star_tree_e2e;
 mod star_tree_partial_state_spike;

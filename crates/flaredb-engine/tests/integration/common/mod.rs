@@ -43,6 +43,7 @@
 
 #![allow(dead_code, reason = "not every module uses every fixture")]
 
+pub mod fla264;
 pub mod iceberg_rest_stack;
 pub mod pyiceberg_interop;
 pub mod redpanda;
