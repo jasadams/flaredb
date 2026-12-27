@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use testcontainers::core::{ContainerPort, WaitFor};
@@ -130,6 +130,20 @@ impl Broker {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Give `topic` more partitions, `total` in all.
+    pub async fn add_partitions(&self, topic: &str, total: usize) {
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("admin client");
+        admin
+            .create_partitions(&[NewPartitions::new(topic, total)], &AdminOptions::new())
+            .await
+            .expect("add partitions")[0]
+            .as_ref()
+            .expect("add partitions");
     }
 
     /// A producer for this broker.

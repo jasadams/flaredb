@@ -248,6 +248,35 @@ async fn a_dropped_close_leaves_another_close_refusing_writes() {
     database.engine.shutdown().await;
 }
 
+/// A save that panics fails the writer also when its caller has stopped
+/// waiting: how far it got is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panic_in_a_save_nobody_is_waiting_for_fails_the_writer() {
+    let mut database = Database::new().await;
+    database.create("panicked", false).await;
+    let writer = database.writer("panicked", SegmentLimits::default()).await;
+    let partition = partitions(&writer, 1).remove(0);
+    partition.write(&batch(&[("a", 1)]), 0).await.unwrap();
+
+    let (reached, committing) = tokio::sync::oneshot::channel();
+    let (given_up, gone) = std::sync::mpsc::channel();
+    database.commits.before_next_update(move || {
+        reached.send(()).unwrap();
+        gone.recv().unwrap();
+        panic!("injected into a save");
+    });
+    tokio::select! {
+        result = writer.flush() => panic!("the commit is held: {result:?}"),
+        reached = committing => reached.unwrap(),
+    }
+    given_up.send(()).unwrap();
+
+    let after = partition.write(&batch(&[("b", 1)]), 1).await;
+    assert!(matches!(after, Err(WriteError::Failed(_))), "{after:?}");
+    assert_eq!(partition.saved_offset(), None);
+    database.engine.shutdown().await;
+}
+
 /// A save whose caller stopped waiting is still running: stopping or dropping
 /// its table waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

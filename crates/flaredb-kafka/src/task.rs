@@ -1198,6 +1198,9 @@ impl IngestionTask {
              in the table stay. To stream the topic as it is now, drop the table and create it again."
         );
         tracing::error!(table, partition, "{error}");
+        // Ends the source's watcher too, so that partitions the topic gains are
+        // not read: the flag is the one every partition of the source shares.
+        ctx.shutdown.store(true, Ordering::Release);
         Self::update_health(ctx, |health| {
             "offset_went_back".clone_into(&mut health.status);
             health.error = Some(error);

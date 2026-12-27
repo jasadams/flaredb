@@ -1,12 +1,14 @@
 //! Saving a partition's segment: one Iceberg commit that holds its rows and the
 //! position they reach, then publication of the sealed segment.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
+use futures::FutureExt as _;
 use tokio::sync::OwnedMutexGuard;
 
 use super::{Partition, PartitionState, TableCore, WriteError};
@@ -54,15 +56,18 @@ impl TableCore {
     ) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
         let (core, saving) = (Arc::clone(self), Arc::clone(partition));
         let save = tokio::spawn(async move {
-            let saved = core.save(&saving, &mut state).await;
+            // Caught here: the caller may no longer be there to learn of it.
+            let saved = AssertUnwindSafe(core.save(&saving, &mut state))
+                .catch_unwind()
+                .await
+                // How far the save got is unknown, so nothing more is written.
+                .unwrap_or_else(|_| Err(core.fail(anyhow::anyhow!("the save panicked"))));
             drop(seal);
             saved.map(|()| state)
         });
-        match save.await {
-            Ok(saved) => saved,
-            // How far the save got is unknown, so nothing more is written.
-            Err(error) => Err(self.fail(anyhow::Error::new(error).context("the save panicked"))),
-        }
+        save.await.unwrap_or_else(|error| {
+            Err(self.fail(anyhow::Error::new(error).context("the save did not finish")))
+        })
     }
 
     /// Fail the writer, and give the error that says why.

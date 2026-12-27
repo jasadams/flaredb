@@ -1012,7 +1012,12 @@ async fn a_topic_whose_offsets_go_back_stops_the_table_with_an_error() {
         "ingestionConfig": {"topic": "moved", "brokers": broker.brokers()},
     });
     std::fs::write(configs.join("t.json"), config.to_string()).unwrap();
-    let args = ["--load-tables", configs.to_str().unwrap()];
+    let args = [
+        "--load-tables",
+        configs.to_str().unwrap(),
+        "--ingestion-metadata-refresh-secs",
+        "1",
+    ];
 
     let mut server = Server::start_repl(&dir, &args).await;
     wait_for_keys(&server, "t", &OLD).await;
@@ -1034,6 +1039,15 @@ async fn a_topic_whose_offsets_go_back_stops_the_table_with_an_error() {
         "{described}"
     );
     wait_for_keys(&server, "t", &OLD).await;
+
+    // The whole table has stopped: a partition the topic gains is not read,
+    // however many times the brokers are asked about it.
+    broker.add_partitions("moved", 2).await;
+    produce_ids(&broker, "moved", 1, &(500..505).collect::<Vec<_>>()).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    wait_for_keys(&server, "t", &OLD).await;
+    let health = server.health().await;
+    assert!(health["ingestion"]["t:p1"].is_null(), "{health}");
 
     // Streaming again from the saved position, past the end of a new topic,
     // reaches the same error.
