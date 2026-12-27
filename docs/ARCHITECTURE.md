@@ -368,7 +368,7 @@ files are removed. The segment is then published without the star-tree and retri
   `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
   already committed and returns its data file without a second commit. The seal result is
   then recorded in the in-memory catalog and the primary-key index and validity are updated
-  (`finalize_committed_segment` in `src/write/save.rs`). In an upsert table the same commit marks the rows
+  (`SealedPublication::publish`, `src/ingestion/publish.rs`). In an upsert table the same commit marks the rows
   it replaces as deleted (section 9). A commit that fails is retried and then stops the
   table's ingestion, and nothing is published; an index that cannot be built does neither
   (section 6).

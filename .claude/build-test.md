@@ -61,7 +61,11 @@ minimum `rust-version` of 1.95) with rustfmt and clippy, then runs these gates i
 cargo fmt --check
 scripts/dev-build cargo check --locked --tests
 scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
-scripts/dev-build cargo test --locked
+# fails if `rdkafka` appears in the engine's dependency tree
+cargo tree --locked -p flaredb-engine --target all -e normal,build,dev --prefix none
+# once each with http, flight and repl left out
+scripts/dev-build cargo check --locked -p flaredb-server --no-default-features --features <two of the three>
+scripts/dev-build cargo insta test --workspace --unreferenced=reject --no-quiet
 ```
 
 The CI toolchain matches the locally validated compiler. Rolling stable selected

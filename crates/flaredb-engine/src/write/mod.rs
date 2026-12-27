@@ -684,15 +684,6 @@ impl PartitionWriter {
         self.partition.stats.saved_offset()
     }
 
-    /// Whether a save of the table has failed.
-    #[must_use]
-    pub fn save_failed(&self) -> bool {
-        self.core
-            .failure
-            .lock()
-            .map_or(true, |failure| failure.is_some())
-    }
-
     /// Give up on this partition: the rows it has not saved stay unsaved, and it
     /// takes no more.
     pub fn abandon(&self) {

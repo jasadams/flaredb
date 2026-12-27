@@ -401,17 +401,6 @@ impl IngestionRuntime {
         Ok(())
     }
 
-    /// Remove one registered, not yet activated partition of a table, after
-    /// the caller could not finish setting it up.
-    ///
-    /// # Errors
-    /// The registry is poisoned.
-    pub fn unregister_pending_partition(&self, config: &IngestionConfig, partition: i32) {
-        self.remove_pending(|context| {
-            same_replay_source(&context.config, config) && context.partition == partition
-        });
-    }
-
     fn remove_pending(&self, matches: impl Fn(&LoopContext) -> bool) {
         // A panic may have poisoned the lock; the list itself is intact and
         // these contexts must still be released so their tasks can complete.
@@ -701,8 +690,8 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
 /// A streaming ingestion task for a single Kafka partition.
 ///
 /// Created via [`IngestionTask::start`], which registers this partition in the
-/// finite node pool. [`IngestionRuntime::start`] runs one round-robin dispatcher
-/// and one processing/persistence lane. The source stops cooperatively when
+/// finite node pool. [`IngestionRuntime::start_source`] runs one round-robin
+/// dispatcher and one processing lane. The source stops cooperatively when
 /// [`IngestionTask::shutdown`] is called.
 #[derive(Debug)]
 pub struct IngestionTask {
@@ -759,12 +748,16 @@ impl IngestionTask {
         })
     }
 
-    /// Signal the ingestion loop to stop, flush remaining data, and wait for
-    /// the task to complete.
+    /// Ask the ingestion loop to stop reading, without waiting.
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
     }
 
+    /// Stop reading and wait for the task to complete. Nothing is saved here:
+    /// whoever owns the writer saves it.
+    ///
+    /// # Errors
+    /// A save of the partition's rows had failed.
     pub async fn shutdown(&self) -> Result<()> {
         self.request_shutdown();
         if self.wait_until_completed().await? {
@@ -791,11 +784,6 @@ impl IngestionTask {
     /// Read-only access to ingestion statistics.
     pub fn stats(&self) -> &IngestionStats {
         &self.stats
-    }
-
-    /// Whether the shutdown flag has been set.
-    pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Relaxed)
     }
 
     /// Update the health registry entry for this table.
