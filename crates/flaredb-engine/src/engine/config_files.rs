@@ -12,6 +12,7 @@ use crate::table_settings::TableSettings;
 use crate::upsert::PkIndexRegistry;
 
 use super::EngineState;
+use super::notice::Notices;
 use crate::engine::recovery::start_ingestion_pipeline;
 use crate::engine::tables::create_table_with_key_index;
 
@@ -41,6 +42,7 @@ pub async fn apply_parsed_table_config(
         catalog,
         &state.iceberg_sink,
         &state.pk_index_registry,
+        &state.notices,
     )
     .await?;
     if let Some(ic) = ingestion_config(config)? {
@@ -100,11 +102,12 @@ async fn register_table_config(
     catalog: &RwLock<Catalog>,
     sink: &IcebergSink,
     pk_index: &PkIndexRegistry,
+    notices: &Notices,
 ) -> Result<()> {
     // Validate before creating any part of this table.
     let settings = settings_from_file(config)?;
     let table_name = &config.table_name;
-    println!("Creating table '{table_name}'");
+    notices.info(format_args!("Creating table '{table_name}'"));
 
     if config.schema.is_empty() {
         bail!("table config must have at least one schema field");
@@ -117,30 +120,36 @@ async fn register_table_config(
     let schema = datafusion::arrow::datatypes::Schema::new(fields);
 
     if let Some(transforms) = &settings.transforms {
-        println!("  Transforms: {} derived columns", transforms.len());
+        notices.info(format_args!(
+            "  Transforms: {} derived columns",
+            transforms.len()
+        ));
     }
     if let Some(cols) = &settings.inverted_columns {
-        println!("  Inverted indexes: {}", cols.join(", "));
+        notices.info(format_args!("  Inverted indexes: {}", cols.join(", ")));
     }
     if let Some(cols) = &settings.range_columns {
-        println!("  Range indexes: {}", cols.join(", "));
+        notices.info(format_args!("  Range indexes: {}", cols.join(", ")));
     }
     if let Some(configs) = &settings.bloom_columns {
         let names: Vec<&str> = configs.iter().map(|c| c.column.as_str()).collect();
-        println!("  Bloom filters: {}", names.join(", "));
+        notices.info(format_args!("  Bloom filters: {}", names.join(", ")));
     }
     if settings.star_tree.is_some() {
-        println!("  Star-tree index: configured");
+        notices.info(format_args!("  Star-tree index: configured"));
     }
     if let Some(col) = &settings.sorted_column {
-        println!("  Sorted column: {col}");
+        notices.info(format_args!("  Sorted column: {col}"));
     }
     if let Some(uc) = &settings.upsert {
-        println!("  Upsert: PK({})", uc.primary_key_columns.join(", "));
+        notices.info(format_args!(
+            "  Upsert: PK({})",
+            uc.primary_key_columns.join(", ")
+        ));
     }
 
     create_table_with_key_index(catalog, sink, pk_index, table_name, &schema, settings).await?;
-    println!("Table '{table_name}' registered.");
+    notices.info(format_args!("Table '{table_name}' registered."));
     Ok(())
 }
 
@@ -156,6 +165,7 @@ pub async fn load_table_configs(
     sink: &IcebergSink,
     pk_index: &PkIndexRegistry,
     unreadable: &std::collections::HashSet<String>,
+    notices: &Notices,
 ) -> Result<()> {
     let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
         .with_context(|| {
@@ -174,7 +184,7 @@ pub async fn load_table_configs(
                 }
             }
             Err(e) => {
-                eprintln!("Warning: failed to read directory entry: {e}");
+                notices.warn(format_args!("Warning: failed to read directory entry: {e}"));
                 None
             }
         })
@@ -182,7 +192,10 @@ pub async fn load_table_configs(
     configs.sort();
 
     if configs.is_empty() {
-        println!("No table configs found in {}", tables_dir.display());
+        notices.info(format_args!(
+            "No table configs found in {}",
+            tables_dir.display()
+        ));
         return Ok(());
     }
 
@@ -197,6 +210,7 @@ pub async fn load_table_configs(
             sink,
             pk_index,
             unreadable,
+            notices,
         )
         .await
         {
@@ -209,7 +223,9 @@ pub async fn load_table_configs(
         }
     }
 
-    println!("Table configs: {loaded} loaded, {skipped} already existed");
+    notices.info(format_args!(
+        "Table configs: {loaded} loaded, {skipped} already existed"
+    ));
     if !failures.is_empty() {
         bail!("table config files not loaded: {}", failures.join("; "));
     }
@@ -230,6 +246,7 @@ async fn load_table_config_file(
     sink: &IcebergSink,
     pk_index: &PkIndexRegistry,
     unreadable: &std::collections::HashSet<String>,
+    notices: &Notices,
 ) -> Result<FileOutcome> {
     let contents = std::fs::read_to_string(config_path).context("failed to read")?;
     let mut config: TableConfig = serde_json::from_str(&contents).context("failed to parse")?;
@@ -243,11 +260,11 @@ async fn load_table_config_file(
     let table_name = &config.table_name;
 
     if unreadable.contains(table_name) {
-        eprintln!(
+        notices.warn(format_args!(
             "Table '{table_name}' is in Iceberg but its definition cannot be read, \
              so its config file {} is skipped",
             config_path.display()
-        );
+        ));
         return Ok(FileOutcome::Skipped);
     }
 
@@ -259,20 +276,24 @@ async fn load_table_config_file(
     };
 
     if exists {
-        let updated = sync_index_config_from_file(catalog, &config, sink)
+        let updated = sync_index_config_from_file(catalog, &config, sink, notices)
             .await
             .with_context(|| {
                 format!("failed to sync index config for existing table '{table_name}'")
             })?;
         if updated {
-            println!("Table '{table_name}' already exists, index config updated");
+            notices.info(format_args!(
+                "Table '{table_name}' already exists, index config updated"
+            ));
         } else {
-            println!("Table '{table_name}' already exists, config unchanged");
+            notices.info(format_args!(
+                "Table '{table_name}' already exists, config unchanged"
+            ));
         }
         return Ok(FileOutcome::Skipped);
     }
 
-    register_table_config(&config, catalog, sink, pk_index)
+    register_table_config(&config, catalog, sink, pk_index, notices)
         .await
         .with_context(|| format!("failed to create table '{table_name}'"))?;
     Ok(FileOutcome::Created)
@@ -284,6 +305,7 @@ pub async fn sync_index_config_from_file(
     catalog: &RwLock<Catalog>,
     config: &TableConfig,
     sink: &IcebergSink,
+    notices: &Notices,
 ) -> Result<bool> {
     let table_name = &config.table_name;
     let Some(ref ic) = config.index_config else {
@@ -301,7 +323,10 @@ pub async fn sync_index_config_from_file(
         .clone();
 
     let describe = |label: &str, set: bool| {
-        println!("  {} {label}", if set { "Updating" } else { "Clearing" });
+        notices.info(format_args!(
+            "  {} {label}",
+            if set { "Updating" } else { "Clearing" }
+        ));
     };
     let inverted_changed = desired_inverted != current.inverted_columns;
     if inverted_changed {
@@ -366,9 +391,15 @@ mod tests {
             "indexConfig": {"rangeIndexColumns": ["id"]},
         }))
         .unwrap();
-        register_table_config(&config, &catalog, &sink, &test_pk_index())
-            .await
-            .unwrap();
+        register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap();
         let (_, declared) = sink.table_definition("ranged").await.unwrap();
         assert_eq!(
             declared.range_columns,
@@ -388,9 +419,15 @@ mod tests {
             "indexConfig": {"rangeIndexColumns": ["label"]},
         }))
         .unwrap();
-        let error = register_table_config(&config, &catalog, &sink, &test_pk_index())
-            .await
-            .unwrap_err();
+        let error = register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{error:#}").contains("must be Int64"), "{error:#}");
         assert!(sink.list_owned_tables().await.unwrap().is_empty());
     }
@@ -405,9 +442,15 @@ mod tests {
             ("profiles", Some("test-profiles")),
             ("sessions", Some("test-sessions")),
         ] {
-            register_table_config(&config(table, group), &catalog, &sink, &test_pk_index())
-                .await
-                .unwrap();
+            register_table_config(
+                &config(table, group),
+                &catalog,
+                &sink,
+                &test_pk_index(),
+                &Notices::default(),
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(sink.list_owned_tables().await.unwrap().len(), 3);
         for (table, group) in [
@@ -430,9 +473,15 @@ mod tests {
         let mut config = config("invalid", Some("valid-group"));
         config.ingestion_config.as_mut().unwrap().topic.clear();
         assert!(
-            register_table_config(&config, &catalog, &sink, &test_pk_index())
-                .await
-                .is_err()
+            register_table_config(
+                &config,
+                &catalog,
+                &sink,
+                &test_pk_index(),
+                &Notices::default()
+            )
+            .await
+            .is_err()
         );
         assert!(catalog.read().unwrap().get_table("invalid").is_none());
         assert!(sink.list_owned_tables().await.unwrap().is_empty());
@@ -485,9 +534,15 @@ mod tests {
         let sink = sink(dir.path()).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let config = cities_config();
-        register_table_config(&config, &catalog, &sink, &test_pk_index())
-            .await
-            .unwrap();
+        register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap();
         let schema = datafusion::arrow::datatypes::Schema::new(vec![
             datafusion::arrow::datatypes::Field::new(
                 "city",
@@ -541,9 +596,15 @@ mod tests {
 
         // The catalog lacks the table, as if it had never been loaded.
         let empty = Arc::new(RwLock::new(Catalog::new(dir.path())));
-        let error = register_table_config(&config, &empty, &sink, &test_pk_index())
-            .await
-            .unwrap_err();
+        let error = register_table_config(
+            &config,
+            &empty,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("already exists in Iceberg"),
             "{error:#}"
@@ -698,6 +759,7 @@ mod tests {
             &sink,
             &test_pk_index(),
             &unreadable,
+            &Notices::default(),
         )
         .await
         .unwrap();
@@ -741,6 +803,7 @@ mod tests {
             &sink,
             &test_pk_index(),
             &std::collections::HashSet::new(),
+            &Notices::default(),
         )
         .await
         .unwrap_err();

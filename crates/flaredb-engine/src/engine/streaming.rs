@@ -95,7 +95,9 @@ pub async fn start_ingestion(
         .get(table_name)
         .map_or(0, ActiveIngestion::partition_count);
     if partition_count > 0 {
-        println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
+        state.notices.info(format_args!(
+            "Ingestion started: {topic} ({partition_count} partitions) -> {table_name}"
+        ));
     } else {
         // Registered, but nothing is consuming yet: say why.
         let reason = state
@@ -116,7 +118,9 @@ pub async fn start_ingestion(
                     )
                 },
             );
-        println!("Ingestion registered: {topic} -> {table_name}; not consuming yet ({reason})");
+        state.notices.info(format_args!(
+            "Ingestion registered: {topic} -> {table_name}; not consuming yet ({reason})"
+        ));
     }
 
     Ok(())
@@ -335,7 +339,9 @@ pub async fn handle_stop(
         runtime.shutdown().await?;
     }
 
-    println!("Ingestion stopped for '{table_name}'");
+    state
+        .notices
+        .info(format_args!("Ingestion stopped for '{table_name}'"));
 
     let cleanup = "the table is stopped, but its key index was not cleaned";
     list_error.map_or_else(
@@ -445,7 +451,9 @@ pub async fn recover_stopped_table(
             .write()
             .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
             .remove(table_name);
-        println!("Rebuilt '{table_name}' from Iceberg; it is available again");
+        state.notices.info(format_args!(
+            "Rebuilt '{table_name}' from Iceberg; it is available again"
+        ));
     }
     Ok(())
 }
@@ -463,7 +471,9 @@ pub async fn handle_flush(
     for task in active.source.tasks() {
         task.flush().await?;
     }
-    println!("Flushed admitted rows for '{table_name}'");
+    state
+        .notices
+        .info(format_args!("Flushed admitted rows for '{table_name}'"));
     Ok(())
 }
 

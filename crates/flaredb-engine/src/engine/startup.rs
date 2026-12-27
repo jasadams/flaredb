@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use datafusion::prelude::SessionContext;
 
 use super::EngineState;
+use super::notice::Notices;
 use super::recovery::{self, recover_indexes};
 use crate::catalog::Catalog;
 use crate::health::TaskHealthRegistry;
@@ -48,10 +49,16 @@ pub fn seed_recovery_registry(
 
 /// Mark every table currently in the catalog `Ready` (used by the REPL branch,
 /// which is never gated).
-pub fn mark_all_ready(registry: &crate::health::RecoveryRegistry, catalog: &Arc<RwLock<Catalog>>) {
+pub fn mark_all_ready(
+    notices: &Notices,
+    registry: &crate::health::RecoveryRegistry,
+    catalog: &Arc<RwLock<Catalog>>,
+) {
     let names: Vec<String> = {
         let Ok(cat) = catalog.read() else {
-            eprintln!("BUG: catalog lock poisoned while marking tables ready");
+            notices.warn(format_args!(
+                "BUG: catalog lock poisoned while marking tables ready"
+            ));
             return;
         };
         cat.list_tables().into_iter().map(str::to_owned).collect()
@@ -64,13 +71,18 @@ pub fn mark_all_ready(registry: &crate::health::RecoveryRegistry, catalog: &Arc<
             continue;
         }
         if let Err(e) = crate::health::mark(registry, &name, crate::health::RecoveryStatus::Ready) {
-            eprintln!("Warning: failed to mark '{name}' ready: {e}");
+            notices.warn(format_args!("Warning: failed to mark '{name}' ready: {e}"));
         }
     }
 }
 
-pub fn record_startup_error(registry: &TaskHealthRegistry, name: &str, error: &anyhow::Error) {
-    eprintln!("{name} error (continuing): {error:#}");
+pub fn record_startup_error(
+    notices: &Notices,
+    registry: &TaskHealthRegistry,
+    name: &str,
+    error: &anyhow::Error,
+) {
+    notices.warn(format_args!("{name} error (continuing): {error:#}"));
     match registry.write() {
         Ok(mut health) => {
             health.insert(
@@ -82,7 +94,7 @@ pub fn record_startup_error(registry: &TaskHealthRegistry, name: &str, error: &a
                 },
             );
         }
-        Err(poisoned) => eprintln!("failed to record startup error: {poisoned}"),
+        Err(poisoned) => notices.warn(format_args!("failed to record startup error: {poisoned}")),
     }
 }
 
@@ -128,14 +140,16 @@ pub fn run_background_recovery(
     recovery_registry: &crate::health::RecoveryRegistry,
 ) {
     if let Err(e) = recovery::recover_ingestions_tracked(ctx, data_dir, catalog, state) {
-        record_startup_error(&state.task_health, "ingestion-recovery", &e);
+        record_startup_error(&state.notices, &state.task_health, "ingestion-recovery", &e);
     }
     if let Err(e) = seed_unstarted_tables(recovery_registry, catalog) {
-        record_startup_error(&state.task_health, "recovery-status", &e);
+        record_startup_error(&state.notices, &state.task_health, "recovery-status", &e);
     }
 
     if let Err(e) = recover_indexes(catalog, data_dir, state) {
-        eprintln!("Index recovery error (continuing): {e:#}");
+        state
+            .notices
+            .warn(format_args!("Index recovery error (continuing): {e:#}"));
     }
 }
 
@@ -147,17 +161,23 @@ pub async fn shutdown_state(state: &mut EngineState) {
     }
     for (table_name, mut ingestion) in state.active_ingestions.drain() {
         if let Err(e) = ingestion.stop().await {
-            eprintln!("Warning: failed to flush ingestion for {table_name}: {e:#}");
+            state.notices.warn(format_args!(
+                "Warning: failed to flush ingestion for {table_name}: {e:#}"
+            ));
         }
     }
     if let Some(runtime) = &state.ingestion_runtime
         && let Err(error) = runtime.shutdown().await
     {
-        eprintln!("Warning: ingestion runtime shutdown failed: {error:#}");
+        state.notices.warn(format_args!(
+            "Warning: ingestion runtime shutdown failed: {error:#}"
+        ));
     }
     match state.mutable_segments_registry.write() {
         Ok(mut registry) => registry.clear(),
-        Err(e) => eprintln!("Warning: mutable segments registry lock poisoned on shutdown: {e}"),
+        Err(e) => state.notices.warn(format_args!(
+            "Warning: mutable segments registry lock poisoned on shutdown: {e}"
+        )),
     }
 
     state.indexer.shutdown().await;

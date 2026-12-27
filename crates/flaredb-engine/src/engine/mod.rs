@@ -4,6 +4,8 @@
 pub mod config_files;
 pub mod drop;
 pub mod indexes;
+pub mod notice;
+mod open;
 pub mod recovery;
 pub mod startup;
 pub mod streaming;
@@ -14,6 +16,11 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
+
+pub use open::{
+    Engine, EngineOptions, IcebergCatalog, MemoryBudget, default_column_cache_bytes,
+    open_iceberg_sink,
+};
 
 use crate::catalog::Catalog;
 use crate::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
@@ -182,6 +189,8 @@ pub struct StorageWiring {
 /// Mutable REPL state shared across command handlers.
 #[derive(Debug)]
 pub struct EngineState {
+    /// Where progress and warnings go.
+    pub notices: notice::Notices,
     /// The session's shared memory pool: ingestion tables reserve their
     /// worst-case memory here once, when they start.
     pub ingestion_memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
@@ -299,6 +308,7 @@ impl EngineState {
         let table_provider_registry = crate::ingestion::live_table::new_live_table_registry();
 
         Self {
+            notices: notice::Notices::default(),
             ingestion_memory_pool: None,
             ingestion_runtime: None,
             active_ingestions: HashMap::new(),

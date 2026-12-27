@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use datafusion::prelude::SessionContext;
 
+use super::notice::Notices;
 use super::{EngineState, rebuild_table_from_iceberg};
 use crate::catalog::Catalog;
 
@@ -54,6 +55,7 @@ pub async fn drop_table_command(
             mutable_segments: &state.mutable_segments_registry,
             health: &state.health_registry,
         },
+        &state.notices,
     )
     .await;
     let refusal = dropped.as_ref().err().and_then(|error| {
@@ -240,7 +242,9 @@ async fn restart_refused_drop(
                 table_name,
                 crate::health::RecoveryStatus::Ready,
             ) {
-                eprintln!("Warning: failed to mark '{table_name}' ready: {error}");
+                state.notices.warn(format_args!(
+                    "Warning: failed to mark '{table_name}' ready: {error}"
+                ));
             }
             Ok(())
         }
@@ -413,6 +417,7 @@ pub async fn handle_drop(
     sink: &Arc<crate::iceberg_sink::IcebergSink>,
     recovery: &crate::health::RecoveryRegistry,
     registries: crate::storage_drop::DropRegistries<'_>,
+    notices: &Notices,
 ) -> Result<()> {
     let dropped = crate::storage_drop::drop_table(
         Arc::clone(catalog),
@@ -425,7 +430,7 @@ pub async fn handle_drop(
     match dropped {
         Ok(locations) => {
             cleanup_dropped_table(decoded_column_cache, recovery, table_name, &locations)?;
-            println!("Dropped table '{table_name}'");
+            notices.info(format_args!("Dropped table '{table_name}'"));
             Ok(())
         }
         Err(error) => {

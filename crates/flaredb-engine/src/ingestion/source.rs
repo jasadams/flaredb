@@ -34,6 +34,7 @@ pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
 /// Everything needed to add a partition to a running table.
 #[derive(Debug)]
 pub struct TableSource {
+    pub notices: crate::engine::notice::Notices,
     pub config: IngestionConfig,
     pub schema: SchemaRef,
     pub upsert: bool,
@@ -329,12 +330,12 @@ impl LiveSource {
                 .unregister_pending_partition(&spec.config, partition);
             return Err(error);
         }
-        println!(
+        spec.notices.info(format_args!(
             "  Ingesting '{}' from {} partition {partition} offset {}",
             spec.config.table_name,
             spec.config.topic,
             segment.start_offset()
-        );
+        ));
         self.tasks
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?

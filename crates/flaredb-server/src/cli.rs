@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use flaredb_engine::engine::DEFAULT_INGESTION_METADATA_REFRESH_SECS;
+use flaredb_engine::engine::{MemoryBudget, default_column_cache_bytes};
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -273,13 +274,6 @@ fn decimal(input: &str) -> Result<u128, SizeError> {
     })
 }
 
-/// The shared memory limit and how it was chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemoryBudget {
-    pub bytes: usize,
-    pub source: &'static str,
-}
-
 /// The shared memory pool's size: `--memory-limit` (or its environment
 /// variable), otherwise 75% of the detected memory.
 pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<MemoryBudget> {
@@ -294,12 +288,7 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<MemoryBudg
             source: "--memory-limit / FLAREDB_MEMORY_LIMIT",
         });
     }
-    let detected = flaredb_engine::system_memory::detect()?;
-    // 75%, in integer math.
-    Ok(MemoryBudget {
-        bytes: detected.bytes - detected.bytes / 4,
-        source: detected.source,
-    })
+    MemoryBudget::detect()
 }
 
 /// Resolve `--kafka-read-ahead`: the node's default per-partition read-ahead,
@@ -317,7 +306,7 @@ pub fn resolve_kafka_read_ahead(
 /// size may not exceed the limit.
 pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usize> {
     if value.eq_ignore_ascii_case("auto") {
-        return Ok(memory_limit / 5);
+        return Ok(default_column_cache_bytes(memory_limit));
     }
     let bytes = parse_memory_size(value)
         .with_context(|| format!("invalid --column-cache-size value: '{value}'"))?;
@@ -325,17 +314,6 @@ pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usi
         bail!("--column-cache-size must not exceed the shared --memory-limit");
     }
     Ok(bytes)
-}
-
-/// The most the Parquet footer cache starts with.
-const MAX_FOOTER_CACHE_BYTES: usize = 512 * 1024 * 1024;
-
-/// The size of the server's `DataFusion` file metadata cache (Parquet footers
-/// and page indexes): 10% of the shared memory limit, at most 512 MiB. It is a
-/// ceiling outside the shared pool, in the headroom the limit leaves.
-#[must_use]
-pub fn footer_cache_bytes(memory_limit: usize) -> usize {
-    (memory_limit / 10).min(MAX_FOOTER_CACHE_BYTES)
 }
 
 /// Resolve `--upsert-key-memory`, the limit all upsert tables share. An
@@ -356,13 +334,6 @@ pub fn resolve_upsert_key_memory(value: Option<&str>, memory_limit: usize) -> Re
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_footer_cache_is_ten_percent_of_the_memory_limit_up_to_512_mib() {
-        const MIB: usize = 1024 * 1024;
-        assert_eq!(super::footer_cache_bytes(256 * MIB), 256 * MIB / 10);
-        assert_eq!(super::footer_cache_bytes(64 * 1024 * MIB), 512 * MIB);
-    }
-
     use super::*;
 
     #[test]

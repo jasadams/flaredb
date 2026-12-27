@@ -75,6 +75,7 @@ async fn repl_commands_write_iceberg_properties_that_a_restart_rebuilds() {
         &sink,
         &test_pk_index(),
         &std::collections::HashSet::new(),
+        &Default::default(),
     )
     .await
     .unwrap();

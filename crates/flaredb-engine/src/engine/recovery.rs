@@ -16,6 +16,7 @@ use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::upsert::manager::PartitionUpsertManager;
 
+use super::notice::Notices;
 use super::{ActiveIngestion, EngineState};
 
 pub fn recover_indexes(
@@ -73,9 +74,9 @@ pub fn recover_indexes(
         .len();
     state.indexer.submit(all_jobs);
 
-    println!(
+    state.notices.info(format_args!(
         "Index recovery: {job_count} index builds needed across {tables_needing_indexing} tables",
-    );
+    ));
 
     Ok(())
 }
@@ -110,23 +111,29 @@ pub async fn prepare_committed_state(
                 .iter()
                 .map(|failure| failure.table.clone())
                 .collect(),
+            &state.notices,
         )
         .await
     {
-        super::startup::record_startup_error(&state.task_health, "table-config-loader", &e);
+        super::startup::record_startup_error(
+            &state.notices,
+            &state.task_health,
+            "table-config-loader",
+            &e,
+        );
     }
     super::startup::seed_recovery_registry(&state.recovery, catalog)?;
     for failure in definition_failures {
-        eprintln!(
+        state.notices.warn(format_args!(
             "Failed to read the definition of '{}': {:#}",
             failure.table, failure.error
-        );
+        ));
         record_unavailable_table(state, &failure.table, &failure.error)?;
     }
     // The complete Iceberg listing that installed the catalog is the authority
     // for which local directories belong to a table that exists. A failed
     // listing already aborted startup; nothing was removed.
-    remove_local_tables_absent_from_iceberg(data_dir, catalog, &iceberg_tables)?;
+    remove_local_tables_absent_from_iceberg(data_dir, catalog, &iceberg_tables, &state.notices)?;
     recover_committed_tables(data_dir, catalog, state).await
 }
 
@@ -166,6 +173,7 @@ fn remove_local_tables_absent_from_iceberg(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     iceberg_tables: &[String],
+    notices: &Notices,
 ) -> Result<()> {
     let tables_dir = data_dir.join("tables");
     let entries = match std::fs::read_dir(&tables_dir) {
@@ -213,7 +221,9 @@ fn remove_local_tables_absent_from_iceberg(
                     path.display()
                 )
             })?;
-            eprintln!("Deleted local state of '{name}': Iceberg does not hold the table");
+            notices.warn(format_args!(
+                "Deleted local state of '{name}': Iceberg does not hold the table"
+            ));
             continue;
         };
         let recorded_uuids = local_record_uuids(&path)?;
@@ -230,9 +240,9 @@ fn remove_local_tables_absent_from_iceberg(
                     path.display()
                 )
             })?;
-            eprintln!(
+            notices.warn(format_args!(
                 "Deleted local state of '{name}': its index records name another table generation"
-            );
+            ));
         }
     }
     Ok(())
@@ -257,10 +267,10 @@ pub async fn recover_committed_tables(
     )
     .await?;
     for failure in failures {
-        eprintln!(
+        state.notices.warn(format_args!(
             "Failed to recover committed state of '{}': {:#}",
             failure.table, failure.error
-        );
+        ));
         record_unavailable_table(state, &failure.table, &failure.error)?;
     }
     Ok(())
@@ -304,7 +314,9 @@ pub fn recover_ingestions_tracked(
     }
 
     let total = tables_to_recover.len();
-    println!("Recovering {total} ingestion(s)...");
+    state
+        .notices
+        .info(format_args!("Recovering {total} ingestion(s)..."));
 
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
@@ -315,11 +327,15 @@ pub fn recover_ingestions_tracked(
                     &table_name,
                     crate::health::RecoveryStatus::Ready,
                 ) {
-                    eprintln!("Warning: failed to mark '{table_name}' ready: {e}");
+                    state.notices.warn(format_args!(
+                        "Warning: failed to mark '{table_name}' ready: {e}"
+                    ));
                 }
             }
             Err(e) => {
-                eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
+                state.notices.warn(format_args!(
+                    "Failed to recover ingestion for '{table_name}': {e:#}"
+                ));
                 record_ingestion_start_failure(state, &table_name, &e)?;
                 failures += 1;
             }
@@ -327,7 +343,9 @@ pub fn recover_ingestions_tracked(
     }
 
     if failures > 0 {
-        eprintln!("{failures} of {total} ingestion(s) failed to recover — run .status for details");
+        state.notices.warn(format_args!(
+            "{failures} of {total} ingestion(s) failed to recover — run .status for details"
+        ));
     }
 
     Ok(())
@@ -430,11 +448,11 @@ fn resume_ingestion(
         .map_err(|e| anyhow::anyhow!("mutable segments lock poisoned: {e}"))?
         .iter()
     {
-        println!(
+        state.notices.info(format_args!(
             "  Resuming ingestion for '{table_name}' from {topic} partition {} offset {}",
             source.partition(),
             source.start_offset()
-        );
+        ));
     }
 
     Ok(())
@@ -529,6 +547,7 @@ pub fn start_ingestion_pipeline(
     crate::health::clear_table_health(&state.health_registry, table_name)?;
     let source = crate::ingestion::source::LiveSource::new(
         crate::ingestion::source::TableSource {
+            notices: state.notices.clone(),
             config: config.clone(),
             schema,
             upsert: upsert_config.is_some(),
@@ -556,7 +575,9 @@ pub fn start_ingestion_pipeline(
     let table_ref = format!("public.{table_name}");
     let registered = (|| -> Result<()> {
         if let Err(e) = ctx.deregister_table(&table_ref) {
-            eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+            state.notices.warn(format_args!(
+                "Warning: failed to deregister existing table '{table_name}': {e:#}"
+            ));
         }
         ctx.register_table(
             table_ref,

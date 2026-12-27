@@ -7,28 +7,19 @@ mod repl;
 #[cfg(test)]
 mod test_support;
 
-use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use datafusion::execution::memory_pool::MemoryPool;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use flaredb_engine::catalog::Catalog;
-use flaredb_engine::engine::recovery::{self, recover_indexes, recover_ingestions};
-use flaredb_engine::engine::startup::{
-    mark_all_ready, record_startup_error, run_background_recovery, shutdown_state,
-};
-use flaredb_engine::engine::{EngineState, IndexCaches, StorageWiring, spawn_task_monitor};
-use flaredb_engine::health::{HealthRegistry, TaskHealthRegistry};
-use flaredb_engine::schema_provider::OlapSchema;
+use flaredb_engine::engine::notice::{Notice, Notices};
+use flaredb_engine::engine::{Engine, EngineOptions, IcebergCatalog};
 use tokio::net::TcpListener;
 
 use cli::{
-    Cli, footer_cache_bytes, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
+    Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
     resolve_upsert_key_memory,
 };
 use repl::repl_loop;
@@ -52,8 +43,6 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    // A bad ingestion override fails the process before any table reads it.
-    flaredb_engine::ingestion::config::validate_environment()?;
     let kafka_read_ahead_bytes = cli::resolve_kafka_read_ahead(&cli.kafka_read_ahead)?.bytes();
     let start_time = Instant::now();
 
@@ -68,239 +57,13 @@ async fn main() -> Result<()> {
         }
     };
 
-    std::fs::create_dir_all(&cli.data_dir).with_context(|| {
-        format!(
-            "failed to create data directory: {}",
-            cli.data_dir.display()
-        )
-    })?;
-
-    let data_dir = cli.data_dir.canonicalize().with_context(|| {
-        format!(
-            "failed to resolve data directory: {}",
-            cli.data_dir.display()
-        )
-    })?;
-
-    let catalog = Catalog::new(&data_dir);
-    let catalog_arc = Arc::new(RwLock::new(catalog));
-    let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
-    let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
-
-    // Recovery registry (FLA-121): the HTTP listener binds BEFORE synchronous
-    // recovery completes, so it can serve degraded during the recovery window.
-    // It is seeded once the catalog has been built from Iceberg (see
-    // `recovery::prepare_committed_state`): a table whose PK index must be rebuilt
-    // (has an ingestion config AND an upsert config) is gated `Recovering` until
-    // its pipeline resumes; every other table carries no recovery-dependent state
-    // and is seeded `Ready` so it serves immediately.
-    let recovery_registry = flaredb_engine::health::new_recovery_registry();
-
-    let inverted_cache_bytes =
-        parse_memory_size(&cli.inverted_index_cache_size).with_context(|| {
-            format!(
-                "invalid --inverted-index-cache-size value: '{}'",
-                cli.inverted_index_cache_size
-            )
-        })?;
-    let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
-        inverted_cache_bytes,
-    ));
-    tracing::info!(
-        inverted_cache_mb = inverted_cache_bytes / (1024 * 1024),
-        "Inverted index LRU cache configured"
-    );
-
-    let bloom_cache_bytes = parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
-        format!(
-            "invalid --bloom-filter-cache-size value: '{}'",
-            cli.bloom_filter_cache_size
-        )
-    })?;
-    let bloom_cache = Arc::new(flaredb_engine::index_cache::BloomFilterCache::new(
-        bloom_cache_bytes,
-    ));
-    tracing::info!(
-        bloom_cache_mb = bloom_cache_bytes / (1024 * 1024),
-        "Bloom filter LRU cache configured"
-    );
-
-    let range_cache = Arc::new(flaredb_engine::index_cache::RangeIndexCache::new(
-        256 * 1024 * 1024,
-    ));
-
-    let memory_budget = resolve_memory_limit(cli.memory_limit.as_deref())?;
-    let memory_limit_bytes = memory_budget.bytes;
-    let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?;
-    let footer_cache_bytes = footer_cache_bytes(memory_limit_bytes);
-    let memory_pool =
-        Arc::new(flaredb_engine::cache_memory_pool::SharedCacheMemoryPool::new(memory_limit_bytes));
-    let upsert_key_bytes =
-        resolve_upsert_key_memory(cli.upsert_key_memory.as_deref(), memory_limit_bytes)?;
-    // The store directory is deleted and rebuilt from Iceberg at every start.
-    let upsert_key_store = flaredb_engine::upsert::key_store::UpsertKeyStore::open(
-        &data_dir.join("upsert-keys"),
-        upsert_key_bytes,
-        &(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>),
-    )?;
-    let column_cache = flaredb_engine::column_cache::DecodedColumnCache::with_memory_pool(
-        column_cache_bytes,
-        Arc::clone(&memory_pool),
-        const { std::num::NonZeroUsize::new(16).unwrap() },
-    );
-    tracing::info!(
-        memory_limit_bytes,
-        column_cache_bytes,
-        upsert_key_bytes,
-        footer_cache_bytes,
-        memory_limit_from = memory_budget.source,
-        "Shared memory pool sized; the column cache and upsert key store are used from it, the Parquet footer cache is outside it"
-    );
-
-    let olap_schema = OlapSchema::new(
-        Arc::clone(&catalog_arc),
-        Arc::clone(&inverted_cache),
-        Arc::clone(&bloom_cache),
-        Some(Arc::clone(&range_cache)),
-    );
-
-    // Build the S3 config early so it can be shared with the indexer
-    // and the SessionContext object-store registry below.
-    let object_store_config = build_object_store_config(&cli)?;
-
-    // Make the catalog-backed scan path (used by queries the optimizer does not
-    // rewrite to SegmentQuery) S3-aware: segments carry their parquet_location
-    // and store config so remote Parquet resolves correctly. Applied here since
-    // `object_store_config` is built above.
-    let olap_schema = olap_schema
-        .with_object_store_config(object_store_config.clone())
-        .with_recovery_registry(Arc::clone(&recovery_registry));
-
-    // Every writer seals through an Iceberg sink: the file catalog by default,
-    // the REST catalog when `--iceberg-sink-uri` is set. Fail loudly if
-    // half-configured (no degraded mode).
-    let iceberg_sink = build_iceberg_sink(&cli, &data_dir, object_store_config.as_deref()).await?;
-
-    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
-        format!(
-            "invalid --index-cache-size value: '{}'",
-            cli.index_cache_size
-        )
-    })?;
-    let index_cache = Arc::new(flaredb_engine::index_cache::StarTreeIndexCache::new(
-        index_cache_bytes,
-    ));
-    tracing::info!(
-        index_cache_mb = index_cache_bytes / (1024 * 1024),
-        "Star-tree index LRU cache configured"
-    );
-
-    let mut repl_state = EngineState::new(
-        &catalog_arc,
-        &data_dir,
-        Arc::clone(&health_registry),
-        Arc::clone(&task_health),
-        StorageWiring {
-            object_store_config: object_store_config.clone(),
-            iceberg_sink: Arc::clone(&iceberg_sink),
-            upsert_key_store: Arc::clone(&upsert_key_store),
-            memory_pool: Arc::clone(&memory_pool) as Arc<dyn MemoryPool>,
-        },
-        IndexCaches {
-            // A live table's segment handles serve both its scans and its
-            // index-answered queries.
-            star_tree: Arc::clone(&index_cache),
-            inverted: Arc::clone(&inverted_cache),
-            bloom: Arc::clone(&bloom_cache),
-            range: Some(Arc::clone(&range_cache)),
-        },
-    );
-    repl_state.kafka_read_ahead_bytes = kafka_read_ahead_bytes;
-    repl_state.source_refresh_interval =
-        std::time::Duration::from_secs(cli.ingestion_metadata_refresh_secs);
-
-    repl_state.ingestion_memory_pool = Some(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>);
-    tracing::info!(
-        "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; what the upsert primary-key store holds (limited by --upsert-key-memory) and the validity bitmaps are counted as they grow; segments kept alive by readers' snapshots after a seal, the inverted/range index builders' working memory and the plain-text copy built for the indexes are unaccounted; a star-tree build counts what it holds while it runs"
-    );
-
-    if column_cache_bytes > 0 {
-        repl_state.set_decoded_column_cache(Arc::clone(&column_cache));
-    }
-
-    // Single-copy step 4.4 (F2): share the validity-bitmap registry (populated by
-    // recovery) with the native-scan provider so a bare `SELECT *` on an upsert
-    // table excludes invalidated (dead) rows, not just predicated queries.
-    let olap_schema = olap_schema.with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
-
-    repl_state.recovery = Arc::clone(&recovery_registry);
-
-    // The config files' tables, then every table's sealed state (and, for an
-    // upsert table, its key index and validity) from Iceberg, before any query
-    // is served.
-    recovery::prepare_committed_state(
-        cli.load_tables.as_deref(),
-        cli.brokers.as_deref(),
-        &data_dir,
-        &catalog_arc,
-        &repl_state,
-    )
-    .await?;
-
-    // Nothing reads the local state older versions left behind: `reader-retirement/`
-    // (dropped table directories no collector ever emptied) and
-    // `reader-pending-drops/` (descriptors the FLA-240 startup path no longer
-    // replays). The catalog above is loaded from Iceberg, so a table that is
-    // still there stays: a pending descriptor only means that DROP was never
-    // durable and therefore never happened.
-    flaredb_engine::storage_drop::delete_legacy_retirement_dirs(&data_dir)?;
-
-    // Phase 2a: share the foreign-Iceberg star-tree registry from EngineState with
-    // the optimizer (SEAM 1) and the segment source (SEAM 2). Configure the
-    // separate index store (FlareDB's own bucket — NEVER the user's data bucket)
-    // when S3 is available, so `CREATE STARTREE INDEX` can write artifacts.
-    let iceberg_registry = Arc::clone(&repl_state.iceberg_startree_registry);
-    if let Some(ref s3_config) = object_store_config {
-        let prefix = std::env::var("FLAREDB_ICEBERG_INDEX_PREFIX")
-            .unwrap_or_else(|_| "flaredb-iceberg-startree".to_owned());
-        iceberg_registry
-            .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
-            .context("failed to configure Iceberg star-tree index store")?;
-    }
-    // Spilled query files stay inside the data directory, whose lock the upsert
-    // key store above holds: what a killed server left there is removed now.
-    let runtime_env = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
-        .with_metadata_cache_limit(footer_cache_bytes)
-        .with_disk_manager_builder(flaredb_engine::query_tmp::prepare(&data_dir)?)
-        .build_arc()
-        .context("failed to build DataFusion RuntimeEnv")?;
-    let ctx = flaredb_engine::session::build_server_session(
-        flaredb_engine::session::ServerSessionParts {
-            config: flaredb_engine::default_session_config(),
-            runtime_env: Some(runtime_env),
-            schema: olap_schema,
-            catalog: Arc::clone(&catalog_arc),
-            data_dir: data_dir.clone(),
-            index_cache,
-            column_cache: Arc::clone(&column_cache),
-            sink: Arc::clone(&repl_state.iceberg_sink),
-            iceberg_registry,
-            object_store: object_store_config.clone(),
-        },
-    )?;
-    if let Some(ref s3_config) = object_store_config {
-        tracing::info!(
-            endpoint = %s3_config.endpoint,
-            bucket = %s3_config.bucket,
-            "S3 object storage configured"
-        );
-    }
-
-    repl_state.indexer.start();
-    if let Some(h) = repl_state.indexer.take_handle() {
-        spawn_task_monitor("indexer", h, &task_health);
-    }
+    let mut engine = Engine::open(engine_options(&cli, kafka_read_ahead_bytes)?).await?;
+    let ctx = engine.session().clone();
+    let data_dir = engine.data_dir().to_path_buf();
+    let catalog_arc = Arc::clone(engine.catalog());
+    let health_registry = Arc::clone(engine.ingestion_health());
+    let task_health = Arc::clone(engine.task_health());
+    let recovery_registry = Arc::clone(engine.recovery_status());
 
     // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
     // listener bound — so the whole DB was connection-refused for the entire
@@ -367,34 +130,28 @@ async fn main() -> Result<()> {
             });
         }
 
-        // REPL branch asymmetry (FLA-121): the local REPL borrows `repl_state`
+        // REPL branch asymmetry (FLA-121): the local REPL borrows the engine
         // via `repl_loop`, so recovery cannot be moved into a task that owns it.
         // Recovery stays SYNCHRONOUS here — but the listener already spawned
         // above, so /health and the HTTP API are reachable during recovery.
-        // Seed every table `Ready` so the local REPL itself is never gated; the
+        // Every table is `Ready`, so the local REPL itself is never gated; the
         // production serve-during-recovery target is the server branch below.
-        mark_all_ready(&recovery_registry, &catalog_arc);
-        if let Err(e) = recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state) {
-            record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
-        }
-        if let Err(e) = recover_indexes(&catalog_arc, &data_dir, &repl_state) {
-            eprintln!("Index recovery error (continuing): {e:#}");
-        }
-        mark_all_ready(&recovery_registry, &catalog_arc);
+        engine.resume();
 
         println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
         println!("Data directory: {}", data_dir.display());
         println!("{}", repl::help::HELP);
 
+        let (ctx, data_dir, catalog, state) = engine.parts();
         repl_loop(
-            &ctx,
-            &data_dir,
-            &catalog_arc,
-            &mut repl_state,
+            ctx,
+            data_dir,
+            catalog,
+            state,
             Duration::from_secs(cli.query_timeout_secs),
         )
         .await?;
-        shutdown_state(&mut repl_state).await;
+        engine.shutdown().await;
     } else if http_listener.is_some() || flight_listener.is_some() {
         println!("FlareDB server mode");
         println!("Data directory: {}", data_dir.display());
@@ -440,28 +197,17 @@ async fn main() -> Result<()> {
         }
 
         // Serve-during-recovery (FLA-121): the listener is already bound above.
-        // Run recovery in a background task that OWNS `repl_state` — this both
-        // satisfies the `&mut EngineState` requirement and keeps `repl_state`
-        // (and its spawned IngestionTasks) alive for the lifetime of the
-        // process. The task marks each table `Ready` as its pipeline resumes
-        // (`Failed` on a per-table error, without aborting the others), then
-        // awaits Ctrl+C or SIGTERM and performs the orderly shutdown.
-        let recovery_ctx = ctx.clone();
-        let recovery_catalog = Arc::clone(&catalog_arc);
-        let recovery_data_dir = data_dir.clone();
-        let recovery_reg = Arc::clone(&recovery_registry);
+        // Run recovery in a background task that OWNS the engine, which also
+        // keeps its ingestion tasks alive for the lifetime of the process. The
+        // task marks each table `Ready` as its pipeline resumes (`Failed` on a
+        // per-table error, without aborting the others), then awaits Ctrl+C or
+        // SIGTERM and performs the orderly shutdown.
         let recovery_handle = tokio::spawn(async move {
-            run_background_recovery(
-                &recovery_ctx,
-                &recovery_data_dir,
-                &recovery_catalog,
-                &mut repl_state,
-                &recovery_reg,
-            );
+            engine.resume_tracked();
 
             shutdown.await;
             println!("Shutting down...");
-            shutdown_state(&mut repl_state).await;
+            engine.shutdown().await;
         });
 
         if let Err(e) = recovery_handle.await {
@@ -521,7 +267,7 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>> {
 /// so fail fast with a clear message instead.
 fn build_object_store_config(
     cli: &Cli,
-) -> Result<Option<Arc<flaredb_engine::object_storage::ObjectStorageConfig>>> {
+) -> Result<Option<flaredb_engine::object_storage::ObjectStorageConfig>> {
     let (Some(endpoint), Some(bucket)) = (&cli.s3_endpoint, &cli.s3_bucket) else {
         return Ok(None);
     };
@@ -537,76 +283,85 @@ fn build_object_store_config(
             .is_some_and(|s| !s.is_empty()),
         "S3 credentials are required: set --s3-secret-access-key (or FLAREDB_S3_SECRET_ACCESS_KEY)"
     );
-    Ok(Some(Arc::new(
-        flaredb_engine::object_storage::ObjectStorageConfig {
-            endpoint: endpoint.clone(),
-            bucket: bucket.clone(),
-            access_key_id: cli.s3_access_key_id.clone().expect("validated above"),
-            secret_access_key: cli.s3_secret_access_key.clone().expect("validated above"),
-            region: cli.s3_region.clone(),
-            allow_http: cli.s3_allow_http,
-        },
-    )))
+    Ok(Some(flaredb_engine::object_storage::ObjectStorageConfig {
+        endpoint: endpoint.clone(),
+        bucket: bucket.clone(),
+        access_key_id: cli.s3_access_key_id.clone().expect("validated above"),
+        secret_access_key: cli.s3_secret_access_key.clone().expect("validated above"),
+        region: cli.s3_region.clone(),
+        allow_http: cli.s3_allow_http,
+    }))
 }
 
-/// Build the sink every writer seals through. With `--iceberg-sink-uri`, the
-/// REST catalog (which requires S3 and `--iceberg-sink-warehouse`); otherwise the
-/// file catalog with its warehouse at `--iceberg-warehouse` (default
-/// `<data-dir>/warehouse`), local or `s3://`.
-async fn build_iceberg_sink(
-    cli: &Cli,
-    data_dir: &std::path::Path,
-    object_store: Option<&flaredb_engine::object_storage::ObjectStorageConfig>,
-) -> Result<Arc<flaredb_engine::iceberg_sink::IcebergSink>> {
-    let sink = if let Some(uri) = cli.iceberg_sink_uri.as_deref() {
-        let warehouse = cli.iceberg_sink_warehouse.clone().context(
-            "--iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE) is required when \
-             --iceberg-sink-uri is set",
-        )?;
-        let store = object_store.context(
-            "the Iceberg REST sink requires the S3 object store: set \
-             --s3-endpoint/--s3-bucket and credentials",
-        )?;
-        let sink = flaredb_engine::iceberg_sink::IcebergSink::connect(
-            &flaredb_engine::iceberg_sink::IcebergSinkConfig {
-                catalog_name: "flaredb-owned".to_owned(),
-                uri: uri.to_owned(),
-                warehouse: warehouse.clone(),
-                namespace: cli.iceberg_sink_namespace.clone(),
-                object_store: store.clone(),
-            },
-        )
-        .await
-        .context("failed to connect the owned Iceberg sink")?;
-        tracing::info!(
-            %uri,
-            %warehouse,
-            namespace = %cli.iceberg_sink_namespace,
-            "Iceberg REST sink configured for seal commits"
-        );
-        sink
-    } else {
-        let sink = flaredb_engine::iceberg_sink::IcebergSink::open_writer_warehouse(
-            data_dir,
-            cli.iceberg_warehouse.as_deref(),
-            &cli.iceberg_sink_namespace,
-            object_store,
-        )
-        .await
-        .context("failed to open the Iceberg file catalog")?;
-        tracing::info!(
-            warehouse = cli.iceberg_warehouse.as_deref().unwrap_or("<data-dir>/warehouse"),
-            namespace = %cli.iceberg_sink_namespace,
-            "Iceberg file catalog configured for seal commits"
-        );
-        sink
+/// The engine settings the command line and environment ask for.
+fn engine_options(cli: &Cli, kafka_read_ahead_bytes: usize) -> Result<EngineOptions> {
+    let size = |value: &str, flag: &str| {
+        parse_memory_size(value).with_context(|| format!("invalid {flag} value: '{value}'"))
     };
-    Ok(Arc::new(sink))
+    let inverted_cache_bytes = size(
+        &cli.inverted_index_cache_size,
+        "--inverted-index-cache-size",
+    )?;
+    let bloom_cache_bytes = size(&cli.bloom_filter_cache_size, "--bloom-filter-cache-size")?;
+    let index_cache_bytes = size(&cli.index_cache_size, "--index-cache-size")?;
+    let memory_limit = resolve_memory_limit(cli.memory_limit.as_deref())?;
+    let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit.bytes)?;
+    let upsert_key_bytes =
+        resolve_upsert_key_memory(cli.upsert_key_memory.as_deref(), memory_limit.bytes)?;
+    let object_store = build_object_store_config(cli)?;
+    let iceberg_catalog = iceberg_catalog(cli, object_store.is_some())?;
+
+    let mut options = EngineOptions::new(&cli.data_dir);
+    options.memory_limit = Some(memory_limit);
+    options.column_cache_bytes = Some(column_cache_bytes);
+    options.upsert_key_bytes = Some(upsert_key_bytes);
+    options.index_cache_bytes = index_cache_bytes;
+    options.inverted_cache_bytes = inverted_cache_bytes;
+    options.bloom_cache_bytes = bloom_cache_bytes;
+    options.object_store = object_store;
+    options.iceberg_catalog = iceberg_catalog;
+    options
+        .iceberg_namespace
+        .clone_from(&cli.iceberg_sink_namespace);
+    if let Ok(prefix) = std::env::var("FLAREDB_ICEBERG_INDEX_PREFIX") {
+        options.iceberg_index_prefix = prefix;
+    }
+    options.load_tables.clone_from(&cli.load_tables);
+    options.brokers.clone_from(&cli.brokers);
+    options.kafka_read_ahead_bytes = kafka_read_ahead_bytes;
+    options.metadata_refresh_interval = Duration::from_secs(cli.ingestion_metadata_refresh_secs);
+    options.notices = Notices::new(|notice| match notice {
+        Notice::Info(message) => println!("{message}"),
+        Notice::Warning(message) => eprintln!("{message}"),
+    });
+    Ok(options)
+}
+
+/// The catalog every writer seals through: with `--iceberg-sink-uri`, the REST
+/// catalog (which requires S3 and `--iceberg-sink-warehouse`); otherwise the
+/// file catalog with its warehouse at `--iceberg-warehouse` (default
+/// `<data-dir>/warehouse`), local or `s3://`. Fails loudly if half-configured.
+fn iceberg_catalog(cli: &Cli, has_object_store: bool) -> Result<IcebergCatalog> {
+    let Some(uri) = cli.iceberg_sink_uri.clone() else {
+        return Ok(IcebergCatalog::File {
+            warehouse: cli.iceberg_warehouse.clone(),
+        });
+    };
+    let warehouse = cli.iceberg_sink_warehouse.clone().context(
+        "--iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE) is required when \
+         --iceberg-sink-uri is set",
+    )?;
+    anyhow::ensure!(
+        has_object_store,
+        "the Iceberg REST sink requires the S3 object store: set \
+         --s3-endpoint/--s3-bucket and credentials"
+    );
+    Ok(IcebergCatalog::Rest { uri, warehouse })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Parser as _, Result, build_iceberg_sink, build_object_store_config};
+    use super::{Cli, Parser as _, Result, build_object_store_config, iceberg_catalog};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Arc, RwLock};
@@ -836,6 +591,7 @@ mod tests {
             &state.iceberg_sink,
             &state.pk_index_registry,
             &std::collections::HashSet::new(),
+            &Default::default(),
         )
         .await
         .expect("folder");
@@ -2085,6 +1841,7 @@ mod tests {
     fn startup_failure_health_and_failed_recovery_status_are_preserved() {
         let task_health = Arc::new(RwLock::new(HashMap::new()));
         record_startup_error(
+            &Default::default(),
             &task_health,
             "table-config-loader",
             &anyhow::anyhow!("source registration failed"),
@@ -2197,9 +1954,10 @@ mod tests {
             upsert_config: None,
         };
 
-        let updated = sync_index_config_from_file(&catalog_arc, &table_config, &sink)
-            .await
-            .expect("sync should succeed");
+        let updated =
+            sync_index_config_from_file(&catalog_arc, &table_config, &sink, &Default::default())
+                .await
+                .expect("sync should succeed");
         assert!(updated, "config change should be detected");
 
         let cat = catalog_arc.read().unwrap();
@@ -2332,7 +2090,7 @@ mod tests {
             upsert_config: None,
         };
 
-        sync_index_config_from_file(&catalog_arc, &table_config, &sink)
+        sync_index_config_from_file(&catalog_arc, &table_config, &sink, &Default::default())
             .await
             .expect("sync should succeed");
 
@@ -2701,7 +2459,14 @@ mod tests {
         data_dir: &Path,
     ) -> Result<Arc<flaredb_engine::iceberg_sink::IcebergSink>> {
         let store = build_object_store_config(cli)?;
-        build_iceberg_sink(cli, data_dir, store.as_deref()).await
+        let catalog = iceberg_catalog(cli, store.is_some())?;
+        flaredb_engine::engine::open_iceberg_sink(
+            &catalog,
+            &cli.iceberg_sink_namespace,
+            data_dir,
+            store.as_ref(),
+        )
+        .await
     }
 
     fn events_batch() -> datafusion::arrow::record_batch::RecordBatch {
@@ -2771,7 +2536,7 @@ mod tests {
         };
 
         // The data file and the table's metadata files are objects in the store.
-        let store_config = build_object_store_config(&cli).unwrap().unwrap();
+        let store_config = Arc::new(build_object_store_config(&cli).unwrap().unwrap());
         let store = flaredb_engine::object_storage::build_object_store(&store_config).unwrap();
         let location = meta.parquet_location.clone();
         assert!(

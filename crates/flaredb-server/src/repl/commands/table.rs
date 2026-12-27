@@ -267,6 +267,7 @@ mod drop_tests {
             sink,
             &flaredb_engine::health::new_recovery_registry(),
             registries,
+            &Default::default(),
         )
         .await
     }
@@ -778,6 +779,7 @@ mod drop_tests {
             &sink,
             &recovery,
             TestRegistries::new().view(),
+            &Default::default(),
         )
         .await
         .expect_err("the local directory cannot be deleted");
