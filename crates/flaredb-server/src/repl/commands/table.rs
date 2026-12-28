@@ -463,14 +463,7 @@ mod drop_tests {
         let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
             std::collections::HashMap::from([("t".to_owned(), mutable_segments)]),
         ));
-        let health_entry = || flaredb_engine::health::TableHealth {
-            status: "consuming".to_owned(),
-            last_flush_at: None,
-            flush_count: 0,
-            latest_offset: None,
-            partition: None,
-            error: None,
-        };
+        let health_entry = || flaredb_engine::health::TableHealth::new("consuming", None, None);
         let health: flaredb_engine::health::HealthRegistry =
             Arc::new(RwLock::new(std::collections::HashMap::from([
                 ("t".to_owned(), health_entry()),

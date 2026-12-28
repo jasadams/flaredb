@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryPool;
@@ -110,7 +111,12 @@ pub struct PartitionStats {
     pub(crate) rows_written: AtomicU64,
     pub(crate) saves: AtomicU64,
     saved_offset: AtomicI64,
+    /// When the last save completed, in milliseconds since the Unix epoch.
+    saved_at: AtomicI64,
 }
+
+/// `saved_at` before any save.
+const NEVER_SAVED: i64 = i64::MIN;
 
 /// A partition nothing has been written to or saved for.
 impl Default for PartitionStats {
@@ -128,6 +134,7 @@ impl PartitionStats {
                 Some(offset) => offset,
                 None => NO_OFFSET,
             }),
+            saved_at: AtomicI64::new(NEVER_SAVED),
         }
     }
 
@@ -141,6 +148,13 @@ impl PartitionStats {
         self.saves.load(Ordering::Relaxed)
     }
 
+    /// When the last save completed.
+    pub fn last_save_at(&self) -> Option<DateTime<Utc>> {
+        Some(self.saved_at.load(Ordering::Relaxed))
+            .filter(|millis| *millis != NEVER_SAVED)
+            .and_then(DateTime::from_timestamp_millis)
+    }
+
     /// The offset of the last row Iceberg holds.
     pub fn saved_offset(&self) -> Option<i64> {
         Some(self.saved_offset.load(Ordering::Relaxed)).filter(|offset| *offset != NO_OFFSET)
@@ -148,6 +162,8 @@ impl PartitionStats {
 
     fn complete_save(&self, offset: i64) {
         self.saved_offset.store(offset, Ordering::Relaxed);
+        self.saved_at
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
         self.saves.fetch_add(1, Ordering::Relaxed);
     }
 }

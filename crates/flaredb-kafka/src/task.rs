@@ -756,13 +756,15 @@ impl IngestionTask {
         let partition = ctx.partition;
         let key = format!("{}:p{partition}", ctx.config.table_name);
         let health_registry = Arc::clone(&ctx.health_registry);
+        let mut health = TableHealth::new(CONNECTING, Some(partition), None);
+        health.writer = Some(ctx.writer.stats());
         runtime.register(ctx)?;
         // Listed from here on. Nothing reads the partition before its source
         // is activated, which the caller does after this.
         health_registry
             .write()
             .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
-            .insert(key, TableHealth::new(CONNECTING, Some(partition), None));
+            .insert(key, health);
 
         Ok(Self {
             shutdown,

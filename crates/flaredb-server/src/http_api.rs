@@ -1179,14 +1179,7 @@ mod tests {
             let mut registry = state.ingestion_health.write().expect("write lock");
             registry.insert(
                 "broken_table".to_owned(),
-                TableHealth {
-                    status: "error".to_owned(),
-                    last_flush_at: None,
-                    flush_count: 0,
-                    latest_offset: None,
-                    partition: Some(0),
-                    error: Some("disk full".to_owned()),
-                },
+                TableHealth::new("error", Some(0), Some("disk full".to_owned())),
             );
         }
 

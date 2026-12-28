@@ -371,7 +371,8 @@ files are removed. The segment is then published without the star-tree and retri
   known; from then on each partition has an entry (`<table>:p<n>`). A partition is
   `connecting` until the broker answers for it, then `consuming`: the broker has answered for
   this partition since it started, which does not say the connection is up now.
-  `latest_offset` is absent until a record has been read. An error received for a partition
+  `latest_offset` is absent until a record has been read. `flush_count` and `last_flush_at` are the saves the
+  partition's writer has completed since ingestion started. An error received for a partition
   is cleared by its next record or end of partition; librdkafka reports an end only once per
   offset, so a partition with nothing new keeps the error until a record arrives. A failure
   (`error`, `offset_went_back`, `record_cannot_fit`, `persistence_failed`,

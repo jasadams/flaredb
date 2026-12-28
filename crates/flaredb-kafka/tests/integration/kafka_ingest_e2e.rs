@@ -907,6 +907,11 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
     assert_eq!(rows.len(), usize::try_from(ROWS).unwrap());
     let distinct: std::collections::BTreeSet<_> = rows.iter().collect();
     assert_eq!(distinct.len(), rows.len(), "no record was ingested twice");
+    // `/health` reports the saves the writer made.
+    let entry = serde_json::to_value(&held.health.read().unwrap()["held:p0"]).unwrap();
+    assert!(held.stats(0).flushes() > 0);
+    assert_eq!(entry["flush_count"], held.stats(0).flushes(), "{entry}");
+    assert!(entry["last_flush_at"].is_string(), "{entry}");
     flowing.stop().await;
     runtime.shutdown().await.unwrap();
 }

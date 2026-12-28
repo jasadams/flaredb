@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+
+use crate::write::PartitionStats;
 
 /// Health status of a table or partition the broker has not answered for yet.
 pub const CONNECTING: &str = "connecting";
@@ -30,11 +32,11 @@ pub struct TableHealth {
     /// "`persistence_failed`", "`publication_failed`", "internal" or
     /// "`native_source_identity_failed`".
     pub status: String,
-    /// Timestamp of the last successful flush, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_flush_at: Option<DateTime<Utc>>,
-    /// Number of successful flushes since ingestion started.
-    pub flush_count: u64,
+    /// What the partition's writer has saved, read when the entry is:
+    /// `flush_count`, the saves completed since ingestion started, and
+    /// `last_flush_at`. A table's own entry has no writer.
+    #[serde(flatten, serialize_with = "serialize_saves")]
+    pub writer: Option<Arc<PartitionStats>>,
     /// Latest consumed Kafka offset, absent until a record has been consumed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_offset: Option<i64>,
@@ -46,14 +48,34 @@ pub struct TableHealth {
     pub error: Option<String>,
 }
 
+#[expect(
+    clippy::ref_option,
+    reason = "serde calls this with a reference to the field"
+)]
+fn serialize_saves<S: Serializer>(
+    writer: &Option<Arc<PartitionStats>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Saves {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_flush_at: Option<DateTime<Utc>>,
+        flush_count: u64,
+    }
+    Saves {
+        last_flush_at: writer.as_ref().and_then(|writer| writer.last_save_at()),
+        flush_count: writer.as_ref().map_or(0, |writer| writer.saves()),
+    }
+    .serialize(serializer)
+}
+
 impl TableHealth {
     /// An entry with nothing read or saved yet.
     #[must_use]
     pub fn new(status: &str, partition: Option<i32>, error: Option<String>) -> Self {
         Self {
             status: status.to_owned(),
-            last_flush_at: None,
-            flush_count: 0,
+            writer: None,
             latest_offset: None,
             partition,
             error,
