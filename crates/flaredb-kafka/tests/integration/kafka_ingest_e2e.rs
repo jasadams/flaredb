@@ -1467,9 +1467,9 @@ async fn populations(warehouse: &Warehouse, table: &str) -> Vec<i64> {
         .collect()
 }
 
-/// Older records that reached the consumer before its partition queue was split
-/// must not overtake newer records of the same key: the last record produced is
-/// the one row an upsert table holds.
+/// Records that were already waiting when the table started reading must not
+/// overtake newer records of the same key: the last record produced is the one
+/// row an upsert table holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn older_records_never_overtake_newer_ones_of_the_same_key() {
     let broker = redpanda::Broker::start().await;
@@ -2317,18 +2317,20 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
         .fence_table_generation("failing", &uuid)
         .unwrap();
     assert!(source.writer.flush().await.is_err());
-    // Whichever partition sees the failed writer first reports the failure and
-    // stops the table; the other is reported stopped.
+    // Only partition 0 had rows to save. Which partition's task sees the failed
+    // writer first does not change what either reports.
     wait_until("the failed save to stop the table", || {
-        let mut statuses: Vec<String> = (0..2)
-            .filter_map(|partition| source.health("failing", partition))
-            .map(|(status, _)| status)
-            .collect();
-        statuses.sort();
-        statuses == ["persistence_failed", "stopped"]
+        let status = |partition| {
+            source
+                .health("failing", partition)
+                .map(|(status, _)| status)
+        };
+        status(0).as_deref() == Some("persistence_failed")
+            && status(1).as_deref() == Some("stopped")
     })
     .await;
-    assert!(source.stats(0).flush_failed() || source.stats(1).flush_failed());
+    assert!(source.stats(0).flush_failed());
+    assert!(!source.stats(1).flush_failed());
 
     drop_table(&warehouse, "failing")
         .await

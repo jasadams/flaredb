@@ -36,7 +36,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::batch::{BatchError, PartitionBatches, Record};
 use crate::read_ahead::KafkaReadAhead;
-use flaredb_engine::health::{CONNECTING, CONSUMING, HealthRegistry, STOPPED, TableHealth};
+use flaredb_engine::health::{
+    CONNECTING, CONSUMING, HealthRegistry, STOPPED, TableHealth, is_table_entry,
+};
 use flaredb_engine::ingestion::config::IngestionConfig;
 use flaredb_engine::write::{PartitionStats, PartitionWriter, WriteError};
 
@@ -203,10 +205,7 @@ enum End {
     /// stream next.
     Closed,
     /// The writer cannot continue, so the whole table stops.
-    TableFailed {
-        reason: &'static str,
-        error: anyhow::Error,
-    },
+    TableFailed(anyhow::Error),
     /// This partition cannot continue. What it has not saved is left to be read
     /// again.
     PartitionFailed {
@@ -221,10 +220,7 @@ impl From<WriteError> for End {
     fn from(error: WriteError) -> Self {
         match error {
             WriteError::Closed => Self::Closed,
-            WriteError::Failed(error) => Self::TableFailed {
-                reason: "persistence_failed",
-                error,
-            },
+            WriteError::Failed(error) => Self::TableFailed(error),
             WriteError::OffsetNotIncreasing { offset, last } => {
                 Self::OffsetWentBack { offset, last }
             }
@@ -287,9 +283,7 @@ impl PartitionSource {
             biased;
             () = signals.halt.cancelled() => {
                 self.update_health(|health| {
-                    if !health.is_failure() {
-                        STOPPED.clone_into(&mut health.status);
-                    }
+                    report_table_stop(health, None);
                 });
                 None
             }
@@ -388,10 +382,7 @@ impl PartitionSource {
     async fn ended(&self, end: End) {
         match end {
             End::Closed => {}
-            End::TableFailed { reason, error } => {
-                self.fail(reason, &error);
-                self.signals.halt.cancel();
-            }
+            End::TableFailed(error) => self.stop_table(Some(&error)),
             End::PartitionFailed { reason, error } => {
                 self.batches.writer().abandon();
                 self.fail(reason, &error);
@@ -410,8 +401,8 @@ impl PartitionSource {
         // The other partitions stop taking rows, then everything is saved.
         self.signals.halt.cancel();
         match self.batches.writer().table().flush().await {
-            Ok(()) | Err(WriteError::Closed) => {}
-            Err(error) => self.fail_unsaved(&error.into()),
+            Ok(()) | Err(WriteError::Closed) => self.stop_table(None),
+            Err(error) => self.stop_table(Some(&error.into())),
         }
         let error = format!(
             "table '{table}' stopped streaming: topic '{topic}' partition {partition} returned \
@@ -429,27 +420,28 @@ impl PartitionSource {
         });
     }
 
-    /// Mark the partitions of this table whose save failed, this one or another.
-    fn fail_unsaved(&self, error: &anyhow::Error) {
+    /// Stop every partition of the table, and report on each of them, so that
+    /// what they report does not depend on which of them ran first.
+    fn stop_table(&self, error: Option<&anyhow::Error>) {
         let table = self.config.table_name.as_str();
-        tracing::error!(table, reason = "persistence_failed", "{error:#}");
-        let prefix = format!("{table}:p");
+        let cause = error.map(|error| format!("{error:#}"));
+        let mut save_failed = false;
         if let Ok(mut registry) = self.health_registry.write() {
-            for (key, health) in registry.iter_mut() {
-                let of_table = key
-                    .strip_prefix(&prefix)
-                    .is_some_and(|partition| partition.parse::<i32>().is_ok());
-                if of_table
-                    && health
-                        .writer
-                        .as_ref()
-                        .is_some_and(|writer| writer.save_failed())
-                {
-                    "persistence_failed".clone_into(&mut health.status);
-                    health.error = Some(format!("{error:#}"));
+            for (entry, health) in registry.iter_mut() {
+                // Only a partition's entry has a writer.
+                if is_table_entry(entry, table) && health.writer.is_some() {
+                    save_failed |= report_table_stop(health, cause.as_deref());
                 }
             }
         }
+        match cause {
+            Some(cause) if save_failed => {
+                tracing::error!(table, reason = "persistence_failed", "{cause}");
+            }
+            Some(cause) => tracing::error!(table, "{cause}"),
+            None => {}
+        }
+        self.signals.halt.cancel();
     }
 
     /// Update the partition's health entry. It is added when the partition
@@ -502,6 +494,25 @@ impl PartitionSource {
         });
         tracing::error!(table=%self.config.table_name, partition=self.partition, reason, "{error:#}");
     }
+}
+
+/// What a partition reports when its whole table stops: `persistence_failed`
+/// if its own save failed, and otherwise `stopped`, unless it already reports a
+/// failure of its own. Returns whether its save failed.
+fn report_table_stop(health: &mut TableHealth, cause: Option<&str>) -> bool {
+    let save_failed = health
+        .writer
+        .as_ref()
+        .is_some_and(|writer| writer.save_failed());
+    if save_failed {
+        "persistence_failed".clone_into(&mut health.status);
+        if let Some(cause) = cause {
+            health.error = Some(cause.to_owned());
+        }
+    } else if !health.is_failure() {
+        STOPPED.clone_into(&mut health.status);
+    }
+    save_failed
 }
 
 const fn is_connection_error(error: &KafkaError) -> bool {
