@@ -168,7 +168,8 @@ async fn a_file_removed_while_serving_is_no_index() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_format_is_rebuilt_at_startup_and_queries_are_right_meanwhile() {
     // The config hash builds wrote for `city` before this format.
-    const OLD_HASH: &str = "old-inverted-2-hash";
+    // sha256("inverted-2:city")
+    const OLD_HASH: &str = "4b694517b6630cbd21cbd86bafffd9c1b61bcadb5fcd68ec173f811d09a37f5a";
     let root = indexed_table().await;
     let engine = open(root.path()).await;
     let files = index_files(&engine);
@@ -177,11 +178,7 @@ async fn an_older_format_is_rebuilt_at_startup_and_queries_are_right_meanwhile()
         std::fs::write(file, b"FLIDX\x02\x01\x00\x00\x00").unwrap();
         let mut record = IndexRecord::read(directory).unwrap().expect("record");
         let mut state = record.indexes.get(SidecarKind::Inverted).unwrap().clone();
-        assert_ne!(
-            state.config_hash,
-            // sha256("inverted-2:city")
-            "4b694517b6630cbd21cbd86bafffd9c1b61bcadb5fcd68ec173f811d09a37f5a",
-        );
+        assert_ne!(state.config_hash, OLD_HASH);
         state.config_hash = OLD_HASH.to_owned();
         record.indexes.set(SidecarKind::Inverted, Some(state));
         record.write(directory).unwrap();
