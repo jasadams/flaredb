@@ -43,7 +43,8 @@ pub struct TableHealth {
     /// Kafka partition this ingestion task is assigned to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition: Option<i32>,
-    /// Error message, present when status is "error" or "`waiting_for_topic`".
+    /// Why the entry failed or is waiting, or the last error that did not stop
+    /// it, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

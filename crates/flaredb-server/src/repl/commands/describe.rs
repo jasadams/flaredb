@@ -1011,6 +1011,20 @@ mod tests {
             connecting.contains("State:       connecting"),
             "{connecting}"
         );
+        // An error from receiving does not stop a partition, so `.status` does
+        // not list it as stopped.
+        server
+            .state
+            .health_registry
+            .write()
+            .expect("health")
+            .get_mut("profiles:p7")
+            .expect("entry")
+            .error = Some("broker transport failure".to_owned());
+        assert!(
+            crate::repl::commands::ingestion::partition_errors(&server.state, "profiles")
+                .is_empty()
+        );
 
         server.run(".stop profiles").await?;
 
