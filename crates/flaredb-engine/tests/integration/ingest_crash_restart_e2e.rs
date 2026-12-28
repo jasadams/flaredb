@@ -255,7 +255,7 @@ impl Rig {
         self.slot(partition).lock().expect("segment slot").clone()
     }
 
-    /// Admit one record at `offset`, as the Kafka task does.
+    /// Admit one batch at `offset`, as a partition writer does.
     fn append(&self, ids: &[i64], values: &[i64], offset: i64) {
         self.append_to(0, ids, values, offset);
     }
@@ -1123,7 +1123,8 @@ mod key_store {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use flaredb_engine::ingestion::flush::streaming_segment_id;
     use flaredb_engine::upsert::key_store::{
-        CommittedRow, MIN_BUDGET_BYTES, StoredLocation, TableKeys, UpsertKeyStore, encode_key,
+        CommittedRow, MIN_BUDGET_BYTES, StoredLocation, TableKeys, UpsertKeyBudget, UpsertKeyStore,
+        encode_key,
     };
 
     /// A small limit: its memtables hold a few tens of thousands of keys, so
@@ -1212,9 +1213,10 @@ mod key_store {
     /// A table with far more keys than its budget keeps ingesting correctly:
     /// old and new keys are updated across a seal, `COUNT(*)` and the latest
     /// values are right, most keys are on disk, and the pool never goes over.
-    /// The key store stays within its budget plus two batches: a write is
-    /// checked before it is added, so both the active memtable and the flushed
-    /// copy fjall keeps can pass half the memtable share by a batch.
+    /// The key store stays within its block cache plus three memtables, each of
+    /// half the memtable share and a batch: a write is checked before it is
+    /// added, and fjall frees a flushed copy only at a later rotation, so a slow
+    /// flush leaves two copies beside the active memtable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_upsert_table_with_more_keys_than_its_budget_stays_correct_and_inside_the_pool() {
         let tmp = TempDir::new().unwrap();
@@ -1222,7 +1224,9 @@ mod key_store {
         drop(Rig::create(&dir, Kind::Upsert).await);
         let (pool, store) = small_store(&dir);
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
-        let bound = SMALL_BUDGET as u64 + 2 * batch_heap(&tmp.path().join("one-batch"));
+        let budget = UpsertKeyBudget::new(SMALL_BUDGET);
+        let memtable = budget.write_buffer as u64 / 2 + batch_heap(&tmp.path().join("one-batch"));
+        let bound = budget.cache as u64 + 3 * memtable;
         let mut offset = 0;
         let mut peak = 0;
         let admit = |rig: &Rig, ids: Vec<i64>, value: i64, offset: &mut i64, peak: &mut usize| {
@@ -1235,7 +1239,7 @@ mod key_store {
                     pool.reserved() <= POOL_LIMIT,
                     "the pool is never over its limit"
                 );
-                // Memtables and cache stay inside the limit and two batches;
+                // Memtables and cache stay inside the cache and three memtables;
                 // the pool is charged what is held.
                 let held = store.charge().expect("measure");
                 assert!(

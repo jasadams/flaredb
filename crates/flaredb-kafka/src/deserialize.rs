@@ -29,9 +29,11 @@ use serde_json::Value;
 /// value that does not fit its column type (70000 into `Int16`, -1 into
 /// `UInt8`, a string into `Date32`), or are missing required (non-nullable)
 /// fields are skipped entirely; the rest of the batch is still built. The returned
-/// `usize` counts how many rows were skipped.
+/// `usize` counts how many rows were skipped. A string that is not a timestamp
+/// is such a value in a required column.
 ///
-/// For nullable fields, missing or `null` JSON values become Arrow nulls.
+/// For nullable fields, missing or `null` JSON values become Arrow nulls, and so
+/// does a string that is not a timestamp.
 pub fn deserialize_json_batch(
     messages: &[&[u8]],
     schema: &SchemaRef,
@@ -80,7 +82,7 @@ pub fn deserialize_json_batch(
 
             // Check that non-null values can actually coerce to the target type.
             if let Some(val) = json_val.filter(|v| !v.is_null())
-                && !can_coerce(val, field.data_type())
+                && !can_coerce(val, field)
             {
                 row_valid[row_idx] = false;
                 error_count += 1;
@@ -145,9 +147,11 @@ fn is_supported_type(dt: &DataType) -> bool {
     }
 }
 
-/// Returns `true` if the JSON value can be coerced to the given Arrow type.
-fn can_coerce(val: &Value, dt: &DataType) -> bool {
-    match dt {
+/// Returns `true` if the JSON value can be stored in `field`. Each arm asks the
+/// conversion the column is built with, so a value accepted here cannot fail to
+/// be built.
+fn can_coerce(val: &Value, field: &Field) -> bool {
+    match field.data_type() {
         DataType::Boolean => val.is_boolean(),
         DataType::Int8 => coerce_int::<i8>(val),
         DataType::Int16 => coerce_int::<i16>(val),
@@ -159,14 +163,21 @@ fn can_coerce(val: &Value, dt: &DataType) -> bool {
         DataType::UInt32 => coerce_int::<u32>(val),
         DataType::UInt64 => coerce_int::<u64>(val),
         DataType::Float32 => json_f32(val).is_some(),
-        DataType::Float64 => val.is_number(),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => val.is_number() || val.is_string(),
+        DataType::Float64 => val.as_f64().is_some(),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            json_timestamp_millis(val).is_some() || (field.is_nullable() && val.is_string())
+        }
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => val.is_string(),
-        DataType::List(field) => {
-            // A JSON array where every non-null element matches the inner type.
+        DataType::List(element) => {
+            // A JSON array whose elements the inner type takes.
             val.as_array().is_some_and(|arr| {
-                arr.iter()
-                    .all(|elem| elem.is_null() || can_coerce(elem, field.data_type()))
+                arr.iter().all(|value| {
+                    if value.is_null() {
+                        element.is_nullable()
+                    } else {
+                        can_coerce(value, element)
+                    }
+                })
             })
         }
         _ => false,
@@ -196,9 +207,13 @@ fn build_column(
         DataType::Int16 => build_int16_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Int32 => build_int32_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Int64 => build_int64_column(field_name, parsed_rows, row_valid, capacity),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            build_timestamp_millis_column(field_name, parsed_rows, row_valid, capacity)
-        }
+        DataType::Timestamp(TimeUnit::Millisecond, timezone) => Ok(build_timestamp_millis_column(
+            field_name,
+            timezone.clone(),
+            parsed_rows,
+            row_valid,
+            capacity,
+        )),
         DataType::UInt8 => build_uint8_column(field_name, parsed_rows, row_valid, capacity),
         DataType::UInt16 => build_uint16_column(field_name, parsed_rows, row_valid, capacity),
         DataType::UInt32 => build_uint32_column(field_name, parsed_rows, row_valid, capacity),
@@ -372,43 +387,43 @@ fn parse_timestamp_string(s: &str) -> Option<i64> {
     None
 }
 
+/// A timestamp in epoch milliseconds: a JSON number (a fraction is truncated),
+/// or a string [`parse_timestamp_string`] reads.
+fn json_timestamp_millis(val: &Value) -> Option<i64> {
+    match val {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "spec requires truncating float to int for timestamp millis"
+                )]
+                n.as_f64().map(|f| f as i64)
+            }),
+        Value::String(s) => parse_timestamp_string(s),
+        _ => None,
+    }
+}
+
 fn build_timestamp_millis_column(
     field_name: &str,
+    timezone: Option<Arc<str>>,
     parsed_rows: &[Option<serde_json::Map<String, Value>>],
     row_valid: &[bool],
     capacity: usize,
-) -> Result<ArrayRef> {
-    let mut builder = TimestampMillisecondBuilder::with_capacity(capacity);
+) -> ArrayRef {
+    let mut builder =
+        TimestampMillisecondBuilder::with_capacity(capacity).with_timezone_opt(timezone);
     for (row, valid) in parsed_rows.iter().zip(row_valid) {
         if !valid {
             continue;
         }
-        match extract_json_value(row.as_ref(), field_name) {
-            Some(Value::Number(n)) => {
-                let val = n
-                    .as_i64()
-                    .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-                    .or_else(|| {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "spec requires truncating float to int for timestamp millis"
-                        )]
-                        n.as_f64().map(|f| f as i64)
-                    })
-                    .context("failed to coerce JSON number to i64 for timestamp")?;
-                builder.append_value(val);
-            }
-            Some(Value::String(s)) => {
-                if let Some(millis) = parse_timestamp_string(s) {
-                    builder.append_value(millis);
-                } else {
-                    builder.append_null();
-                }
-            }
-            _ => builder.append_null(),
-        }
+        builder.append_option(
+            extract_json_value(row.as_ref(), field_name).and_then(json_timestamp_millis),
+        );
     }
-    Ok(Arc::new(builder.finish()))
+    Arc::new(builder.finish())
 }
 
 fn build_date64_column(
@@ -1654,5 +1669,48 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         assert_eq!(arr.value(0), expected);
+    }
+
+    #[test]
+    fn a_string_that_is_no_timestamp_skips_its_row_only_where_one_is_required() {
+        for (nullable, rows, errors) in [(false, 2, 1), (true, 3, 0)] {
+            let schema = make_schema(&[(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                nullable,
+            )]);
+            let messages: &[&[u8]] = &[br#"{"ts":1}"#, br#"{"ts":"garbage"}"#, br#"{"ts":2}"#];
+
+            let (batch, skipped) = deserialize_json_batch(messages, &schema).unwrap();
+
+            assert_eq!(
+                (batch.num_rows(), skipped),
+                (rows, errors),
+                "nullable: {nullable}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_timestamp_column_keeps_its_timezone() {
+        let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        let schema = make_schema(&[("ts", zoned.clone(), false)]);
+
+        let (batch, skipped) =
+            deserialize_json_batch(&[br#"{"ts":1}"#.as_slice()], &schema).unwrap();
+
+        assert_eq!((batch.num_rows(), skipped), (1, 0));
+        assert_eq!(batch.column(0).data_type(), &zoned);
+    }
+
+    #[test]
+    fn a_null_element_skips_its_row_where_elements_are_required() {
+        let element = Arc::new(Field::new("item", DataType::Int64, false));
+        let schema = make_schema(&[("values", DataType::List(element), false)]);
+        let messages: &[&[u8]] = &[br#"{"values":[1]}"#, br#"{"values":[null]}"#];
+
+        let (batch, skipped) = deserialize_json_batch(messages, &schema).unwrap();
+
+        assert_eq!((batch.num_rows(), skipped), (1, 1));
     }
 }

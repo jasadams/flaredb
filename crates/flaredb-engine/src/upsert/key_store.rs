@@ -26,8 +26,12 @@
 //! The limit is not a hard cap. A write is checked before it is added, so an
 //! active memtable can pass half the share by one batch before it is rotated,
 //! and fjall keeps that flushed copy while the next active one fills the same
-//! way: one table being written can hold the limit plus two batches. Writers
-//! waiting for a slow flush add their own batches.
+//! way. It frees a copy only when a later rotation cleans up old versions, so
+//! a flush still running at the next rotation leaves a third memtable alive:
+//! one table written by one writer can hold the limit plus half the memtable
+//! share and three batches. That is bounded, and every memtable held is charged
+//! to the pool. Further writers waiting for a slow flush add their own batches.
+//! Many tables written at once: read from the code, not measured.
 //! Pinned index blocks are charged on top of the limit: flushing cannot free
 //! them. Filter partitions are read through the block cache.
 
@@ -240,7 +244,8 @@ impl Accounting {
     /// runs version maintenance on every keyspace, so idle tables' copies do
     /// not add up), and the other half is its room. The check runs before the
     /// write, so the copy and the active memtable can each be a batch larger
-    /// than half. From
+    /// than half. A flush still running at the next rotation is not cleaned up
+    /// by it, so two copies can be held while the third memtable fills. From
     /// 7/8 of the share (`ShouldFlush`'s `mutable_limit_`) the largest is rotated
     /// whatever its size, as `RocksDB` and Cassandra have no floor, so many small
     /// tables' active memtables cannot add up past 7/8 of the share and the
@@ -394,6 +399,13 @@ impl UpsertKeyStore {
         &self.pool
     }
 
+    /// The database's next sequence number. Each committed batch takes one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sequence_number(&self) -> u64 {
+        self.db.seqno()
+    }
+
     /// A write batch on the store's database (buffered write-ahead log, no fsync).
     #[must_use]
     pub fn batch(&self) -> fjall::OwnedWriteBatch {
@@ -421,7 +433,7 @@ impl UpsertKeyStore {
     /// one fails or panics it poisons the database, which ends the wait with an
     /// error. The accounting lock is not held while waiting. Writers already
     /// past this check add their own batches on top, as can the flushed copies
-    /// fjall keeps.
+    /// fjall keeps (two after a slow flush).
     fn wait_for_room(&self) -> Result<()> {
         let write_buffer = self.budget.write_buffer as u64;
         let mut stalled_since = None;
@@ -823,7 +835,9 @@ mod tests {
     /// `over` is two batches where one table is being written: the active
     /// memtable and the flushed copy fjall keeps can each pass half the share
     /// by a batch, as a write is checked before it is added. The tests that
-    /// spread writes over many tables pass nothing.
+    /// spread writes over many tables pass nothing. These are what these tests'
+    /// writes stay inside, with a slowed flush too; the most one written table
+    /// can hold, a third memtable included, is in the module documentation.
     fn within(
         store: &UpsertKeyStore,
         pool: &Arc<dyn MemoryPool>,

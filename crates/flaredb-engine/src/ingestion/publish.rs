@@ -315,6 +315,28 @@ impl SealedPublication<'_> {
         Ok(Some(view.read_pk_batches(file, &columns).await?))
     }
 
+    /// Switch the live partition to an empty successor when every row of the
+    /// segment was replaced, so there is nothing to seal. No key's entry names
+    /// one of its rows: what invalidated a row moved its key's entry. Readers of
+    /// an older snapshot keep the segment.
+    ///
+    /// # Errors
+    /// A poisoned lock, or a closed table.
+    pub(crate) fn retire_replaced(&self) -> Result<Arc<MutableSegment>> {
+        let successor =
+            self.provider
+                .publish_sealed(self.catalog, self.table_name, self.segment)?;
+        if let Some(manager) = self.manager {
+            manager
+                .lock()
+                .map_err(|error| {
+                    anyhow::anyhow!("upsert manager poisoned retiring a segment: {error}")
+                })?
+                .forget_mutable(self.segment);
+        }
+        Ok(successor)
+    }
+
     /// Make the sealed segment visible to the catalog, the key index and the
     /// readers' snapshot, and switch the live partition to an empty successor.
     /// `key_batches` is [`Self::read_sealed_keys`]' result.

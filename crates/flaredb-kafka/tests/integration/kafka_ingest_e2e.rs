@@ -13,12 +13,12 @@ use crate::common;
 use crate::redpanda;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
 use datafusion::prelude::SessionContext;
@@ -42,7 +42,8 @@ use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::manager::PartitionUpsertManager;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use flaredb_engine::write::{SegmentLimits, TableWriter, WriterParts};
-use flaredb_kafka::task::{IngestionRuntime, IngestionTask};
+use flaredb_kafka::batch::{BatchError, PartitionBatches, Record};
+use flaredb_kafka::task::{IngestionRuntime, IngestionTask, SourceSignals};
 use futures::TryStreamExt;
 use std::fmt::Write as _;
 use tempfile::TempDir;
@@ -207,6 +208,7 @@ fn table_writer(
     bitmaps: &BitmapRegistry,
     resume: Option<i64>,
     partitions: &[i32],
+    schema: &SchemaRef,
 ) -> TableWriter {
     // What a table reserves has its own tests: here nothing is refused.
     let reservation = IngestMemoryReservation::register(
@@ -224,7 +226,7 @@ fn table_writer(
                 max_bytes: config.max_segment_bytes,
                 max_duration: config.max_segment_duration,
             },
-            schema: schema(),
+            schema: Arc::clone(schema),
             transforms: None,
             upsert_manager: manager.map(Arc::clone),
             catalog: Arc::clone(&warehouse.catalog),
@@ -259,7 +261,17 @@ async fn register(
     spec: &Spec<'_>,
     tune: impl FnOnce(&mut IngestionConfig),
 ) -> Source {
-    let schema = schema();
+    register_with_schema(node, warehouse, brokers, &schema(), spec, tune).await
+}
+
+async fn register_with_schema(
+    node: &Node,
+    warehouse: &Warehouse,
+    brokers: &str,
+    schema: &SchemaRef,
+    spec: &Spec<'_>,
+    tune: impl FnOnce(&mut IngestionConfig),
+) -> Source {
     let upsert_config = spec.upsert.then(|| UpsertConfig {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["city".to_owned()],
@@ -277,7 +289,7 @@ async fn register(
             .create_table(
                 &warehouse.catalog,
                 spec.table,
-                &schema,
+                schema,
                 TableSettings {
                     upsert: upsert_config.clone(),
                     ..Default::default()
@@ -295,7 +307,7 @@ async fn register(
     let mutable_segments = Arc::new(RwLock::new(Vec::new()));
     let provider = Arc::new(
         LiveTable::new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             Vec::new(),
             Arc::clone(&mutable_segments),
         )
@@ -306,7 +318,7 @@ async fn register(
         .refresh_from_catalog(&warehouse.catalog, spec.table)
         .unwrap();
     let health: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let signals = SourceSignals::default();
     let mut config = IngestionConfig::new(
         brokers.to_owned(),
         spec.topic.to_owned(),
@@ -323,6 +335,7 @@ async fn register(
         &bitmaps,
         spec.resume,
         spec.partitions,
+        schema,
     );
     let tasks = spec
         .partitions
@@ -336,7 +349,7 @@ async fn register(
                 config.clone(),
                 writer,
                 Arc::clone(&health),
-                &shutdown,
+                &signals,
                 &node.runtime,
             )
             .map(Arc::new)
@@ -406,12 +419,11 @@ async fn cities(source: &Source) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// The pool: sources join a running pool and give their admission back
+// Sources join a running runtime and give their admission back
 // ---------------------------------------------------------------------------
 
-/// FLA-236: the pool is not finalized at start-up. A source registered after the
-/// dispatcher is running is served from the next sweep, and a stopped source
-/// gives its admission back. No broker is needed: a consumer connects lazily.
+/// FLA-236: a source registered after others are running is served, and a
+/// stopped source gives its admission back. No broker is needed: a consumer connects lazily.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sources_join_a_running_pool_and_release_their_admission() {
     let runtime = runtime(8 * 1024 * 1024);
@@ -432,7 +444,7 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
     .await;
     runtime.start_source(&first.config).unwrap();
     wait_until("the first source's consumer", || {
-        runtime.native_queue_counts() == (1, 1)
+        runtime.consumer_count() == 1
     })
     .await;
 
@@ -454,20 +466,20 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
     .await;
     runtime.start_source(&second.config).unwrap();
     wait_until("the second source's consumer", || {
-        runtime.native_queue_counts() == (2, 2)
+        runtime.consumer_count() == 2
     })
     .await;
 
     // Stopping one source releases its consumer and slot.
     first.stop().await;
     wait_until("the first source's consumer to go", || {
-        runtime.native_queue_counts() == (1, 1)
+        runtime.consumer_count() == 1
     })
     .await;
 
     second.stop().await;
     runtime.shutdown().await.unwrap();
-    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(runtime.consumer_count(), 0);
     assert!(
         runtime.start_source(&second.config).is_err(),
         "a shut-down pool takes no further source"
@@ -502,10 +514,7 @@ async fn a_partition_no_broker_has_answered_for_is_connecting() {
         "a resumed offset has not been observed"
     );
     runtime.start_source(&source.config).unwrap();
-    wait_until("the source's consumer", || {
-        runtime.native_queue_counts() == (1, 1)
-    })
-    .await;
+    wait_until("the source's consumer", || runtime.consumer_count() == 1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(source.health("unheard", 0), connecting);
     source.stop().await;
@@ -572,10 +581,7 @@ async fn an_active_partition_cannot_be_registered_again() {
     };
     let first = register(&runtime, &warehouse, unused_brokers(), &spec, |_| {}).await;
     runtime.start_source(&first.config).unwrap();
-    wait_until("the source's consumer", || {
-        runtime.native_queue_counts() == (1, 1)
-    })
-    .await;
+    wait_until("the source's consumer", || runtime.consumer_count() == 1).await;
 
     // The same partition again, from another warehouse: refused by the runtime.
     let other = Warehouse::new().await;
@@ -607,6 +613,7 @@ async fn an_active_partition_cannot_be_registered_again() {
         &new_bitmap_registry(),
         None,
         &[0],
+        &schema,
     )
     .open_partitions(0..1)
     .unwrap()
@@ -615,7 +622,7 @@ async fn an_active_partition_cannot_be_registered_again() {
         first.config.clone(),
         writer,
         Arc::new(RwLock::new(HashMap::new())),
-        &Arc::new(AtomicBool::new(false)),
+        &SourceSignals::default(),
         &runtime.runtime,
     );
     let error = refused.expect_err("an active partition cannot be registered again");
@@ -667,13 +674,13 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
     // Only the live table activates; the other stays registered.
     runtime.start_source(&live.config).unwrap();
     wait_until("the live table's consumer", || {
-        runtime.native_queue_counts() == (1, 1)
+        runtime.consumer_count() == 1
     })
     .await;
     assert!(runtime.diagnostics().contains("partition_slots=3"));
 
     // Stopping the table that never activated returns its admission and does
-    // not wait for a dispatcher that never saw it.
+    // not wait for a task that was never started.
     runtime.unregister_pending_source(&stuck.config);
     for task in &stuck.tasks {
         tokio::time::timeout(Duration::from_secs(5), task.shutdown())
@@ -708,7 +715,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
 // Stop and flush are scoped to one table
 // ---------------------------------------------------------------------------
 
-/// FLA-244: stopping one table on the shared dispatcher seals only that table's
+/// FLA-244: stopping one table of a runtime seals only that table's
 /// partitions; another table's mutable segment is untouched, and a manual flush
 /// of that other table is just as narrow. Also: a shutdown with buffered rows
 /// commits them.
@@ -823,11 +830,10 @@ async fn wait_for_rows_to_settle(source: &Source, quiet: Duration) -> u64 {
 }
 
 /// FLA-244 D3: when the table's seal lock is held (a `.load`, or another
-/// partition sealing), a due partition pauses instead of growing past
-/// `max_segment_bytes`; other tables keep flowing; it resumes and seals as soon
-/// as the lock frees. Every record sits in the topic before the table starts, so
-/// the first ones reach the task through the consumer's main queue ahead of the
-/// partition split: none of them is lost or ingested twice.
+/// partition sealing), a due partition waits instead of growing past
+/// `max_segment_bytes`; other tables keep loading; it saves and carries on as
+/// soon as the lock frees. Every record sits in the topic before the table
+/// starts, so batches are larger than a segment: none is lost or taken twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_once() {
     let broker = redpanda::Broker::start().await;
@@ -916,30 +922,30 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
     runtime.shutdown().await.unwrap();
 }
 
-/// A time-due flush never waits for the table's seal lock: the processing lane
-/// serves every table of the node, so a `.load` holding the lock must not stop
-/// another table's admission. The due partition seals once the lock is released.
+/// FLA-279: a save that takes long holds up its own partition only. The first
+/// table's commit fails and is retried for seven seconds; the second table
+/// loads meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
+async fn a_table_whose_save_is_blocked_does_not_stop_another_table() {
     let broker = redpanda::Broker::start().await;
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
-    let (due_topic, flowing_topic) = ("due-held", "due-flowing");
-    broker.create_topic(due_topic, 1).await;
+    let (blocked_topic, flowing_topic) = ("blocked-save", "blocked-flowing");
+    broker.create_topic(blocked_topic, 1).await;
     broker.create_topic(flowing_topic, 1).await;
     let brokers = broker.brokers();
-    let due = register(
+    let blocked = register(
         &runtime,
         &warehouse,
         brokers,
         &Spec {
-            table: "due",
-            topic: due_topic,
+            table: "blocked",
+            topic: blocked_topic,
             partitions: &[0],
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_duration = Some(Duration::from_millis(300)),
+        |config| config.max_rows_per_segment = 1,
     )
     .await;
     let flowing = register(
@@ -956,41 +962,106 @@ async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
         |_| {},
     )
     .await;
-    runtime.start_source(&due.config).unwrap();
+    let uuid = warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("blocked")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    warehouse
+        .sink
+        .fence_table_generation("blocked", &uuid)
+        .unwrap();
+    runtime.start_source(&blocked.config).unwrap();
     runtime.start_source(&flowing.config).unwrap();
-    produce(&broker, due_topic, 0, 0..1).await;
-    wait_until("the due table to buffer a record", || {
-        due.stats(0).rows_ingested() == 1
+    produce(&broker, blocked_topic, 0, 0..1).await;
+    wait_until("the record that makes the save due", || {
+        blocked.stats(0).rows_ingested() == 1
     })
     .await;
 
-    let seal = due.provider.seal_lock().lock_owned().await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let flowing_last = produce(&broker, flowing_topic, 0, 0..3).await;
-    wait_until("the other table to keep ingesting", || {
-        flowing.stats(0).rows_ingested() == 3
+    produce(&broker, flowing_topic, 0, 0..50).await;
+    wait_until("the other table to load", || {
+        flowing.stats(0).rows_ingested() == 50
     })
     .await;
-    assert_eq!(flowing.stats(0).source_offset(), flowing_last);
-    assert_eq!(
-        warehouse.committed("due", 0).await,
-        None,
-        "the lock is busy"
+    assert!(
+        !blocked.stats(0).flush_failed(),
+        "the other table loaded while the save was still being retried"
     );
 
-    drop(seal);
-    wait_until("the due partition to seal", || {
-        due.stats(0).durable_offset() == 0
+    wait_until("the blocked save to give up", || {
+        blocked.stats(0).flush_failed()
     })
     .await;
-    assert_eq!(warehouse.committed("due", 0).await, Some(0));
-    due.stop().await;
     flowing.stop().await;
     runtime.shutdown().await.unwrap();
 }
 
-/// FLA-244 major 3: a held partition whose seal fails stops the table like the
-/// unheld path, instead of retrying on every sweep of the shared dispatcher. The
+/// The offset a source reports as read never runs ahead of the rows added, so
+/// a save made once it shows a record holds that record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_read_offset_moves_only_after_its_record_is_added() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "read-after-add";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "read_after_add",
+            topic,
+            partitions: &[0],
+            upsert: true,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..1).await;
+    wait_until("the first record", || source.stats(0).source_offset() == 0).await;
+
+    // An upsert add waits for the key index, so holding it holds the add.
+    let manager = Arc::clone(source.manager.as_ref().unwrap());
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _manager = manager.lock().unwrap();
+        held.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    is_held.recv().unwrap();
+    let offset = produce(&broker, topic, 0, 1..2).await;
+    wait_until("the task to receive the record", || {
+        source
+            .health
+            .read()
+            .unwrap()
+            .values()
+            .any(|health| health.latest_offset == Some(offset))
+    })
+    .await;
+    assert_eq!(source.stats(0).source_offset(), 0);
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    wait_until("the second record", || {
+        source.stats(0).source_offset() == offset
+    })
+    .await;
+    assert_eq!(source.stats(0).rows_ingested(), 2);
+    source.stop().await;
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 major 3: a partition that waited for the seal lock and whose seal
+/// then fails stops the table. The
 /// seal fails for real: the table's Iceberg generation is closed while the
 /// partition waits for the lock, as a DROP closes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1097,6 +1168,11 @@ async fn an_oversize_record_stops_the_table_with_the_cause_and_replays_at_a_larg
     .await;
     let (status, error) = small.health("oversize", 0).expect("health");
     assert_eq!(status, "record_cannot_fit");
+    assert_eq!(
+        small.stats(0).source_offset(),
+        0,
+        "the offset read stops at the last record added"
+    );
     let error = error.expect("the cause is reported");
     assert!(error.contains("record cannot fit"), "{error}");
     assert!(error.contains("table=oversize"), "{error}");
@@ -1391,9 +1467,9 @@ async fn populations(warehouse: &Warehouse, table: &str) -> Vec<i64> {
         .collect()
 }
 
-/// Older records that reached the consumer before its partition queue was split
-/// must not overtake newer records of the same key: the last record produced is
-/// the one row an upsert table holds.
+/// Records that were already waiting when the table started reading must not
+/// overtake newer records of the same key: the last record produced is the one
+/// row an upsert table holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn older_records_never_overtake_newer_ones_of_the_same_key() {
     let broker = redpanda::Broker::start().await;
@@ -1419,8 +1495,7 @@ async fn older_records_never_overtake_newer_ones_of_the_same_key() {
     )
     .await;
     runtime.start_source(&source.config).unwrap();
-    // Records produced while the backlog is being consumed travel through the
-    // split queue.
+    // Records produced while the backlog is being consumed.
     redpanda::send(&producer, topic, 0, &record("one-key", 100)).await;
     let final_offset = redpanda::send(&producer, topic, 0, &record("one-key", 101)).await;
     wait_until("the last record", || {
@@ -1470,13 +1545,13 @@ async fn older_records_never_overtake_newer_ones_of_the_same_key() {
     assert_eq!(populations(&warehouse, "native_ordering").await, [102]);
     source.stop().await;
     runtime.shutdown().await.unwrap();
-    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(runtime.consumer_count(), 0);
 }
 
-/// Real shared-consumer partitions, no data-dependent timer progress, and one
-/// independent source that must stay serviceable after the shared source
-/// shuts down: a time-due seal with no further data, a manual flush that drains
-/// every partition, and the release of the shared consumer.
+/// A source of two partitions, no data-dependent timer progress, and one
+/// independent source that must stay serviceable after the first shuts down: a
+/// time-due seal with no further data, a manual flush that drains every
+/// partition, and the release of the partitions' consumers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_time_and_manual_flushes_seal_and_a_shared_shutdown_leaves_an_independent_source_running()
  {
@@ -1517,7 +1592,7 @@ async fn idle_time_and_manual_flushes_seal_and_a_shared_shutdown_leaves_an_indep
     .await;
     runtime.start_source(&shared.config).unwrap();
     runtime.start_source(&idle.config).unwrap();
-    wait_until("both consumers", || runtime.native_queue_counts() == (2, 3)).await;
+    wait_until("both consumers", || runtime.consumer_count() == 3).await;
 
     let first_offset = produce(&broker, topic, 0, 0..1).await;
     let cold_offset = produce(&broker, topic, 1, 0..1).await;
@@ -1544,10 +1619,7 @@ async fn idle_time_and_manual_flushes_seal_and_a_shared_shutdown_leaves_an_indep
     for task in &shared.tasks {
         task.shutdown().await.unwrap();
     }
-    wait_until("the shared consumer to go", || {
-        runtime.native_queue_counts() == (1, 1)
-    })
-    .await;
+    wait_until("the two consumers to go", || runtime.consumer_count() == 1).await;
     assert!(
         !idle.tasks[0].is_completed(),
         "shared shutdown stopped an independent source"
@@ -1561,7 +1633,7 @@ async fn idle_time_and_manual_flushes_seal_and_a_shared_shutdown_leaves_an_indep
     .await;
     idle.stop().await;
     runtime.shutdown().await.unwrap();
-    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(runtime.consumer_count(), 0);
 }
 
 /// FLA-214: the read-ahead's fetch limit is small, so a single record can be
@@ -1665,7 +1737,7 @@ async fn multi_partition_ingestion_consumes_all_partitions() {
     .await;
     runtime.start_source(&a.config).unwrap();
     runtime.start_source(&b.config).unwrap();
-    wait_until("both consumers", || runtime.native_queue_counts() == (2, 5)).await;
+    wait_until("both consumers", || runtime.consumer_count() == 5).await;
     wait_until("the hot backlog to start", || {
         a.stats(0).rows_ingested() >= 50
     })
@@ -1688,7 +1760,7 @@ async fn multi_partition_ingestion_consumes_all_partitions() {
     a.stop().await;
     b.stop().await;
     runtime.shutdown().await.unwrap();
-    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(runtime.consumer_count(), 0);
     assert_eq!(warehouse.committed("table_a", 0).await, Some(1999));
     assert_eq!(warehouse.committed("table_b", 0).await, Some(1999));
     assert_eq!(a.count().await, 2001);
@@ -2245,18 +2317,20 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
         .fence_table_generation("failing", &uuid)
         .unwrap();
     assert!(source.writer.flush().await.is_err());
-    // Whichever partition sees the failed writer first reports the failure and
-    // stops the table; the other is reported stopped.
+    // Only partition 0 had rows to save. Which partition's task sees the failed
+    // writer first does not change what either reports.
     wait_until("the failed save to stop the table", || {
-        let mut statuses: Vec<String> = (0..2)
-            .filter_map(|partition| source.health("failing", partition))
-            .map(|(status, _)| status)
-            .collect();
-        statuses.sort();
-        statuses == ["persistence_failed", "stopped"]
+        let status = |partition| {
+            source
+                .health("failing", partition)
+                .map(|(status, _)| status)
+        };
+        status(0).as_deref() == Some("persistence_failed")
+            && status(1).as_deref() == Some("stopped")
     })
     .await;
-    assert!(source.stats(0).flush_failed() || source.stats(1).flush_failed());
+    assert!(source.stats(0).flush_failed());
+    assert!(!source.stats(1).flush_failed());
 
     drop_table(&warehouse, "failing")
         .await
@@ -2569,7 +2643,7 @@ async fn a_load_saves_a_partition_that_started_after_the_load_began() {
             ],
         )
         .unwrap();
-        late.claim().await.unwrap().append(&row, 5).unwrap();
+        late.write(&row, 5).await.unwrap();
         drop(seal);
     };
     tokio::join!(load, open).0.unwrap();
@@ -2703,4 +2777,355 @@ async fn a_position_commit_that_fails_once_is_retried() {
     stop(&source, &runtime).await;
     // The broker outlives the tasks that read it.
     drop(broker);
+}
+
+// ---------------------------------------------------------------------------
+// One batch of a partition's records (FLA-279). No broker: a topic cannot hand
+// out an offset that goes back inside what one read takes, so the records and
+// their offsets are given to the batch step directly.
+// ---------------------------------------------------------------------------
+
+/// A table with one partition open and no task reading it.
+async fn batch_table(
+    node: &Node,
+    warehouse: &Warehouse,
+    table: &str,
+    upsert: bool,
+    tune: impl FnOnce(&mut IngestionConfig),
+) -> (Source, PartitionBatches) {
+    let source = register(
+        node,
+        warehouse,
+        unused_brokers(),
+        &Spec {
+            table,
+            topic: table,
+            partitions: &[],
+            upsert,
+            resume: None,
+        },
+        tune,
+    )
+    .await;
+    let writer = source.writer.open_partitions(0..1).unwrap().remove(0);
+    let batches = PartitionBatches::new(writer, table.to_owned(), table.to_owned());
+    (source, batches)
+}
+
+fn records(payloads: &[(i64, String)]) -> Vec<Record<'_>> {
+    payloads
+        .iter()
+        .map(|(offset, payload)| (*offset, payload.as_bytes()))
+        .collect()
+}
+
+fn numbered(cities: &[&str]) -> Vec<(i64, String)> {
+    (0..)
+        .zip(cities)
+        .map(|(offset, city)| (offset, record(city, offset)))
+        .collect()
+}
+
+/// A value its column cannot hold costs its own record only, in a column with or
+/// without a timezone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_timestamp_is_skipped_and_its_partition_carries_on() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    for (table, timezone) in [("plain_time", None), ("zoned_time", Some("UTC".into()))] {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new(
+                "at",
+                DataType::Timestamp(TimeUnit::Millisecond, timezone),
+                false,
+            ),
+        ]));
+        let spec = Spec {
+            table,
+            topic: table,
+            partitions: &[],
+            upsert: false,
+            resume: None,
+        };
+        let source =
+            register_with_schema(&node, &warehouse, unused_brokers(), &schema, &spec, |_| {}).await;
+        let writer = source.writer.open_partitions(0..1).unwrap().remove(0);
+        let mut batches = PartitionBatches::new(writer, table.to_owned(), table.to_owned());
+        let payloads: Vec<(i64, String)> = (0..)
+            .zip([("a", "1"), ("b", "\"garbage\""), ("c", "2")])
+            .map(|(offset, (city, at))| (offset, format!(r#"{{"city":"{city}","at":{at}}}"#)))
+            .collect();
+        let skipped = AtomicU64::new(0);
+
+        batches.add(&records(&payloads), &skipped).await.unwrap();
+        let next = [(3, r#"{"city":"d","at":3}"#.to_owned())];
+        batches.add(&records(&next), &skipped).await.unwrap();
+
+        assert_eq!(skipped.load(Ordering::Relaxed), 1, "{table}");
+        assert_eq!(cities(&source).await, ["a", "c", "d"], "{table}");
+    }
+    node.shutdown().await.unwrap();
+}
+
+/// A save that fails while the table stops for an offset that went back is
+/// reported on the partition whose rows it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_save_while_stopping_for_an_offset_is_reported() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "back-unsaved";
+    broker.create_topic(topic, 2).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "back_unsaved",
+            topic,
+            partitions: &[0, 1],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    // Partition 1 already holds offset 100, so the topic's offset 0 goes back.
+    let ahead = source.writer.open_partitions(1..2).unwrap().remove(0);
+    let rows = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(StringArray::from(vec!["ahead"])),
+            Arc::new(StringArray::from(vec!["US"])),
+            Arc::new(Int64Array::from(vec![1])),
+        ],
+    )
+    .unwrap();
+    ahead.write(&rows, 100).await.unwrap();
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..3).await;
+    wait_until("the rows of the first partition", || {
+        source.stats(0).rows_ingested() == 3
+    })
+    .await;
+    let uuid = warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("back_unsaved")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    warehouse
+        .sink
+        .fence_table_generation("back_unsaved", &uuid)
+        .unwrap();
+
+    produce(&broker, topic, 1, 0..1).await;
+    wait_until("the table to stop", || {
+        source
+            .health("back_unsaved", 1)
+            .is_some_and(|(status, _)| status == "offset_went_back")
+    })
+    .await;
+
+    let (status, _) = source.health("back_unsaved", 0).expect("health");
+    assert_eq!(status, "persistence_failed");
+    assert!(source.stats(0).flush_failed());
+    assert!(source.tasks[0].shutdown().await.is_err());
+    runtime.shutdown().await.unwrap();
+}
+
+/// A save made from outside the task, as `.flush` makes one, that fails stops a
+/// partition that has nothing to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_partition_reports_a_save_that_failed_without_it() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "quiet-failed-save";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "quiet_failed_save",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..1).await;
+    wait_until("the record", || source.stats(0).source_offset() == 0).await;
+    // Long enough for the end of the partition to have been reported too: from
+    // then on nothing arrives.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let uuid = warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("quiet_failed_save")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    warehouse
+        .sink
+        .fence_table_generation("quiet_failed_save", &uuid)
+        .unwrap();
+
+    source.writer.flush().await.expect_err("the save fails");
+
+    wait_until("the partition to report it", || {
+        source
+            .health("quiet_failed_save", 0)
+            .is_some_and(|(status, _)| status == "persistence_failed")
+    })
+    .await;
+    assert!(source.tasks[0].shutdown().await.is_err());
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_makes_one_key_store_commit_and_the_last_record_of_a_key_wins() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (source, mut batches) = batch_table(&node, &warehouse, "one_commit", true, |_| {}).await;
+    let store = Arc::clone(source.manager.as_ref().unwrap().lock().unwrap().store());
+    let payloads = numbered(&["a", "b", "a", "c", "a"]);
+    let before = store.sequence_number();
+
+    let skipped = AtomicU64::new(0);
+    batches.add(&records(&payloads), &skipped).await.unwrap();
+
+    assert_eq!(
+        store.sequence_number() - before,
+        1,
+        "one commit for the batch"
+    );
+    assert_eq!(populations_by_city(&source).await, ["a=4", "b=1", "c=3"]);
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_record_in_the_middle_of_a_batch_is_skipped_on_its_own() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (source, mut batches) = batch_table(&node, &warehouse, "malformed", false, |_| {}).await;
+    let mut payloads = numbered(&["a", "b", "c", "d"]);
+    payloads[1].1 = "not json".to_owned();
+    payloads[2].1 = "[1]".to_owned();
+
+    let skipped = AtomicU64::new(0);
+    batches.add(&records(&payloads), &skipped).await.unwrap();
+
+    assert_eq!(skipped.load(Ordering::Relaxed), 2);
+    assert_eq!(cities(&source).await, ["a", "d"]);
+    source.writer.flush().await.unwrap();
+    assert_eq!(warehouse.committed("malformed", 0).await, Some(3));
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offset_that_goes_back_in_a_batch_keeps_the_records_before_it() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (source, mut batches) = batch_table(&node, &warehouse, "went_back", false, |_| {}).await;
+    let mut payloads = numbered(&["a", "b", "c", "d", "e"]);
+    payloads[3].0 = 1;
+
+    let skipped = AtomicU64::new(0);
+    let error = batches
+        .add(&records(&payloads), &skipped)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BatchError::OffsetWentBack { offset: 1, last: 2 }),
+        "{error:?}"
+    );
+    assert_eq!(cities(&source).await, ["a", "b", "c"]);
+    node.shutdown().await.unwrap();
+}
+
+/// The batch's first record is checked against the last one taken, although its
+/// last record is past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_that_starts_before_the_last_offset_adds_nothing() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (source, mut batches) = batch_table(&node, &warehouse, "stale_start", false, |_| {}).await;
+    let skipped = AtomicU64::new(0);
+    let taken = vec![(10, record("z", 0))];
+    batches.add(&records(&taken), &skipped).await.unwrap();
+    let payloads = vec![(5, record("a", 1)), (20, record("b", 2))];
+
+    let error = batches
+        .add(&records(&payloads), &skipped)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            BatchError::OffsetWentBack {
+                offset: 5,
+                last: 10
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(cities(&source).await, ["z"]);
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_no_segment_can_hold_is_named_with_its_offset() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (source, mut batches) = batch_table(&node, &warehouse, "too_large", false, |config| {
+        config.max_segment_bytes = LIMIT;
+    })
+    .await;
+    let large = "L".repeat(1024 * 1024);
+    let payloads = numbered(&["a", "b", &large, "c"]);
+
+    let skipped = AtomicU64::new(0);
+    let error = batches
+        .add(&records(&payloads), &skipped)
+        .await
+        .unwrap_err();
+
+    let BatchError::CannotFit(error) = error else {
+        panic!("{error:?}");
+    };
+    assert!(error.to_string().contains("offset=2 "), "{error}");
+    assert_eq!(cities(&source).await, ["a", "b"]);
+    node.shutdown().await.unwrap();
+}
+
+/// A batch that does not fit the rows left in the segment saves it first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_past_the_segments_row_limit_saves_the_segment_first() {
+    let node = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (source, mut batches) = batch_table(&node, &warehouse, "row_limit", false, |config| {
+        config.max_rows_per_segment = 5;
+    })
+    .await;
+    let payloads = numbered(&["a", "b", "c", "d", "e", "f"]);
+    let records = records(&payloads);
+
+    let skipped = AtomicU64::new(0);
+    batches.add(&records[..3], &skipped).await.unwrap();
+    batches.add(&records[3..], &skipped).await.unwrap();
+
+    assert_eq!(warehouse.committed("row_limit", 0).await, Some(2));
+    assert_eq!(cities(&source).await, ["a", "b", "c", "d", "e", "f"]);
+    node.shutdown().await.unwrap();
 }

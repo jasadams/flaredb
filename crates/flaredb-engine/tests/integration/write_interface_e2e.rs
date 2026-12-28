@@ -17,6 +17,7 @@ use flaredb_engine::health::{RecoveryStatus, mark, status_nonblocking};
 use flaredb_engine::iceberg_file_catalog::FileCatalog;
 use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::ingestion::config::IngestionConfig;
+use flaredb_engine::ingestion::transform::{TransformConfig, TransformExpression};
 use flaredb_engine::star_tree::StarTreeConfig;
 use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation};
 use flaredb_engine::table_settings::TableSettings;
@@ -274,6 +275,46 @@ async fn a_panic_in_a_save_nobody_is_waiting_for_fails_the_writer() {
     let after = partition.write(&batch(&[("b", 1)]), 1).await;
     assert!(matches!(after, Err(WriteError::Failed(_))), "{after:?}");
     assert_eq!(partition.saved_offset(), None);
+    database.engine.shutdown().await;
+}
+
+/// A save that waited its turn behind one that failed writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_queued_behind_a_failed_save_writes_nothing() {
+    let mut database = Database::new().await;
+    database.create("queued", false).await;
+    let writer = database.writer("queued", SegmentLimits::default()).await;
+    let partitions = partitions(&writer, 2);
+    for partition in &partitions {
+        partition.write(&batch(&[("a", 1)]), 0).await.unwrap();
+    }
+
+    let (reached, committing) = tokio::sync::oneshot::channel();
+    let (queued, second_is_queued) = std::sync::mpsc::channel();
+    database.commits.before_next_update(move || {
+        reached.send(()).unwrap();
+        second_is_queued.recv().unwrap();
+        panic!("injected into a save");
+    });
+    let (first, second) = tokio::join!(partitions[0].flush(), async {
+        committing.await.unwrap();
+        let waiting = partitions[1].flush();
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err(),
+            "the save did not wait its turn"
+        );
+        queued.send(()).unwrap();
+        waiting.await
+    });
+
+    assert!(matches!(first, Err(WriteError::Failed(_))), "{first:?}");
+    assert!(matches!(second, Err(WriteError::Failed(_))), "{second:?}");
+    assert_eq!(partitions[1].saved_offset(), None);
+    assert!(!partitions[1].stats().save_failed());
+    assert_eq!(database.saved("queued").await, Vec::<String>::new());
     database.engine.shutdown().await;
 }
 
@@ -698,4 +739,139 @@ async fn a_streaming_table_opens_without_a_connector() {
         "{refused:#}"
     );
     engine.shutdown().await;
+}
+
+/// A batch is measured as it is stored, derived columns included: one that would
+/// not fit with them saves the segment first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_is_measured_with_its_derived_columns() {
+    const ROWS: usize = 300;
+    let text: Vec<String> = (0..2 * ROWS).map(|row| format!("{row:0>1000}")).collect();
+    let rows: Vec<(&str, i64)> = text.iter().map(|city| (city.as_str(), 1)).collect();
+    let limits = SegmentLimits {
+        max_bytes: 1024 * 1024,
+        ..SegmentLimits::default()
+    };
+    let cities = |rows: &[(&str, i64)]| {
+        let schema = Arc::new(Schema::new(vec![Field::new("city", DataType::Utf8, false)]));
+        let column = StringArray::from_iter_values(rows.iter().map(|row| row.0));
+        RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap()
+    };
+
+    let mut database = Database::new().await;
+    let schema = Schema::new(vec![Field::new("city", DataType::Utf8, false)]);
+    let settings = TableSettings {
+        transforms: Some(vec![TransformConfig {
+            derived_column: "copy".to_owned(),
+            expression: TransformExpression::Substr {
+                column: "city".to_owned(),
+                start: 0,
+                length: 1_000,
+            },
+        }]),
+        ..TableSettings::default()
+    };
+    database
+        .engine
+        .create_table("derived", &schema, settings)
+        .await
+        .unwrap();
+    let writer = database.writer("derived", limits).await;
+    let partition = partitions(&writer, 1).remove(0);
+
+    partition.write(&cities(&rows[..ROWS]), 0).await.unwrap();
+    assert_eq!(partition.stats().saves(), 0, "the first batch fits");
+    partition.write(&cities(&rows[ROWS..]), 1).await.unwrap();
+
+    assert_eq!(partition.stats().saves(), 1);
+    assert_eq!(
+        partition.saved_offset(),
+        Some(0),
+        "the second batch went into a new segment"
+    );
+    database.engine.shutdown().await;
+}
+
+/// A segment whose rows were all replaced has nothing to seal. Its position is
+/// committed once and later rows go into a new segment, not on top of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_segment_of_replaced_rows_gives_way_to_an_empty_one() {
+    const ROWS: usize = 1_000;
+    let cities: Vec<String> = (0..ROWS).map(|row| row.to_string()).collect();
+    let full: Vec<(&str, i64)> = cities.iter().map(|city| (city.as_str(), 1)).collect();
+    let full = batch(&full);
+    let limits = SegmentLimits {
+        max_rows: ROWS,
+        ..SegmentLimits::default()
+    };
+    let mut database = Database::new().await;
+    database.create("replaced", true).await;
+    let writer = database.writer("replaced", limits).await;
+    let parts = partitions(&writer, 3);
+    parts[2].write(&batch(&[("z", 1)]), 0).await.unwrap();
+
+    // Hold the table's turn to save while both partitions fill a segment with
+    // the same keys: the first one's rows are replaced before it saves them.
+    let (held, release) = database.commits.hold_after_next_update();
+    let spawn_write = |partition: &PartitionWriter| {
+        let (partition, full) = (partition.clone(), full.clone());
+        tokio::spawn(async move { partition.write(&full, 1).await })
+    };
+    let holding = parts[2].clone();
+    let holding = tokio::spawn(async move { holding.flush().await });
+    held.await.unwrap();
+    let first = spawn_write(&parts[0]);
+    wait_for_rows(&parts[0], 1_000).await;
+    let second = spawn_write(&parts[1]);
+    wait_for_rows(&parts[1], 1_000).await;
+    release.send(()).unwrap();
+    holding.await.unwrap().unwrap();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(parts[0].saved_offset(), Some(1));
+    assert_eq!(parts[0].stats().saves(), 1, "the position");
+
+    parts[0].write(&batch(&[("c", 1)]), 2).await.unwrap();
+    assert_eq!(parts[0].stats().saves(), 1, "the new segment is not full");
+
+    writer.flush().await.unwrap();
+    // The full batch once, with "c" and "z".
+    assert_eq!(database.saved("replaced").await.len(), ROWS + 2);
+    database.engine.shutdown().await;
+}
+
+/// The same for a segment that fell due by its age: afterwards nothing is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_segment_of_replaced_rows_is_not_due_again() {
+    let age = Duration::from_secs(10);
+    let limits = SegmentLimits {
+        max_duration: Some(age),
+        ..SegmentLimits::default()
+    };
+    let mut database = Database::new().await;
+    database.create("aged", true).await;
+    let writer = database.writer("aged", limits).await;
+    let parts = partitions(&writer, 2);
+    parts[0].write(&batch(&[("a", 1)]), 0).await.unwrap();
+    parts[1].write(&batch(&[("a", 2)]), 0).await.unwrap();
+    tokio::time::sleep(age).await;
+
+    assert_eq!(parts[0].save_due().await.unwrap(), None);
+    assert_eq!(parts[0].saved_offset(), Some(0));
+    assert_eq!(parts[0].stats().saves(), 1, "the position");
+
+    writer.flush().await.unwrap();
+    assert_eq!(database.saved("aged").await, ["a=2"]);
+    database.engine.shutdown().await;
+}
+
+/// Wait until `partition` has accepted `rows` rows.
+async fn wait_for_rows(partition: &PartitionWriter, rows: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while partition.stats().rows_written() < rows {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

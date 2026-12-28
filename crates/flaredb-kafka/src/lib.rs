@@ -6,6 +6,7 @@
 //! handed to the engine as its
 //! [`StreamConnector`](flaredb_engine::write::StreamConnector).
 
+pub mod batch;
 pub mod connector;
 pub mod deserialize;
 pub mod read_ahead;

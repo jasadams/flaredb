@@ -3,7 +3,7 @@
 //!
 //! `FlareDB` never reads blindly off a topic. librdkafka may hold only a small,
 //! fixed read-ahead per partition ([`KafkaReadAhead`]), and more is fetched only
-//! when the ingestion lane takes what it already has. When the lane is slow (for
+//! when the partition's task takes what it already has. When the task is slow (for
 //! example while a segment seals) the queue and read-ahead fill and fetching
 //! stops by itself; the messages wait in Kafka. Nothing checks or throttles at
 //! run time.
@@ -75,7 +75,7 @@ use anyhow::{Context, Result};
 
 use flaredb_engine::ingestion::config::check_kafka_read_ahead;
 
-/// Default read-ahead per partition: a few MiB, enough to keep one ingest lane
+/// Default read-ahead per partition: a few MiB, enough to keep a partition's task
 /// fed at the FLA-214 measured rate without holding a topic's backlog.
 pub const DEFAULT_KAFKA_READ_AHEAD_BYTES: usize = 4 * 1024 * 1024;
 
@@ -86,7 +86,7 @@ const FETCH_DIVISOR: usize = 4;
 
 /// Record size that turns the read-ahead byte setting into a message count.
 /// FLA-214's 47,000 value bytes held 80 messages of the ~590 B FLA-200 events;
-/// the same ratio at a few MiB keeps a lane fed at the measured rate.
+/// the same ratio at a few MiB keeps a task fed at the measured rate.
 const READ_AHEAD_RECORD_BYTES: usize = 590;
 
 /// A partition's Kafka read-ahead and the librdkafka limits derived from it.
@@ -128,8 +128,8 @@ impl KafkaReadAhead {
 
     /// The librdkafka configuration this read-ahead maps onto.
     ///
-    /// `queued.max.messages.kbytes` is per partition because `FlareDB` splits
-    /// one partition queue per source, and it counts value bytes only.
+    /// `queued.max.messages.kbytes` is per partition because each partition has
+    /// its own consumer, and it counts value bytes only.
     /// `queued.min.messages` is the read-ahead in records of the FLA-200 event
     /// size: it keeps the queue from draining before the next fetch and it caps
     /// the message count, so it is the only limit on keys. The fetch limits are

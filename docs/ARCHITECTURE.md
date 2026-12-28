@@ -266,10 +266,10 @@ All of it is counted in the shared memory pool under the consumer `star-tree-bui
 nothing is set aside. A seal, a `.load` and the background rebuild are never refused (the segment
 is already committed to Iceberg): a full pool is over-committed and queries spill or fail until it
 fits. That over-commit is at most the number of builds running at once times
-the peak of one. The server runs at most three at once: one streaming seal (Kafka has one
-processing lane for the node, `crates/flaredb-kafka/src/task.rs`), one background rebuild, and one
-`.load` (only the REPL issues it, and it runs one command at a time). A program that writes its own
-rows adds one for each table it is saving at once. The pool's peak for one build is 21 MB for a 262,145-row segment
+the peak of one. A streaming table saves one segment at a time (its seal lock), and tables save
+side by side, so the server can run one seal build for each ingesting table, plus one background
+rebuild and one `.load` (only the REPL issues it, and it runs one command at a time). A program
+that writes its own rows adds one for each table it is saving at once. The pool's peak for one build is 21 MB for a 262,145-row segment
 with 4.8 million tree rows, equal to the live heap it adds; process memory rose by about 50 MB,
 the difference being freed pages the allocator keeps. A 1,000,000-row `.load` adds about 140 MB of
 process memory. Not counted
@@ -300,7 +300,10 @@ files are removed. The segment is then published without the star-tree and retri
     resends everything after it. A save that fails leaves the position where it was and closes the
     writer to further rows.
   - Back-pressure: a partition has one segment taking rows, and `write` waits while that segment
-    is saved. `try_ready` never waits, for a caller serving many partitions from one task.
+    is saved. A segment that a batch would take past its row or byte limit is saved first.
+    `save_due` saves a segment that has reached a limit and tells a caller with nothing to write
+    when its age will next make it due. A segment whose rows were all replaced has nothing to
+    seal: only its position is committed, and an empty segment takes its place.
   - A save that has started runs to its end in its own task, so dropping the call that waited for
     it cannot leave rows committed and not published. `flush` saves everything; `close`,
     `.stop` and `Engine::shutdown` refuse new rows, then save.
@@ -310,8 +313,19 @@ files are removed. The segment is then published without the star-tree and retri
   hands it the table's writer, and saves and closes that writer itself. Without a connector such
   a table opens and answers queries, `/health` says why nothing arrives, and `.ingest` is refused.
 - **Kafka** (`crates/flaredb-kafka`). `KafkaConnector` (`src/connector.rs`) runs one
-  `IngestionRuntime` for the node, which consumes through `rdkafka` `StreamConsumer`s and
-  dispatches partitions to the writers (`src/task.rs`). The format is JSON
+  `IngestionRuntime` for the node. Each partition has its own `rdkafka` `StreamConsumer` and its
+  own task (`src/task.rs`), so no table or partition takes turns with another: a partition that
+  waits for a save holds up only itself. The task takes the records already waiting, at most
+  1,000 (or `max_rows_per_segment`) and about 1 MiB of payload, never waiting for more, and adds
+  them as one batch (`src/batch.rs`): one decode, one append, one key-store commit for an upsert
+  table. A task with nothing to read also waits for its writer to fail, so a save made without
+  it (`.flush`) that fails is reported at once. A malformed record, one with a value its column cannot hold among them, is skipped and
+  counted on its own. A batch the writer refuses before
+  changing anything, as too large or not accepted by the table's transforms, is added in halves,
+  down to the record at fault. Every record's offset is checked; if one goes back, the records
+  before it are kept. Loading runs on the server's one async runtime, beside queries: decoding and
+  appending run in `block_in_place` and the task yields after each batch, and nothing limits how
+  many partitions load at once. The format is JSON
   (`MessageFormat::Json`, `src/deserialize.rs`). No offset is stored apart from the data:
   ingestion resumes one past the offset each partition last committed (`resume_ingestion`,
   `start_ingestion_pipeline` in the engine's `src/engine/recovery.rs`). `--load-tables` and `.table`
@@ -331,10 +345,12 @@ files are removed. The segment is then published without the star-tree and retri
   that maps it onto librdkafka (`queued.max.messages.kbytes` at the setting's value,
   `queued.min.messages` at the setting divided by the ~590 B FLA-200 record,
   `fetch.max.bytes`/`fetch.message.max.bytes`/`message.max.bytes` at a quarter of it,
-  `fetch.queue.backoff.ms` 1). FlareDB does not read blindly: the dispatcher takes one record
+  `fetch.queue.backoff.ms` 1). FlareDB does not read blindly: a partition's task takes one batch
   at a time, so when it is slow (for example during a seal) the queue fills and librdkafka
   stops fetching by itself; messages wait in Kafka. Nothing checks or pauses at run time.
-  A partition's Kafka client memory is not part of the ingestion reservation: it lives in
+  Each partition has its own Kafka client. Measured idle on macOS (32 partitions against 1),
+  each further client adds 4 threads and about 0.75 MiB of resident memory, before any
+  read-ahead is filled. A partition's Kafka client memory is not part of the ingestion reservation: it lives in
   the headroom `--memory-limit` leaves outside the pool (75% of the machine's memory by default).
   What a partition's client typically holds at a given read-ahead is measured in
   `read_ahead.rs`: about 9 MiB for 4 MiB of 100 B values and 7-11 MiB for 4 MiB of gzip batches. Keys are
@@ -362,8 +378,7 @@ files are removed. The segment is then published without the star-tree and retri
   brokers for the topic's partition count every `--ingestion-metadata-refresh-secs`
   (default 10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer
   refreshes its metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
-  has no fixed registry: its dispatcher starts with the first table and takes sources as they
-  are activated. A missing topic shows in `/health` and `.status` as `waiting_for_topic`; a
+  has no fixed registry: it starts each partition's task as its table is activated. A missing topic shows in `/health` and `.status` as `waiting_for_topic`; a
   broker, metadata or capacity failure shows as `error` and is retried on the next refresh.
   One table's state never affects another's. FlareDB never creates the topic.
 - **Ingestion health** (`/health`, `crates/flaredb-engine/src/health.rs`). A table is listed by
@@ -376,8 +391,7 @@ files are removed. The segment is then published without the star-tree and retri
   is cleared by its next record or end of partition; librdkafka reports an end only once per
   offset, so a partition with nothing new keeps the error until a record arrives. A failure
   (`error`, `offset_went_back`, `record_cannot_fit`, `persistence_failed`,
-  `publication_failed`, `internal`, `native_source_identity_failed`) makes `/health`
-  `degraded`; the HTTP status stays 200. When one partition's failure stops the whole table,
+  `publication_failed`) makes `/health` `degraded`; the HTTP status stays 200. When one partition's failure stops the whole table,
   the others are `stopped`. `.stop` and `.drop` remove the table's entries.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
   memory per partition in Arrow builders and serves query snapshots. String columns use a
@@ -646,7 +660,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata
-  watcher adds a partition. The dispatcher seals inline, so no successor fills during a seal;
+  watcher adds a partition. A partition saves before it takes more rows, so no successor fills
+  during a seal;
   the `2 ×` covers the segment being sealed and its dictionary-encoded capture (plus the sorted
   chunks taken from it when the sort column is unordered). An out-of-order sort column adds its
   sort key and sort scratch during the seal (the merged key, `sort_to_indices`' temporary
@@ -689,13 +704,18 @@ primary-key columns, optional comparison column). It is merge-on-write:
     fjall holds a writer after its batch, for the table it wrote only, while that table has 4
     sealed memtables or 30 level-0 runs (slowing it from 20). The limit is not
     exact: each writer already past the check adds its batch, and the flushed copies fjall
-    keeps until the next rotation can hold memtables above their share: with one table being
-    written, up to the limit plus two batches, because the active memtable and the kept copy can
-    each pass half the share by the batch written after the check. Measured at 64 MiB with
-    32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
+    keeps can hold memtables above their share. fjall frees an old copy only when a later
+    rotation cleans up old versions, so a flush still running at the next rotation leaves two
+    copies beside the active memtable. With one table written by one writer that is up to the
+    limit plus half the memtables' share and three batches (about 1.25 times the limit when a
+    batch is small beside it), because each of the three memtables can pass half the share by
+    the batch written after the check. It does not grow further, and every memtable held is
+    charged to the pool. Many tables written at once: read from the code, not measured.
+    Measured at 64 MiB with 32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
     cache at 81 to 88 MB; one and eight writers stayed inside the limit. The server writes keys
-    from its one ingestion lane and from `.load`, so only a few write at once; while the lane
-    waits, no table ingests.
+    from each upsert partition's task (one write per batch) and from `.load`, so up to one writer
+    per upsert partition can be past the check at once; one that waits holds up its own
+    partition.
   - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks
     from a flush that finishes after the last write are charged at the next one.
   - The startup rebuild reserves 16 B per committed row from the pool while it runs. When the
