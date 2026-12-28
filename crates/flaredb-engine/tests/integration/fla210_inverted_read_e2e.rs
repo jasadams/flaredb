@@ -135,19 +135,7 @@ async fn a_damaged_file_fails_the_query_and_is_rebuilt_once_deleted() {
     let mut engine = open(root.path()).await;
     assert_answers(&engine).await;
     engine.resume();
-    let rebuilt = std::slice::from_ref(&file);
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while index_files(&engine).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the deleted index is rebuilt");
-    assert!(
-        index_files(&engine)
-            .iter()
-            .all(|(f, _)| !rebuilt.contains(f))
-    );
+    wait_rebuilt(&engine, std::slice::from_ref(&file)).await;
     assert_counts_from_the_index(&engine).await;
     assert_answers(&engine).await;
     close(engine).await;

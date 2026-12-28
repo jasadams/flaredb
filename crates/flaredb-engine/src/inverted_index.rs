@@ -98,7 +98,7 @@ impl InvertedIndex {
                 continue;
             };
             let data_type = schema.field(col_idx).data_type();
-            if !is_indexable(data_type) {
+            if !is_indexable_type(data_type) {
                 tracing::warn!(
                     "unsupported data type {data_type} for inverted index — skipping column \
                      '{col_name}'"
@@ -323,7 +323,14 @@ impl InvertedDirectory {
         let mut magic = [0; MAGIC.len()];
         file.read_exact_at(&mut magic, 0)
             .context("failed to read magic bytes")?;
-        if OLDER_MAGIC.contains(&&magic) {
+        // A current file with a damaged version byte still ends as a current
+        // one, and is an error rather than an older file.
+        let mut end = [0; MAGIC.len()];
+        if let Some(end_at) = file_len.checked_sub(MAGIC.len() as u64) {
+            file.read_exact_at(&mut end, end_at)
+                .context("failed to read the closing magic bytes")?;
+        }
+        if OLDER_MAGIC.contains(&&magic) && &end != MAGIC {
             tracing::debug!("inverted index of an older format is not read");
             return Ok(Self {
                 columns: Vec::new(),
@@ -519,26 +526,6 @@ fn unreadable(path: &Path, error: &anyhow::Error) -> anyhow::Error {
 /// `-0.0` equal to `0.0`, and adding positive zero gives both the same text.
 pub(crate) fn float_key<T: std::ops::Add<Output = T> + Default + ToString>(value: T) -> String {
     (value + T::default()).to_string()
-}
-
-/// Whether [`add_array_to_value_map`] can index a column of this type.
-const fn is_indexable(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-    )
 }
 
 /// Extract string values from an Arrow array and insert into the value map.
@@ -919,6 +906,14 @@ mod tests {
                 let rows: Vec<u32> = found.unwrap().iter().flatten().collect();
                 assert_eq!(rows, [0, 3], "byte {at} changed the answer");
             }
+        }
+        // A current file whose version byte now names an older format.
+        for older in OLDER_MAGIC {
+            let mut changed = whole.clone();
+            changed[..older.len()].copy_from_slice(older);
+            std::fs::write(&path, changed).unwrap();
+            let error = failure(&path);
+            assert!(error.contains("Delete that file and restart"), "{error}");
         }
     }
 

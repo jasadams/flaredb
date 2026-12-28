@@ -92,8 +92,8 @@ impl CacheableIndex for RangeBitmap {
 pub struct IndexLruCache<T: CacheableIndex> {
     inner: Mutex<LruCacheInner<T>>,
     /// Count of disk loads (cache misses) since construction. A miss is any
-    /// `get_or_load` call that read the index from disk rather than returning
-    /// a resident `Arc`. Used to assert index-load behavior in tests (the
+    /// `get_or_load` or `get_or_load_open` call that read the index from disk
+    /// rather than returning a resident `Arc`. Used to assert index-load behavior in tests (the
     /// CLAUDE.md query-path rule): a query that never touches a given index
     /// leaves this at its prior value, and a retained cache produces zero new
     /// misses on a repeated query.
@@ -191,41 +191,22 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<T>> {
         let cache_name = T::cache_name();
 
-        // Profiling: timing fields are nanosecond-cheap and always computed;
-        // emission is gated by the `query_profile` tracing target. Enable with
-        // `RUST_LOG=query_profile=debug`.
-        let t_lock = std::time::Instant::now();
-
         // Bind hits and loads to the selected immutable file generation.
         // Storage snapshot callers hold their replacement barrier across this
         // lookup; cache callers outside that barrier still reject raced fills.
         let generation = IndexFileGeneration::read(idx_path)?;
 
         // Phase 1: Check cache (fast path).
+        if let Some(value) = self.cached(idx_path, &generation)? {
+            return Ok(value);
+        }
         {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
-            let lock_wait_us = t_lock.elapsed().as_micros();
-
-            if let Some(entry) = inner.entries.get(idx_path)
-                && entry.generation.as_ref() == Some(&generation)
+            let mut inner = self.lock()?;
+            if inner
+                .entries
+                .get(idx_path)
+                .is_some_and(|entry| entry.generation.as_ref() != Some(&generation))
             {
-                let arc = Arc::clone(&entry.value);
-                touch_access_order(&mut inner.access_order, idx_path);
-                drop(inner);
-                tracing::debug!(
-                    target: "query_profile",
-                    cache = cache_name,
-                    event = "hit",
-                    lock_wait_us,
-                    path = %idx_path.display(),
-                    "index cache get_or_load",
-                );
-                return Ok(arc);
-            }
-            if inner.entries.contains_key(idx_path) {
                 anyhow::ensure!(
                     IndexFileGeneration::read(idx_path)? == generation,
                     "{cache_name} index generation changed during cache lookup: {}",
@@ -235,27 +216,14 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             }
         } // Lock dropped here.
 
-        // Phase 2: Load from disk without holding the lock. This is the cache
-        // miss — count it for index-load assertions in tests.
-        self.miss_count.fetch_add(1, Ordering::Relaxed);
-        let t_disk = std::time::Instant::now();
-        let index = T::load_from_path(idx_path).with_context(|| {
-            format!("failed to load {cache_name} index: {}", idx_path.display())
+        // Phase 2: Load from disk without holding the lock.
+        let (value, byte_size) = self.load_missed(idx_path, || {
+            T::load_from_path(idx_path).with_context(|| {
+                format!("failed to load {cache_name} index: {}", idx_path.display())
+            })
         })?;
-        let disk_load_us = t_disk.elapsed().as_micros();
-        let byte_size = index.estimated_byte_size();
-        let arc = Arc::new(index);
-        tracing::debug!(
-            target: "query_profile",
-            cache = cache_name,
-            event = "miss",
-            disk_load_us,
-            byte_size,
-            path = %idx_path.display(),
-            "index cache get_or_load",
-        );
 
-        self.insert_loaded(idx_path, generation, arc, byte_size)
+        self.insert_loaded(idx_path, generation, value, byte_size)
     }
 
     /// [`Self::get_or_load`] for a caller that holds the file open: the cached
@@ -270,23 +238,48 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         if let Some(value) = self.cached(idx_path, &generation)? {
             return Ok(value);
         }
-        self.miss_count.fetch_add(1, Ordering::Relaxed);
-        let value = Arc::new(load()?);
+        let (value, byte_size) = self.load_missed(idx_path, load)?;
         admit(
             &mut *self.lock()?,
             idx_path,
             LruEntry {
                 value: Arc::clone(&value),
-                byte_size: value.estimated_byte_size(),
+                byte_size,
                 generation: Some(generation),
             },
         );
         Ok(value)
     }
 
+    /// A cache miss: the value `load` reads, and its size. Misses are counted
+    /// for the index-load assertions in tests.
+    fn load_missed(
+        &self,
+        idx_path: &Path,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<(Arc<T>, usize)> {
+        self.miss_count.fetch_add(1, Ordering::Relaxed);
+        let t_disk = std::time::Instant::now();
+        let value = load()?;
+        let byte_size = value.estimated_byte_size();
+        tracing::debug!(
+            target: "query_profile",
+            cache = T::cache_name(),
+            event = "miss",
+            disk_load_us = t_disk.elapsed().as_micros(),
+            byte_size,
+            path = %idx_path.display(),
+            "index cache load",
+        );
+        Ok((Arc::new(value), byte_size))
+    }
+
     /// The resident value of `key`, if it was read from `generation`.
     fn cached(&self, key: &Path, generation: &IndexFileGeneration) -> Result<Option<Arc<T>>> {
+        // Emitted only with `RUST_LOG=query_profile=debug`.
+        let t_lock = std::time::Instant::now();
         let mut inner = self.lock()?;
+        let lock_wait_us = t_lock.elapsed().as_micros();
         let value = inner
             .entries
             .get(key)
@@ -296,6 +289,16 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             touch_access_order(&mut inner.access_order, key);
         }
         drop(inner);
+        if value.is_some() {
+            tracing::debug!(
+                target: "query_profile",
+                cache = T::cache_name(),
+                event = "hit",
+                lock_wait_us,
+                path = %key.display(),
+                "index cache hit",
+            );
+        }
         Ok(value)
     }
 
@@ -322,10 +325,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             idx_path.display()
         );
         // Phase 3: Re-acquire lock and insert (check for concurrent load).
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
+        let mut inner = self.lock()?;
 
         // Check again under the cache lock before replacing an entry. A new
         // generation may have been admitted between our stat and this lock.
@@ -403,8 +403,8 @@ impl<T: CacheableIndex> IndexLruCache<T> {
 
     /// Total number of disk loads (cache misses) since construction.
     ///
-    /// A miss is any `get_or_load` call that read the index from disk rather
-    /// than returning a resident `Arc`. This is monotonic and never decreases.
+    /// A miss is any `get_or_load` or `get_or_load_open` call that read the
+    /// index from disk rather than returning a resident `Arc`. This is monotonic and never decreases.
     /// Used by index-path tests to assert that a query does NOT load a given
     /// index (count stays flat) and that a retained cache serves a repeated
     /// query without new disk loads (no new misses).

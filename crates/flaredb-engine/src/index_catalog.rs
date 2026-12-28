@@ -268,8 +268,7 @@ pub enum IndexStatus {
 /// `PathBuf`-keyed cache is not locked into the trait surface.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ArtifactLocation {
-    /// Local sidecar file (today's model). The cache loads it via the existing
-    /// `CacheableIndex::load_from_path`.
+    /// Local sidecar file (today's model). The cache of its kind loads it.
     LocalFile(PathBuf),
     /// Object-store artifact (Phase 5+ separate index store). Not loaded in
     /// Phase 1; included so the type is migration-stable.
