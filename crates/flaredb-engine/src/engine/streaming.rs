@@ -347,7 +347,11 @@ pub async fn handle_stop(
         }
         bail!("no active ingestion for table '{table_name}'");
     };
-    if let Err(stop_error) = active.stop().await {
+    let stopped = active.stop().await;
+    // Nothing reads the table any more, so it has no ingestion to report. A
+    // failed stop's rebuild records its own error below.
+    let unreported = crate::health::clear_table_health(&state.health_registry, table_name);
+    if let Err(stop_error) = stopped {
         // A failed stop still finishes the stop: the rows past the committed
         // offset are discarded (Kafka replays them) and only then is the
         // reservation released. The exception is a poisoned registry lock or a
@@ -355,6 +359,7 @@ pub async fn handle_stop(
         // because the dropped source would release anyway, and the error names
         // both failures. The table can be ingested again.
         let cleared = clear_stopped_table(table_name, data_dir, catalog, state).await;
+        let cleared = unreported.and(cleared);
         active.writer.release_memory();
         return Err(match cleared {
             Ok(()) => stop_error,
@@ -363,6 +368,8 @@ pub async fn handle_stop(
             ),
         });
     }
+
+    unreported?;
 
     // The unsealed segments a stop leaves behind (read once the tasks have
     // ended, so a successor or a partition added meanwhile is in the list): a

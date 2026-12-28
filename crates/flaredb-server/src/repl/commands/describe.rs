@@ -13,7 +13,9 @@ use iceberg::writer::file_writer::location_generator::{
 use flaredb_engine::catalog::{Catalog, SegmentMetadata, TableMetadata};
 use flaredb_engine::engine::indexes::{configured_index_hash, indexed_segments};
 use flaredb_engine::engine::tables::{Rows, published_contents, saved_data_bytes};
-use flaredb_engine::health::{WAITING_FOR_TOPIC, is_table_entry, unavailable_tables};
+use flaredb_engine::health::{
+    CONNECTING, TableHealth, WAITING_FOR_TOPIC, is_table_entry, unavailable_tables,
+};
 use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::index_state::SidecarKind;
 use flaredb_engine::inverted_index::is_indexable_type;
@@ -443,18 +445,18 @@ fn ingestion_lines(
     let state = if config.stopped {
         format!("stopped{resume}")
     } else if let Some(active) = repl_state.active_ingestions.get(table_name) {
-        // Every entry is this run's: a source starts with none. A partition is
-        // `consuming`, or names what stopped it.
+        // Every entry is this run's: a source starts with none.
+        let connecting = health.iter().any(|health| health.status == CONNECTING);
         let waiting = health
             .iter()
             .any(|health| health.status == WAITING_FOR_TOPIC);
-        let failed = health
-            .iter()
-            .any(|health| !matches!(health.status.as_str(), "consuming" | WAITING_FOR_TOPIC));
+        let failed = health.iter().any(TableHealth::is_failure);
         if failed {
             "error".to_owned()
         } else if waiting {
             "waiting for the topic".to_owned()
+        } else if connecting {
+            CONNECTING.to_owned()
         } else {
             format!("running ({} partitions)", active.partition_count())
         }
@@ -834,11 +836,7 @@ mod tests {
             .await
             .expect_err("the failed partition is reported");
         server.run(".ingest profile-events profiles").await?;
-        let resumed = server.describe("profiles").await?;
-        assert!(
-            resumed.contains("State:       running (1 partitions)"),
-            "{resumed}"
-        );
+        let resumed = described(&server, "profiles", "State:       running (1 partitions)").await?;
         assert!(!resumed.contains("Last error"), "{resumed}");
         assert!(
             server
@@ -994,10 +992,38 @@ mod tests {
 
         // The command the line gives resumes it.
         server.run(".ingest profile-events profiles").await?;
-        let resumed = server.describe("profiles").await?;
+        let resumed = described(&server, "profiles", "State:       running (2 partitions)").await?;
+        assert!(!resumed.contains("Last error"), "{resumed}");
+
+        // A partition the broker has not answered for. This one has no task, so
+        // nothing changes its entry.
+        server
+            .state
+            .health_registry
+            .write()
+            .expect("health")
+            .insert(
+                "profiles:p7".to_owned(),
+                flaredb_engine::health::TableHealth::new("connecting", Some(7), None),
+            );
+        let connecting = server.describe("profiles").await?;
         assert!(
-            resumed.contains("State:       running (2 partitions)"),
-            "{resumed}"
+            connecting.contains("State:       connecting"),
+            "{connecting}"
+        );
+        // An error from receiving does not stop a partition, so `.status` does
+        // not list it as stopped.
+        server
+            .state
+            .health_registry
+            .write()
+            .expect("health")
+            .get_mut("profiles:p7")
+            .expect("entry")
+            .error = Some("broker transport failure".to_owned());
+        assert!(
+            crate::repl::commands::ingestion::partition_errors(&server.state, "profiles")
+                .is_empty()
         );
 
         server.run(".stop profiles").await?;

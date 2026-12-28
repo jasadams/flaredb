@@ -351,6 +351,19 @@ pub(crate) fn recover_ingestions_tracked(
         return Ok(());
     }
 
+    // Tables are started one at a time, so list every one of them now. Its
+    // source replaces the entry; a failed start replaces it with the error.
+    for (table_name, _) in &tables_to_recover {
+        state
+            .health_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .insert(
+                table_name.clone(),
+                crate::health::TableHealth::new(crate::health::CONNECTING, None, None),
+            );
+    }
+
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
         match resume_ingestion(ctx, data_dir, catalog, state, &table_name, &config) {
@@ -456,14 +469,7 @@ pub(crate) fn record_ingestion_failure(
         .map_err(|error| anyhow::anyhow!("ingestion health poisoned: {error}"))?
         .insert(
             table_name.to_owned(),
-            crate::health::TableHealth {
-                status: "error".to_owned(),
-                last_flush_at: None,
-                flush_count: 0,
-                latest_offset: None,
-                partition: None,
-                error: Some(format!("{error:#}")),
-            },
+            crate::health::TableHealth::new("error", None, Some(format!("{error:#}"))),
         );
     Ok(())
 }

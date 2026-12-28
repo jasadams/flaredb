@@ -480,12 +480,12 @@ async fn health_check(
 
     // Derive overall status: "degraded" if any table is still recovering or
     // unavailable, any
-    // ingestion has an error, OR any background task has panicked/errored;
-    // "healthy" otherwise.
+    // ingestion has failed (`TableHealth::is_failure`), OR any background task
+    // has panicked/errored; "healthy" otherwise. The HTTP status stays 200.
     let has_recovering = recovery_snapshot
         .values()
         .any(|s| matches!(s, RecoveryStatus::Recovering | RecoveryStatus::Unavailable));
-    let has_ingestion_error = ingestion_snapshot.values().any(|h| h.status == "error");
+    let has_ingestion_error = ingestion_snapshot.values().any(TableHealth::is_failure);
     let has_task_error = task_health_snapshot
         .values()
         .any(|h| h.status == "panicked" || h.status == "error");
@@ -1179,14 +1179,7 @@ mod tests {
             let mut registry = state.ingestion_health.write().expect("write lock");
             registry.insert(
                 "broken_table".to_owned(),
-                TableHealth {
-                    status: "error".to_owned(),
-                    last_flush_at: None,
-                    flush_count: 0,
-                    latest_offset: None,
-                    partition: Some(0),
-                    error: Some("disk full".to_owned()),
-                },
+                TableHealth::new("error", Some(0), Some("disk full".to_owned())),
             );
         }
 

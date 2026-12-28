@@ -40,7 +40,7 @@ use polling::{Probe, ReceiverProbe};
 
 use crate::deserialize::deserialize_json_batch;
 use crate::read_ahead::KafkaReadAhead;
-use flaredb_engine::health::HealthRegistry;
+use flaredb_engine::health::{CONNECTING, CONSUMING, HealthRegistry, STOPPED, TableHealth};
 use flaredb_engine::ingestion::config::IngestionConfig;
 use flaredb_engine::write::{PartitionStats, PartitionWriter, Permit, WriteError};
 
@@ -104,6 +104,9 @@ struct LoopContext {
     /// partition sealing). This partition stays paused until its seal succeeds;
     /// other tables and partitions keep flowing.
     seal_hold: AtomicBool,
+    /// The health entry holds an error from receiving, to be cleared when the
+    /// broker next answers for the partition.
+    receive_failed: AtomicBool,
     /// Index of this partition's consumer in the dispatcher's consumer list.
     consumer_slot: usize,
     stats: Arc<IngestionStats>,
@@ -563,6 +566,9 @@ fn build_native_group(
             .set("auto.offset.reset", "earliest")
             .set("allow.auto.create.topics", "false")
             .set("fetch.wait.max.ms", "100")
+            // Reaching the end of a partition is the broker's answer for one
+            // that has no records to read.
+            .set("enable.partition.eof", "true")
             .create()
             .context("failed to create pooled Kafka consumer")?;
         let consumer = Arc::new(consumer);
@@ -672,10 +678,17 @@ fn retire_released_sources(
     }
 }
 
+/// Stop every partition of `table`. Those that had not failed themselves are
+/// reported as stopped.
 fn stop_table(contexts: &[LoopContext], stopped: &mut [bool], table: &str) {
     for (ctx, stopped) in contexts.iter().zip(stopped) {
         if ctx.config.table_name == table {
             *stopped = true;
+            IngestionTask::update_health(ctx, |health| {
+                if !health.is_failure() {
+                    STOPPED.clone_into(&mut health.status);
+                }
+            });
         }
     }
 }
@@ -730,6 +743,7 @@ impl IngestionTask {
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
             seal_hold: AtomicBool::new(false),
+            receive_failed: AtomicBool::new(false),
             consumer_slot: 0,
             stats: Arc::clone(&stats),
             config,
@@ -739,7 +753,18 @@ impl IngestionTask {
             health_registry,
         };
 
+        let partition = ctx.partition;
+        let key = format!("{}:p{partition}", ctx.config.table_name);
+        let health_registry = Arc::clone(&ctx.health_registry);
+        let mut health = TableHealth::new(CONNECTING, Some(partition), None);
+        health.writer = Some(ctx.writer.stats());
         runtime.register(ctx)?;
+        // Listed from here on. Nothing reads the partition before its source
+        // is activated, which the caller does after this.
+        health_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .insert(key, health);
 
         Ok(Self {
             shutdown,
@@ -787,23 +812,33 @@ impl IngestionTask {
         &self.stats
     }
 
-    /// Update the health registry entry for this table.
-    fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut flaredb_engine::health::TableHealth)) {
+    /// Update the partition's health entry. It is added when the partition
+    /// starts and removed when its table is stopped or dropped, and never added
+    /// back from here.
+    fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut TableHealth)) {
         if let Ok(mut registry) = ctx.health_registry.write() {
             let key = format!("{}:p{}", ctx.config.table_name, ctx.partition);
-            let entry =
-                registry
-                    .entry(key)
-                    .or_insert_with(|| flaredb_engine::health::TableHealth {
-                        status: "consuming".to_owned(),
-                        last_flush_at: None,
-                        flush_count: 0,
-                        latest_offset: None,
-                        partition: Some(ctx.partition),
-                        error: None,
-                    });
-            f(entry);
+            if let Some(entry) = registry.get_mut(&key) {
+                f(entry);
+            }
         }
+    }
+
+    /// The broker answered for the partition, with a record or with its end.
+    /// `offset` is the record's.
+    fn broker_answered(ctx: &LoopContext, offset: Option<i64>) {
+        let recovered = ctx.receive_failed.swap(false, Ordering::Relaxed);
+        Self::update_health(ctx, |health| {
+            if health.status == CONNECTING {
+                CONSUMING.clone_into(&mut health.status);
+            }
+            if recovered {
+                health.error = None;
+            }
+            if offset.is_some() {
+                health.latest_offset = offset;
+            }
+        });
     }
 
     /// Exactly one native record and one decode/append/persistence lane are
@@ -930,10 +965,13 @@ impl IngestionTask {
             };
             let record = match probe.poll(queue.recv()) {
                 Probe::Ready(Ok(record)) => record,
-                Probe::Ready(Err(KafkaError::PartitionEOF(_))) | Probe::Empty | Probe::Retry => {
+                Probe::Ready(Err(KafkaError::PartitionEOF(_))) => {
+                    Self::broker_answered(ctx, None);
                     continue;
                 }
+                Probe::Empty | Probe::Retry => continue,
                 Probe::Ready(Err(error)) => {
+                    ctx.receive_failed.store(true, Ordering::Relaxed);
                     Self::update_health(ctx, |h| h.error = Some(error.to_string()));
                     continue;
                 }
@@ -941,7 +979,7 @@ impl IngestionTask {
             processed_data = true;
             let offset = record.offset();
             ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-            Self::update_health(ctx, |h| h.latest_offset = Some(offset));
+            Self::broker_answered(ctx, Some(offset));
             let delivery = Self::process_delivered_record(
                 ctx,
                 permit,
@@ -1117,6 +1155,18 @@ impl IngestionTask {
         }
         let record = match polling::main_probe(|| probe.poll(consumer.recv())) {
             Probe::Ready(Ok(record)) => record,
+            Probe::Ready(Err(KafkaError::PartitionEOF(partition))) => {
+                // A consumer reads one topic, so the partition names the source.
+                if let Some((_, ctx)) = queues.iter().zip(contexts).find(|(queue, ctx)| {
+                    ctx.partition == partition
+                        && queue
+                            .as_ref()
+                            .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
+                }) {
+                    Self::broker_answered(ctx, None);
+                }
+                return Probe::Retry;
+            }
             Probe::Ready(Err(error)) => {
                 tracing::warn!("Kafka control queue: {error}");
                 // A consumed error/EOF is progress, not an empty queue. Older
@@ -1210,7 +1260,7 @@ impl IngestionTask {
     ) {
         let ctx = &contexts[index];
         ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-        Self::update_health(ctx, |health| health.latest_offset = Some(offset));
+        Self::broker_answered(ctx, Some(offset));
         let delivery = match ctx.writer.claim().await {
             Ok(permit) => Self::process_delivered_record(ctx, permit, payload, offset),
             Err(error) => {
@@ -1372,7 +1422,6 @@ impl IngestionTask {
             }
             Err(error) => return Err(error.into()),
         }
-        Self::update_health(ctx, |h| "consuming".clone_into(&mut h.status));
         Ok(())
     }
 }

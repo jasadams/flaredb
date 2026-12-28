@@ -86,16 +86,14 @@ pub fn handle_status(repl_state: &EngineState) {
 }
 
 /// What stopped each partition that stopped, in partition order.
-fn partition_errors(repl_state: &EngineState, table_name: &str) -> Vec<String> {
+pub(super) fn partition_errors(repl_state: &EngineState, table_name: &str) -> Vec<String> {
     let Ok(health) = repl_state.health_registry.read() else {
         return Vec::new();
     };
     let mut stopped: Vec<_> = health
         .iter()
         .filter(|(name, entry)| {
-            is_table_entry(name, table_name)
-                && entry.partition.is_some()
-                && entry.status != "consuming"
+            is_table_entry(name, table_name) && entry.partition.is_some() && entry.is_failure()
         })
         .filter_map(|(_, entry)| {
             let error = entry.error.as_deref()?;

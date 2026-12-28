@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use tokio::sync::Notify;
 
 use crate::task::{IngestionRuntime, IngestionTask, TopicMetadata};
-use flaredb_engine::health::{HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
+use flaredb_engine::health::{CONNECTING, HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
 use flaredb_engine::ingestion::config::IngestionConfig;
 use flaredb_engine::ingestion::reservation::IngestReservationError;
 use flaredb_engine::write::{PartitionWriter, TableWriter};
@@ -113,6 +113,7 @@ impl LiveSource {
     /// is recorded in the table's health instead, because the topic may appear
     /// later.
     pub fn refresh_now(&self, metadata: &TopicMetadata) -> Result<()> {
+        self.report(CONNECTING, None)?;
         self.apply_probe(tokio::task::block_in_place(|| metadata.partitions()))
     }
 
@@ -246,14 +247,7 @@ impl LiveSource {
             .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
             .insert(
                 self.spec.config.table_name.clone(),
-                TableHealth {
-                    status: status.to_owned(),
-                    last_flush_at: None,
-                    flush_count: 0,
-                    latest_offset: None,
-                    partition: None,
-                    error,
-                },
+                TableHealth::new(status, None, error),
             );
         Ok(())
     }
