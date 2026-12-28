@@ -2737,7 +2737,7 @@ async fn batch_table(
     (source, batches)
 }
 
-fn records<'a>(payloads: &'a [(i64, String)]) -> Vec<Record<'a>> {
+fn records(payloads: &[(i64, String)]) -> Vec<Record<'_>> {
     payloads
         .iter()
         .map(|(offset, payload)| (*offset, payload.as_bytes()))
