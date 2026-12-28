@@ -302,7 +302,8 @@ files are removed. The segment is then published without the star-tree and retri
   - Back-pressure: a partition has one segment taking rows, and `write` waits while that segment
     is saved. A segment that a batch would take past its row or byte limit is saved first.
     `save_due` saves a segment that has reached a limit and tells a caller with nothing to write
-    when its age will next make it due.
+    when its age will next make it due. A segment whose rows were all replaced has nothing to
+    seal: only its position is committed, and an empty segment takes its place.
   - A save that has started runs to its end in its own task, so dropping the call that waited for
     it cannot leave rows committed and not published. `flush` saves everything; `close`,
     `.stop` and `Engine::shutdown` refuse new rows, then save.
@@ -317,7 +318,9 @@ files are removed. The segment is then published without the star-tree and retri
   waits for a save holds up only itself. The task takes the records already waiting, at most
   1,000 (or `max_rows_per_segment`) and about 1 MiB of payload, never waiting for more, and adds
   them as one batch (`src/batch.rs`): one decode, one append, one key-store commit for an upsert
-  table. A malformed record is skipped and counted on its own. A batch the writer refuses before
+  table. A task with nothing to read also waits for its writer to fail, so a save made without
+  it (`.flush`) that fails is reported at once. A malformed record, one with a value its column cannot hold among them, is skipped and
+  counted on its own. A batch the writer refuses before
   changing anything, as too large or not accepted by the table's transforms, is added in halves,
   down to the record at fault. Every record's offset is checked; if one goes back, the records
   before it are kept. Loading runs on the server's one async runtime, beside queries: decoding and
@@ -388,8 +391,7 @@ files are removed. The segment is then published without the star-tree and retri
   is cleared by its next record or end of partition; librdkafka reports an end only once per
   offset, so a partition with nothing new keeps the error until a record arrives. A failure
   (`error`, `offset_went_back`, `record_cannot_fit`, `persistence_failed`,
-  `publication_failed`, `internal`, `native_source_identity_failed`) makes `/health`
-  `degraded`; the HTTP status stays 200. When one partition's failure stops the whole table,
+  `publication_failed`) makes `/health` `degraded`; the HTTP status stays 200. When one partition's failure stops the whole table,
   the others are `stopped`. `.stop` and `.drop` remove the table's entries.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
   memory per partition in Arrow builders and serves query snapshots. String columns use a

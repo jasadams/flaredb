@@ -82,6 +82,12 @@ impl PartitionBatches {
         &self.writer
     }
 
+    /// The offset of the last record added or skipped, or the saved one.
+    #[must_use]
+    pub const fn last_offset(&self) -> Option<i64> {
+        self.last_offset
+    }
+
     /// Add `records`, in offset order. A malformed record is skipped and counted
     /// in `skipped`; the rest are added. Returns why the last skipped batch was
     /// refused, when a refusal says more than the count.

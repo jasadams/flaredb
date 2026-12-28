@@ -214,7 +214,7 @@ impl Rig {
         self.segment.lock().expect("segment slot").clone()
     }
 
-    /// One record's admission, as the Kafka task does it.
+    /// One batch's admission, as a partition writer does it.
     fn append(&self, first_row: i64) {
         let rows = batch(self.kind, first_row, BATCH_ROWS);
         let offset = first_row + BATCH_ROWS - 1;

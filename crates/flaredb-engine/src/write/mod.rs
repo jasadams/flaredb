@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryPool;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, watch};
 
 use crate::catalog::Catalog;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
@@ -113,6 +113,7 @@ pub struct PartitionStats {
     saved_offset: AtomicI64,
     /// When the last save completed, in milliseconds since the Unix epoch.
     saved_at: AtomicI64,
+    save_failed: AtomicBool,
 }
 
 /// `saved_at` before any save.
@@ -135,6 +136,7 @@ impl PartitionStats {
                 None => NO_OFFSET,
             }),
             saved_at: AtomicI64::new(NEVER_SAVED),
+            save_failed: AtomicBool::new(false),
         }
     }
 
@@ -153,6 +155,11 @@ impl PartitionStats {
         Some(self.saved_at.load(Ordering::Relaxed))
             .filter(|millis| *millis != NEVER_SAVED)
             .and_then(DateTime::from_timestamp_millis)
+    }
+
+    /// Whether a save of this partition failed, which fails its writer.
+    pub fn save_failed(&self) -> bool {
+        self.save_failed.load(Ordering::Relaxed)
     }
 
     /// The offset of the last row Iceberg holds.
@@ -217,7 +224,7 @@ struct TableCore {
     /// Set by [`TableWriter::close`], once everything was saved.
     saved_at_close: AtomicBool,
     /// Why saving failed, once it has.
-    failure: Mutex<Option<String>>,
+    failure: watch::Sender<Option<String>>,
     partitions: Mutex<Vec<Arc<Partition>>>,
 }
 
@@ -277,7 +284,7 @@ impl TableWriter {
                 aborted: AtomicBool::new(false),
                 refusals: AtomicUsize::new(0),
                 saved_at_close: AtomicBool::new(false),
-                failure: Mutex::new(None),
+                failure: watch::Sender::new(None),
                 partitions: Mutex::new(Vec::new()),
             }),
         })
@@ -511,11 +518,7 @@ impl TableCore {
         if self.aborted.load(Ordering::Acquire) {
             return Err(WriteError::Closed);
         }
-        let failure = self
-            .failure
-            .lock()
-            .map_err(|e| WriteError::Other(anyhow::anyhow!("writer state poisoned: {e}")))?
-            .clone();
+        let failure = self.failure.borrow().clone();
         if let Some(failure) = failure {
             return Err(WriteError::Failed(anyhow::anyhow!(
                 "an earlier save failed: {failure}"
@@ -549,7 +552,19 @@ impl TableCore {
                 || segment.estimated_bytes() >= limits.max_bytes)
     }
 
-    /// Add one batch to the partition and publish it to readers.
+    /// The rows the segment takes for `batch`: with the table's derived columns.
+    fn transform(&self, batch: &RecordBatch) -> Result<RecordBatch, WriteError> {
+        match &self.parts.transforms {
+            Some(transforms) if batch.num_rows() > 0 => {
+                crate::blocking::in_place(|| apply_transforms(batch, transforms))
+                    .map_err(WriteError::Rejected)
+            }
+            _ => Ok(batch.clone()),
+        }
+    }
+
+    /// Add one transformed batch to the partition and publish it to readers: the
+    /// whole batch or none of it.
     fn append(
         &self,
         partition: &Partition,
@@ -566,13 +581,7 @@ impl TableCore {
             return Err(WriteError::OffsetNotIncreasing { offset, last });
         }
         let parts = &self.parts;
-        let batch = match &parts.transforms {
-            Some(transforms) => {
-                apply_transforms(batch, transforms).map_err(WriteError::Rejected)?
-            }
-            None => batch.clone(),
-        };
-        self.check_size(&batch)?;
+        self.check_size(batch)?;
         Admission::new(
             &parts.provider,
             &state.segment,
@@ -580,7 +589,7 @@ impl TableCore {
             &parts.bitmap_registry,
             &parts.table_name,
         )
-        .append(&batch, offset)
+        .append(batch, offset)
         .map_err(WriteError::Other)?;
         state.last_offset = Some(offset);
         partition.stats.rows_written.fetch_add(
@@ -635,25 +644,6 @@ impl fmt::Debug for PartitionWriter {
             .field("table", &self.core.parts.table_name)
             .field("partition", &self.partition.id)
             .finish_non_exhaustive()
-    }
-}
-
-/// Leave to add one batch to a partition. Nothing else is added to or saved from
-/// the partition while it is held.
-struct Permit<'a> {
-    core: &'a TableCore,
-    partition: &'a Partition,
-    state: OwnedMutexGuard<PartitionState>,
-}
-
-impl Permit<'_> {
-    /// Add `batch`, whose last row is at `offset` in the source. The whole batch
-    /// is added or none of it, and it is visible to queries on `Ok`.
-    fn append(mut self, batch: &RecordBatch, offset: i64) -> Result<(), WriteError> {
-        let (core, partition) = (self.core, self.partition);
-        // Copying a batch into the segment takes a while, and an upsert table's
-        // admission also reads and writes the key index.
-        crate::blocking::in_place(|| core.append(partition, &mut self.state, batch, offset))
     }
 }
 
@@ -712,12 +702,13 @@ impl PartitionWriter {
         self.core.save_to_end(&self.partition, state, seal).await
     }
 
-    fn permit(&self, state: OwnedMutexGuard<PartitionState>) -> Permit<'_> {
-        Permit {
-            core: &self.core,
-            partition: &self.partition,
-            state,
-        }
+    /// Wait until a save of the table has failed, whoever made it: the writer
+    /// takes no more rows from then on, which the next call reports. A caller
+    /// with nothing to write waits for this too.
+    pub async fn failed(&self) {
+        let mut failure = self.core.failure.subscribe();
+        // The sender lives in the core this writer holds.
+        let _ = failure.wait_for(Option::is_some).await;
     }
 
     /// Write `batch`, whose last row is at `offset` in the source, waiting while
@@ -733,7 +724,17 @@ impl PartitionWriter {
     /// # Errors
     /// See [`WriteError`].
     pub async fn write(&self, batch: &RecordBatch, offset: i64) -> Result<(), WriteError> {
-        self.room_for(batch).await?.append(batch, offset)?;
+        // Once, before the segment is asked for room, which the derived columns
+        // take too.
+        let batch = self.core.transform(batch)?;
+        let mut state = self.room_for(&batch).await?;
+        // Copying a batch into the segment takes a while, and an upsert table's
+        // admission also reads and writes the key index.
+        crate::blocking::in_place(|| {
+            self.core
+                .append(&self.partition, &mut state, &batch, offset)
+        })?;
+        drop(state);
         // Save a segment this batch filled. A failure here is reported by the
         // next call, because the batch itself was accepted.
         match self.save_due().await {
@@ -747,13 +748,17 @@ impl PartitionWriter {
         Ok(())
     }
 
-    /// Leave to add `batch`, waiting while the segment has no room for it.
-    async fn room_for(&self, batch: &RecordBatch) -> Result<Permit<'_>, WriteError> {
+    /// The partition, locked for adding `batch`, after waiting while the segment
+    /// has no room for it.
+    async fn room_for(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
         let mut state = self.lock_for_rows().await?;
         if self.core.due(&state.segment) || self.would_overflow(&state.segment, batch)? {
             state = self.save_in_turn(state).await?;
         }
-        Ok(self.permit(state))
+        Ok(state)
     }
 
     /// Whether adding `batch` to a segment that has rows could take it past its

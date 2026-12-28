@@ -255,7 +255,7 @@ impl Rig {
         self.slot(partition).lock().expect("segment slot").clone()
     }
 
-    /// Admit one record at `offset`, as the Kafka task does.
+    /// Admit one batch at `offset`, as a partition writer does.
     fn append(&self, ids: &[i64], values: &[i64], offset: i64) {
         self.append_to(0, ids, values, offset);
     }

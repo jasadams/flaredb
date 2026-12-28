@@ -10,7 +10,7 @@
 //! partition waits for, a save among them, holds up another. The task:
 //!
 //! 1. Saves the partition's segment if it has fallen due
-//! 2. Waits for a record, or for the segment to fall due
+//! 2. Waits for a record, for the segment to fall due, or for a save to fail
 //! 3. Takes the records already waiting behind it, up to a fixed count and size
 //! 4. Adds them as one batch
 //!
@@ -92,7 +92,7 @@ impl IngestionStats {
     /// Whether an error stopped consumption, a failed flush among them
     /// (relaxed read).
     pub fn flush_failed(&self) -> bool {
-        self.failed.load(Ordering::Relaxed)
+        self.failed.load(Ordering::Relaxed) || self.writer.save_failed()
     }
 }
 
@@ -324,9 +324,12 @@ impl PartitionSource {
                 Ok(due) => due,
                 Err(error) => return error.into(),
             };
+            // A save made without this task, by `.flush` say, can fail while
+            // the partition has nothing to read.
             let received = tokio::select! {
                 received = consumer.recv() => received,
                 () = sleep_until(due) => continue,
+                () = self.batches.writer().failed() => continue,
             };
             let first = match received {
                 Ok(message) => message,
@@ -361,9 +364,10 @@ impl PartitionSource {
                 self.broker_answered(last);
             }
             let added = self.batches.add(&records, &self.stats.errors).await;
-            // After the add, so that the offset read never runs ahead of the
-            // rows: a flush made once it shows a record saves that record.
-            if let Some(offset) = last {
+            // After the add, and only as far as it got, so that the offset read
+            // never runs ahead of the rows: a flush made once it shows a record
+            // saves that record.
+            if let Some(offset) = self.batches.last_offset() {
                 self.stats.source_offset.store(offset, Ordering::Release);
             }
             match added {
@@ -407,7 +411,7 @@ impl PartitionSource {
         self.signals.halt.cancel();
         match self.batches.writer().table().flush().await {
             Ok(()) | Err(WriteError::Closed) => {}
-            Err(error) => tracing::error!(table, partition, "{error}"),
+            Err(error) => self.fail_unsaved(&error.into()),
         }
         let error = format!(
             "table '{table}' stopped streaming: topic '{topic}' partition {partition} returned \
@@ -423,6 +427,29 @@ impl PartitionSource {
             "offset_went_back".clone_into(&mut health.status);
             health.error = Some(error);
         });
+    }
+
+    /// Mark the partitions of this table whose save failed, this one or another.
+    fn fail_unsaved(&self, error: &anyhow::Error) {
+        let table = self.config.table_name.as_str();
+        tracing::error!(table, reason = "persistence_failed", "{error:#}");
+        let prefix = format!("{table}:p");
+        if let Ok(mut registry) = self.health_registry.write() {
+            for (key, health) in registry.iter_mut() {
+                let of_table = key
+                    .strip_prefix(&prefix)
+                    .is_some_and(|partition| partition.parse::<i32>().is_ok());
+                if of_table
+                    && health
+                        .writer
+                        .as_ref()
+                        .is_some_and(|writer| writer.save_failed())
+                {
+                    "persistence_failed".clone_into(&mut health.status);
+                    health.error = Some(format!("{error:#}"));
+                }
+            }
+        }
     }
 
     /// Update the partition's health entry. It is added when the partition

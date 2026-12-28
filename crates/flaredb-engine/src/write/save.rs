@@ -11,7 +11,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use futures::FutureExt as _;
 use tokio::sync::OwnedMutexGuard;
 
-use super::{Partition, PartitionState, TableCore, WriteError};
+use super::{Partition, PartitionState, PartitionStats, TableCore, WriteError};
 use crate::iceberg_sink::{OffsetWatermark, PositionDeletes, SegmentWriteConfig};
 use crate::ingestion::flush::{
     SealIndexConfig, SealInput, SealedSegment, seal_segment, streaming_segment_id,
@@ -55,30 +55,38 @@ impl TableCore {
         seal: OwnedMutexGuard<()>,
     ) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
         let (core, saving) = (Arc::clone(self), Arc::clone(partition));
+        let counts = Arc::clone(&partition.stats);
         let save = tokio::spawn(async move {
             // Caught here: the caller may no longer be there to learn of it.
             let saved = AssertUnwindSafe(core.save(&saving, &mut state))
                 .catch_unwind()
                 .await
                 // How far the save got is unknown, so nothing more is written.
-                .unwrap_or_else(|_| Err(core.fail(anyhow::anyhow!("the save panicked"))));
+                .unwrap_or_else(|_| {
+                    Err(core.fail(&saving.stats, anyhow::anyhow!("the save panicked")))
+                });
             drop(seal);
             saved.map(|()| state)
         });
         save.await.unwrap_or_else(|error| {
-            Err(self.fail(anyhow::Error::new(error).context("the save did not finish")))
+            Err(self.fail(
+                &counts,
+                anyhow::Error::new(error).context("the save did not finish"),
+            ))
         })
     }
 
-    /// Fail the writer, and give the error that says why.
-    fn fail(&self, error: anyhow::Error) -> WriteError {
-        match self.failure.lock() {
-            Ok(mut failure) => {
-                failure.get_or_insert_with(|| format!("{error:#}"));
-                WriteError::Failed(error)
-            }
-            Err(poison) => WriteError::Other(anyhow::anyhow!("writer state poisoned: {poison}")),
-        }
+    /// Fail the writer over a save of the partition `stats` counts, and give the
+    /// error that says why.
+    fn fail(&self, stats: &PartitionStats, error: anyhow::Error) -> WriteError {
+        stats.save_failed.store(true, Ordering::Relaxed);
+        // The first failure is the one reported.
+        self.failure.send_if_modified(|failure| {
+            let first = failure.is_none();
+            failure.get_or_insert_with(|| format!("{error:#}"));
+            first
+        });
+        WriteError::Failed(error)
     }
 
     /// Save the partition's segment. The caller holds the table's seal lock.
@@ -101,7 +109,7 @@ impl TableCore {
             );
             return Err(WriteError::Closed);
         }
-        Err(self.fail(error))
+        Err(self.fail(&partition.stats, error))
     }
 
     async fn try_save(&self, partition: &Partition, state: &mut PartitionState) -> Result<()> {
@@ -115,7 +123,8 @@ impl TableCore {
         if frozen.is_empty() && segment.num_rows() > 0 {
             // Every admitted row was replaced, so there is nothing to commit
             // but the position: without it a restart reads these records again,
-            // as newer than the rows that replaced them.
+            // as newer than the rows that replaced them. The segment then
+            // gives way to an empty one, or it would stay due.
             if partition
                 .stats
                 .saved_offset()
@@ -123,6 +132,8 @@ impl TableCore {
             {
                 self.commit_position(partition, latest_offset).await?;
             }
+            state.segment =
+                crate::blocking::in_place(|| self.sealed_publication(&segment).retire_replaced())?;
             return Ok(());
         }
 

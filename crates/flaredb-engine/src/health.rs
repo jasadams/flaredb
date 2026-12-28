@@ -29,8 +29,7 @@ pub struct TableHealth {
     /// Current ingestion status: [`CONNECTING`], [`CONSUMING`], [`STOPPED`],
     /// [`WAITING_FOR_TOPIC`] (the table exists, its topic does not yet), or the
     /// name of a failure: "error", "`offset_went_back`", "`record_cannot_fit`",
-    /// "`persistence_failed`", "`publication_failed`", "internal" or
-    /// "`native_source_identity_failed`".
+    /// "`persistence_failed`" or "`publication_failed`".
     pub status: String,
     /// What the partition's writer has saved, read when the entry is:
     /// `flush_count`, the saves completed since ingestion started, and

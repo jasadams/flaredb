@@ -2184,7 +2184,7 @@ async fn stop_keeps_the_table_settings_across_a_restart_and_ingest_resumes_from_
 }
 
 /// Stopping a table whose source never activated (its topic does not exist)
-/// returns instead of waiting for a dispatcher that never saw it.
+/// returns instead of waiting for a task that was never started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_a_table_waiting_for_its_topic_does_not_hang() {
     let broker = redpanda::Broker::start().await;

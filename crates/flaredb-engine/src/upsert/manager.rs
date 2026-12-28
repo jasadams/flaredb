@@ -824,7 +824,7 @@ fn append_timestamp(
     }
 }
 
-/// What one record's admission works on: the table's live mutable segment, the
+/// What one batch's admission works on: the table's live mutable segment, the
 /// key index (`None` for an append-only table), the validity registry, and the
 /// provider whose snapshot this batch publishes.
 pub struct Admission<'a> {
@@ -877,12 +877,12 @@ impl<'a> Admission<'a> {
         }
     }
 
-    /// Admit one record: append it and invalidate any earlier row with its key.
+    /// Admit one batch: append it and invalidate any earlier row of each key.
     ///
     /// For an upsert table the append, the invalidated rows and the published
-    /// snapshot are one step under the table's writer lock, and it is the
-    /// admission the ingestion task runs for every record. A reader sees the new
-    /// row and the invalidated old row together or neither. On any failure the
+    /// snapshot are one step under the table's writer lock, and it is how every
+    /// written batch is admitted. A reader sees the new rows and the rows they
+    /// invalidate together or neither. On any failure the
     /// append and the index changes are rolled back.
     ///
     /// # Errors

@@ -111,7 +111,7 @@ fn validate_environment_values(rows: Option<&str>, bytes: Option<&str>) -> Resul
 /// Smallest accepted per-partition Kafka read-ahead.
 ///
 /// FLA-236 admitted 256 KiB per partition before the setting existed; below it the derived fetch response
-/// and message count are too small to keep an ingest lane fed.
+/// and message count are too small to keep a partition's task fed.
 pub const MIN_KAFKA_READ_AHEAD_BYTES: usize = 256 * 1024;
 
 /// Largest accepted read-ahead. Larger values multiply the client's buffers and
