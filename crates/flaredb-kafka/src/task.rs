@@ -3,46 +3,47 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Kafka consumer loop: it reads records and writes them into a table
-//! through [`flaredb_engine::write`].
+//! The Kafka consumer loops: one task per partition reads its records in batches
+//! and writes them into a table through [`crate::batch`].
 //!
-//! Each `IngestionTask` identifies one partition. One node-wide dispatcher:
+//! Each partition has its own consumer and its own task, so nothing one
+//! partition waits for, a save among them, holds up another. The task:
 //!
-//! 1. Asks the partition's writer for room, which first runs a save that is due
-//! 2. Polls one record from the partition's split queue
-//! 3. Turns the JSON payload into an Arrow `RecordBatch`
-//! 4. Writes it, with its offset
+//! 1. Saves the partition's segment if it has fallen due
+//! 2. Waits for a record, or for the segment to fall due
+//! 3. Takes the records already waiting behind it, up to a fixed count and size
+//! 4. Adds them as one batch
 //!
-//! Shutdown is cooperative: an `AtomicBool` flag is set and the partition is
-//! retired. Nothing is saved here; whoever holds the table's writer saves it.
+//! Stopping is cooperative, through [`SourceSignals`]. Nothing is saved here;
+//! whoever holds the table's writer saves it.
 
-use rdkafka::consumer::DefaultConsumerContext;
-use rdkafka::consumer::stream_consumer::StreamPartitionQueue;
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use datafusion::arrow::datatypes::SchemaRef;
+use futures::{FutureExt, future};
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::topic_partition_list::Offset;
-use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
-#[path = "task_polling.rs"]
-mod polling;
-use polling::{Probe, ReceiverProbe};
-
-use crate::deserialize::deserialize_json_batch;
+use crate::batch::{BatchError, PartitionBatches, Record};
 use crate::read_ahead::KafkaReadAhead;
 use flaredb_engine::health::{CONNECTING, CONSUMING, HealthRegistry, STOPPED, TableHealth};
 use flaredb_engine::ingestion::config::IngestionConfig;
-use flaredb_engine::write::{PartitionStats, PartitionWriter, Permit, WriteError};
+use flaredb_engine::write::{PartitionStats, PartitionWriter, WriteError};
+
+/// The most records one batch takes.
+const MAX_BATCH_RECORDS: usize = 1_000;
+/// A batch takes no further record once its payloads reach this size.
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
@@ -94,86 +95,6 @@ impl IngestionStats {
         self.failed.load(Ordering::Relaxed)
     }
 }
-
-/// Shared state for the ingestion loop, bundled to keep function signatures
-/// clean (avoids `clippy::too_many_arguments`).
-struct LoopContext {
-    shutdown: Arc<AtomicBool>,
-    completed: Arc<AtomicBool>,
-    /// A seal is due but the table's seal lock is held (a `.load`, or another
-    /// partition sealing). This partition stays paused until its seal succeeds;
-    /// other tables and partitions keep flowing.
-    seal_hold: AtomicBool,
-    /// The health entry holds an error from receiving, to be cleared when the
-    /// broker next answers for the partition.
-    receive_failed: AtomicBool,
-    /// Index of this partition's consumer in the dispatcher's consumer list.
-    consumer_slot: usize,
-    stats: Arc<IngestionStats>,
-    config: IngestionConfig,
-    deser_schema: SchemaRef,
-    /// Where this partition's rows go.
-    writer: PartitionWriter,
-    partition: i32,
-    /// Shared health registry for reporting ingestion status to the
-    /// `/health` endpoint.
-    health_registry: HealthRegistry,
-}
-
-impl LoopContext {
-    /// The first offset to read: one past what is saved.
-    fn start_offset(&self) -> i64 {
-        self.writer.saved_offset().map_or(0, |offset| offset + 1)
-    }
-}
-
-impl Drop for LoopContext {
-    fn drop(&mut self) {
-        self.completed.store(true, Ordering::Release);
-    }
-}
-
-#[derive(Debug)]
-struct MalformedInput(anyhow::Error);
-impl std::fmt::Display for MalformedInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-impl std::error::Error for MalformedInput {}
-
-/// What to do with the partition after one of its records.
-enum Delivery {
-    Continue,
-    /// It was stopped.
-    Stopped,
-    /// The topic's offsets went back: stop the table.
-    OffsetWentBack {
-        offset: i64,
-        last: i64,
-    },
-}
-
-/// A record batch that cannot fit one segment's byte limit.
-#[derive(Debug)]
-struct RecordCannotFit {
-    table: String,
-    topic: String,
-    partition: i32,
-    offset: i64,
-    required: u64,
-    limit: u64,
-}
-impl std::fmt::Display for RecordCannotFit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "record cannot fit: table={} topic={} partition={} offset={} required={} bytes cap=max_segment_bytes {} bytes; a fresh mutable segment cannot hold this record",
-            self.table, self.topic, self.partition, self.offset, self.required, self.limit
-        )
-    }
-}
-impl std::error::Error for RecordCannotFit {}
 
 /// A long-lived metadata client for one ingestion source's topic.
 ///
@@ -249,29 +170,396 @@ impl TopicMetadata {
     }
 }
 
-/// One finite node-wide processing and persistence lane.
+/// The signals that end the partition tasks of one table source.
+#[derive(Debug, Clone, Default)]
+pub struct SourceSignals {
+    /// The source is stopping: its tasks and its metadata watcher end.
+    stop: CancellationToken,
+    /// One partition's failure stopped the whole table.
+    halt: CancellationToken,
+}
+
+impl SourceSignals {
+    /// Ask the source's tasks and watcher to stop, without waiting.
+    pub fn request_stop(&self) {
+        self.stop.cancel();
+    }
+
+    /// Wait until the source is asked to stop.
+    pub async fn stop_requested(&self) {
+        self.stop.cancelled().await;
+    }
+
+    /// Whether the source has been asked to stop.
+    #[must_use]
+    pub fn is_stop_requested(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+}
+
+/// Why a partition's loop ended by itself.
+enum End {
+    /// The writer is closed: whoever closed it, a DROP or a stop, ends the
+    /// stream next.
+    Closed,
+    /// The writer cannot continue, so the whole table stops.
+    TableFailed {
+        reason: &'static str,
+        error: anyhow::Error,
+    },
+    /// This partition cannot continue. What it has not saved is left to be read
+    /// again.
+    PartitionFailed {
+        reason: &'static str,
+        error: anyhow::Error,
+    },
+    /// The topic's offsets went back: stop the table.
+    OffsetWentBack { offset: i64, last: i64 },
+}
+
+impl From<WriteError> for End {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Closed => Self::Closed,
+            WriteError::Failed(error) => Self::TableFailed {
+                reason: "persistence_failed",
+                error,
+            },
+            WriteError::OffsetNotIncreasing { offset, last } => {
+                Self::OffsetWentBack { offset, last }
+            }
+            other => Self::PartitionFailed {
+                reason: "publication_failed",
+                error: other.into(),
+            },
+        }
+    }
+}
+
+impl From<BatchError> for End {
+    fn from(error: BatchError) -> Self {
+        match error {
+            BatchError::OffsetWentBack { offset, last } => Self::OffsetWentBack { offset, last },
+            BatchError::CannotFit(error) => Self::PartitionFailed {
+                reason: "record_cannot_fit",
+                error: error.into(),
+            },
+            BatchError::Decode(error) => Self::PartitionFailed {
+                reason: "publication_failed",
+                error,
+            },
+            BatchError::Write(error) => error.into(),
+        }
+    }
+}
+
+/// What one partition's task works with.
+struct PartitionSource {
+    signals: SourceSignals,
+    completed: Arc<AtomicBool>,
+    /// The health entry holds an error from receiving, to be cleared when the
+    /// broker next answers for the partition.
+    receive_failed: bool,
+    stats: Arc<IngestionStats>,
+    config: IngestionConfig,
+    /// Where this partition's records go.
+    batches: PartitionBatches,
+    partition: i32,
+    /// Shared health registry for reporting ingestion status to the
+    /// `/health` endpoint.
+    health_registry: HealthRegistry,
+}
+
+impl Drop for PartitionSource {
+    fn drop(&mut self) {
+        self.completed.store(true, Ordering::Release);
+    }
+}
+
+impl PartitionSource {
+    /// Read the partition until it is stopped or fails, then give its consumer
+    /// and its admission back.
+    async fn run(mut self, consumer: StreamConsumer, runtime: Arc<IngestionRuntime>) {
+        let signals = self.signals.clone();
+        // A task that is waiting, for a record or for a save, ends at once: a
+        // save that has started still runs to its end.
+        let ended = tokio::select! {
+            biased;
+            () = signals.halt.cancelled() => {
+                self.update_health(|health| {
+                    if !health.is_failure() {
+                        STOPPED.clone_into(&mut health.status);
+                    }
+                });
+                None
+            }
+            () = signals.stop.cancelled() => None,
+            () = runtime.closed.cancelled() => None,
+            ended = AssertUnwindSafe(self.consume(&consumer)).catch_unwind() => Some(ended),
+        };
+        match ended {
+            None => {}
+            Some(Ok(end)) => self.ended(end).await,
+            Some(Err(_)) => {
+                self.batches.writer().abandon();
+                self.fail(
+                    "error",
+                    &anyhow::anyhow!("ingestion processing panic; offset remains replayable"),
+                );
+            }
+        }
+        // Destroying a native consumer blocks.
+        tokio::task::block_in_place(|| drop(consumer));
+        runtime.active_consumers.fetch_sub(1, Ordering::AcqRel);
+        runtime.release_partition(&self);
+    }
+
+    /// Read and add batches until the partition cannot continue.
+    async fn consume(&mut self, consumer: &StreamConsumer) -> End {
+        // A batch is added whole, so it is no larger than a segment may be.
+        let max_records = MAX_BATCH_RECORDS.min(self.config.max_rows_per_segment);
+        loop {
+            // A segment's age must not depend on another record arriving.
+            let due = match self.batches.writer().save_due().await {
+                Ok(due) => due,
+                Err(error) => return error.into(),
+            };
+            let received = tokio::select! {
+                received = consumer.recv() => received,
+                () = sleep_until(due) => continue,
+            };
+            let first = match received {
+                Ok(message) => message,
+                Err(error) => {
+                    self.receive_error(&error);
+                    continue;
+                }
+            };
+            // Only what is already waiting joins the batch.
+            let mut bytes = first.payload_len();
+            let mut messages = vec![first];
+            let mut after = None;
+            while messages.len() < max_records && bytes < MAX_BATCH_BYTES {
+                match consumer.recv().now_or_never() {
+                    Some(Ok(message)) => {
+                        bytes += message.payload_len();
+                        messages.push(message);
+                    }
+                    Some(Err(error)) => {
+                        after = Some(error);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            let records: Vec<Record<'_>> = messages
+                .iter()
+                .map(|message| (message.offset(), message.payload().unwrap_or_default()))
+                .collect();
+            if let Some(&(offset, _)) = records.last() {
+                self.stats.source_offset.store(offset, Ordering::Relaxed);
+                self.broker_answered(Some(offset));
+            }
+            match self.batches.add(&records, &self.stats.errors).await {
+                Ok(None) => {}
+                Ok(Some(error)) => {
+                    self.update_health(|health| health.error = Some(format!("{error:#}")));
+                }
+                Err(error) => return error.into(),
+            }
+            if let Some(error) = after {
+                self.receive_error(&error);
+            }
+            // Records that are already waiting never suspend the task.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn ended(&self, end: End) {
+        match end {
+            End::Closed => {}
+            End::TableFailed { reason, error } => {
+                self.fail(reason, &error);
+                self.signals.halt.cancel();
+            }
+            End::PartitionFailed { reason, error } => {
+                self.batches.writer().abandon();
+                self.fail(reason, &error);
+            }
+            End::OffsetWentBack { offset, last } => self.stop_for_offset(offset, last).await,
+        }
+    }
+
+    /// The topic gave an offset that does not follow the last one taken: it was
+    /// deleted and created again, or Kafka lost records. Rows taken under a
+    /// reused offset would be lost, so the table stops streaming. What it had
+    /// accepted is good and is saved first.
+    async fn stop_for_offset(&self, offset: i64, last: i64) {
+        let (table, topic) = (self.config.table_name.as_str(), self.config.topic.as_str());
+        let partition = self.partition;
+        // The other partitions stop taking rows, then everything is saved.
+        self.signals.halt.cancel();
+        match self.batches.writer().table().flush().await {
+            Ok(()) | Err(WriteError::Closed) => {}
+            Err(error) => tracing::error!(table, partition, "{error}"),
+        }
+        let error = format!(
+            "table '{table}' stopped streaming: topic '{topic}' partition {partition} returned \
+             offset {offset}, which does not come after {last}, the last offset taken from it. The \
+             topic was probably deleted and created again, or Kafka lost recent data. Rows already \
+             in the table stay. To stream the topic as it is now, drop the table and create it again."
+        );
+        tracing::error!(table, partition, "{error}");
+        // Ends the source's watcher too, so that partitions the topic gains are
+        // not read.
+        self.signals.stop.cancel();
+        self.update_health(|health| {
+            "offset_went_back".clone_into(&mut health.status);
+            health.error = Some(error);
+        });
+    }
+
+    /// Update the partition's health entry. It is added when the partition
+    /// starts and removed when its table is stopped or dropped, and never added
+    /// back from here.
+    fn update_health(&self, f: impl FnOnce(&mut TableHealth)) {
+        if let Ok(mut registry) = self.health_registry.write() {
+            let key = format!("{}:p{}", self.config.table_name, self.partition);
+            if let Some(entry) = registry.get_mut(&key) {
+                f(entry);
+            }
+        }
+    }
+
+    /// The broker answered for the partition, with a record or with its end.
+    /// `offset` is the record's.
+    fn broker_answered(&mut self, offset: Option<i64>) {
+        let recovered = std::mem::take(&mut self.receive_failed);
+        self.update_health(|health| {
+            if health.status == CONNECTING {
+                CONSUMING.clone_into(&mut health.status);
+            }
+            if recovered {
+                health.error = None;
+            }
+            if offset.is_some() {
+                health.latest_offset = offset;
+            }
+        });
+    }
+
+    /// An error of the connection to the brokers says nothing about this
+    /// partition: librdkafka reconnects by itself, so it is only logged.
+    fn receive_error(&mut self, error: &KafkaError) {
+        if matches!(error, KafkaError::PartitionEOF(_)) {
+            self.broker_answered(None);
+        } else if is_connection_error(error) {
+            tracing::warn!(table = %self.config.table_name, partition = self.partition, "Kafka consumer: {error}");
+        } else {
+            self.receive_failed = true;
+            self.update_health(|health| health.error = Some(error.to_string()));
+        }
+    }
+
+    fn fail(&self, reason: &str, error: &anyhow::Error) {
+        self.stats.failed.store(true, Ordering::Relaxed);
+        self.update_health(|health| {
+            reason.clone_into(&mut health.status);
+            health.error = Some(format!("{error:#}"));
+        });
+        tracing::error!(table=%self.config.table_name, partition=self.partition, reason, "{error:#}");
+    }
+}
+
+const fn is_connection_error(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::MessageConsumption(
+            RDKafkaErrorCode::BrokerTransportFailure
+                | RDKafkaErrorCode::AllBrokersDown
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::Authentication
+                | RDKafkaErrorCode::SSL
+                | RDKafkaErrorCode::BrokerDestroy
+        )
+    )
+}
+
+/// Wait until `due`; for ever when nothing is due.
+async fn sleep_until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => future::pending().await,
+    }
+}
+
+/// Create the consumer of one partition, assigned from the writer's saved
+/// offset. It gets the table's read-ahead limits; its memory is outside the
+/// shared pool.
+fn build_consumer(
+    source: &PartitionSource,
+    default_kafka_read_ahead_bytes: usize,
+) -> Result<StreamConsumer> {
+    let config = &source.config;
+    let read_ahead = KafkaReadAhead::for_table(
+        config.kafka_read_ahead_bytes,
+        default_kafka_read_ahead_bytes,
+    )?;
+    tracing::info!(
+        table = %config.table_name,
+        topic = %config.topic,
+        partition = source.partition,
+        read_ahead_bytes = read_ahead.bytes(),
+        table_setting = config.kafka_read_ahead_bytes.is_some(),
+        "Kafka consumer read-ahead resolved"
+    );
+    let mut client = ClientConfig::new();
+    for (key, value) in read_ahead.settings() {
+        client.set(key, value);
+    }
+    let consumer: StreamConsumer = client
+        .set("bootstrap.servers", &config.kafka_brokers)
+        .set("group.id", &config.group_id)
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .set("auto.offset.reset", "earliest")
+        .set("allow.auto.create.topics", "false")
+        .set("fetch.wait.max.ms", "100")
+        // Reaching the end of a partition is the broker's answer for one
+        // that has no records to read.
+        .set("enable.partition.eof", "true")
+        .create()
+        .context("failed to create Kafka consumer")?;
+    let start = source
+        .batches
+        .writer()
+        .saved_offset()
+        .map_or(0, |offset| offset + 1);
+    let mut assignment = TopicPartitionList::new();
+    assignment.add_partition_offset(&config.topic, source.partition, Offset::Offset(start))?;
+    consumer.assign(&assignment)?;
+    Ok(consumer)
+}
+
+/// The node's partition tasks.
 pub struct IngestionRuntime {
     /// Node default per-partition Kafka read-ahead. A table's explicit setting
     /// overrides it; both are resolved when a consumer is built.
     kafka_read_ahead_bytes: usize,
-    pending: Mutex<Vec<LoopContext>>,
-    /// Held while the dispatcher is spawned or fed, so concurrent activations
-    /// do not interleave.
-    handle: Mutex<Option<JoinHandle<()>>>,
-    /// Sources activated after the dispatcher started travel over this channel.
-    incoming: tokio::sync::mpsc::UnboundedSender<NativeGroup>,
-    incoming_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<NativeGroup>>>,
-    closed: AtomicBool,
-    closed_signal: tokio::sync::Notify,
+    pending: Mutex<Vec<PartitionSource>>,
+    /// Held while tasks are spawned and while the runtime shuts down, so that
+    /// no task starts after it.
+    activation: Mutex<()>,
+    tasks: TaskTracker,
+    closed: CancellationToken,
     /// Serializes one table's whole registration (all its partitions and the
     /// activation), so a concurrent table never activates half of it.
     registration: Mutex<()>,
     /// Every partition registered and not yet retired, active or pending: a
     /// partition has at most one source.
-    assigned: Mutex<std::collections::HashSet<(String, i32)>>,
+    assigned: Mutex<HashSet<(String, i32)>>,
     registered_partitions: AtomicUsize,
     active_consumers: AtomicUsize,
-    active_partition_queues: AtomicUsize,
 }
 
 impl std::fmt::Debug for IngestionRuntime {
@@ -291,45 +579,39 @@ impl IngestionRuntime {
     /// shared memory pool, covered by the headroom `--memory-limit` leaves.
     #[must_use]
     pub fn new() -> Self {
-        let pending = Vec::new();
-        let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             kafka_read_ahead_bytes: crate::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
-            pending: Mutex::new(pending),
-            handle: Mutex::new(None),
-            incoming,
-            incoming_rx: Mutex::new(Some(incoming_rx)),
-            closed: AtomicBool::new(false),
-            closed_signal: tokio::sync::Notify::new(),
+            pending: Mutex::new(Vec::new()),
+            activation: Mutex::new(()),
+            tasks: TaskTracker::new(),
+            closed: CancellationToken::new(),
             registration: Mutex::new(()),
-            assigned: Mutex::new(std::collections::HashSet::new()),
+            assigned: Mutex::new(HashSet::new()),
             registered_partitions: AtomicUsize::new(0),
             active_consumers: AtomicUsize::new(0),
-            active_partition_queues: AtomicUsize::new(0),
         }
     }
 
-    /// Await the dispatcher and native teardown after all task flags are set.
+    /// Stop every partition task and await their native teardown.
     pub async fn shutdown(&self) -> Result<()> {
-        self.closed.store(true, Ordering::Release);
-        self.closed_signal.notify_one();
-        let handle = self
-            .handle
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion handle poisoned: {e}"))?
-            .take();
-        if let Some(handle) = handle {
-            handle.await.context("ingestion dispatcher panicked")?;
+        {
+            let _activation = self.activation_guard()?;
+            self.closed.cancel();
+            self.tasks.close();
         }
+        self.tasks.wait().await;
         Ok(())
     }
 
-    /// Current native ownership counts, after awaited source destruction.
-    pub fn native_queue_counts(&self) -> (usize, usize) {
-        (
-            self.active_consumers.load(Ordering::Acquire),
-            self.active_partition_queues.load(Ordering::Acquire),
-        )
+    fn activation_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.activation
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion activation poisoned: {e}"))
+    }
+
+    /// The consumers that exist now, after awaited source destruction.
+    pub fn consumer_count(&self) -> usize {
+        self.active_consumers.load(Ordering::Acquire)
     }
 
     /// Set the node default per-partition Kafka read-ahead (`--kafka-read-ahead`)
@@ -344,10 +626,9 @@ impl IngestionRuntime {
     /// Report the partition and consumer counts.
     pub fn diagnostics(&self) -> String {
         format!(
-            "partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing and runtime control metadata are unaccounted",
+            "partition_slots={} consumers={} node_default_read_ahead_bytes={}; native decoding, storage/sealing and runtime control metadata are unaccounted",
             self.registered_partitions.load(Ordering::Acquire),
             self.active_consumers.load(Ordering::Acquire),
-            self.active_partition_queues.load(Ordering::Acquire),
             self.kafka_read_ahead_bytes,
         )
     }
@@ -362,25 +643,20 @@ impl IngestionRuntime {
             .map_err(|e| anyhow::anyhow!("ingestion registration lock poisoned: {e}"))
     }
 
-    /// Count one more registered partition.
-    fn admit_partition(&self) {
-        self.registered_partitions.fetch_add(1, Ordering::AcqRel);
-    }
-
     /// Count one partition whose source was removed.
-    fn release_partition(&self, ctx: &LoopContext) {
+    fn release_partition(&self, source: &PartitionSource) {
         self.registered_partitions.fetch_sub(1, Ordering::AcqRel);
         match self.assigned.lock() {
             Ok(mut assigned) => {
-                assigned.remove(&(ctx.config.table_name.clone(), ctx.partition));
+                assigned.remove(&(source.config.table_name.clone(), source.partition));
             }
             Err(error) => tracing::warn!("ingestion assignments poisoned on release: {error}"),
         }
     }
 
-    fn register(&self, ctx: LoopContext) -> Result<()> {
+    fn register(&self, source: PartitionSource) -> Result<()> {
         anyhow::ensure!(
-            !self.closed.load(Ordering::Acquire),
+            !self.closed.is_cancelled(),
             "ingestion runtime has shut down"
         );
         let mut pending = self
@@ -391,81 +667,62 @@ impl IngestionRuntime {
             .assigned
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion assignments poisoned: {e}"))?;
-        let key = (ctx.config.table_name.clone(), ctx.partition);
         anyhow::ensure!(
-            !assigned.contains(&key),
+            assigned.insert((source.config.table_name.clone(), source.partition)),
             "duplicate source partition assignment"
         );
-        self.admit_partition();
-        assigned.insert(key);
         drop(assigned);
-        pending.push(ctx);
+        self.registered_partitions.fetch_add(1, Ordering::AcqRel);
+        pending.push(source);
         drop(pending);
         Ok(())
     }
 
-    fn remove_pending(&self, matches: impl Fn(&LoopContext) -> bool) {
+    fn take_pending(&self, matches: impl Fn(&PartitionSource) -> bool) -> Vec<PartitionSource> {
         // A panic may have poisoned the lock; the list itself is intact and
-        // these contexts must still be released so their tasks can complete.
+        // these sources must still be released so their tasks can complete.
         let mut pending = match self.pending.lock() {
             Ok(pending) => pending,
             Err(poison) => poison.into_inner(),
         };
-        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
             .into_iter()
-            .partition(|context| matches(context));
+            .partition(|source| matches(source));
         *pending = kept;
-        drop(pending);
-        for context in &removed {
-            self.release_partition(context);
-        }
+        taken
     }
 
     /// Remove a table's sources that were registered but never activated, so
     /// a stopping table leaves nothing behind.
     pub fn unregister_pending_source(&self, config: &IngestionConfig) {
-        self.remove_pending(|context| same_replay_source(&context.config, config));
+        for source in self.take_pending(|source| same_replay_source(&source.config, config)) {
+            self.release_partition(&source);
+        }
     }
 
     /// Activate only the registered sources of one table, so another table's
     /// stuck sources neither delay nor fail this table's.
     ///
     /// # Errors
-    /// The runtime is shut down, or the native consumers could not be created;
+    /// The runtime is shut down, or a native consumer could not be created;
     /// the table's sources stay registered and the next call retries them.
     pub fn start_source(self: &Arc<Self>, config: &IngestionConfig) -> Result<()> {
-        self.activate(|context| same_replay_source(&context.config, config))
-    }
-
-    fn activate(self: &Arc<Self>, wanted: impl Fn(&LoopContext) -> bool) -> Result<()> {
-        let mut handle = self
-            .handle
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion handle poisoned: {e}"))?;
+        let _activation = self.activation_guard()?;
         anyhow::ensure!(
-            !self.closed.load(Ordering::Acquire),
+            !self.closed.is_cancelled(),
             "ingestion runtime has shut down"
         );
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
-        let (contexts, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
-            .into_iter()
-            .partition(|context| wanted(context));
-        *pending = others;
-        drop(pending);
-        let running = handle.is_some();
-        if running && contexts.is_empty() {
+        let sources = self.take_pending(|source| same_replay_source(&source.config, config));
+        if sources.is_empty() {
             return Ok(());
         }
-        let mut contexts = contexts;
-        let group = match build_native_group(&mut contexts, self.kafka_read_ahead_bytes) {
-            Ok((queues, consumers)) => NativeGroup {
-                contexts,
-                queues,
-                consumers,
-            },
+        // Every consumer exists before any task starts.
+        let consumers = sources
+            .iter()
+            .map(|source| build_consumer(source, self.kafka_read_ahead_bytes))
+            .collect::<Result<Vec<_>>>();
+        let consumers = match consumers {
+            Ok(consumers) => consumers,
             Err(error) => {
                 self.pending
                     .lock()
@@ -474,222 +731,20 @@ impl IngestionRuntime {
                             "ingestion registry poisoned during activation rollback: {poison}"
                         )
                     })?
-                    .extend(contexts);
+                    .extend(sources);
                 return Err(error);
             }
         };
         tracing::info!(
-            consumer_count = group.consumers.len(),
-            partition_queue_count = group.queues.len(),
-            processing_lanes = 1,
-            persistence_lanes = 1,
+            table = %config.table_name,
+            partition_count = sources.len(),
             "ingestion sources activated; native broker/in-flight/decompression and decoder scratch remain unaccounted"
         );
-        if running {
-            self.incoming
-                .send(group)
-                .map_err(|_| anyhow::anyhow!("ingestion dispatcher has stopped"))?;
-            return Ok(());
+        for (source, consumer) in sources.into_iter().zip(consumers) {
+            self.active_consumers.fetch_add(1, Ordering::AcqRel);
+            self.tasks.spawn(source.run(consumer, Arc::clone(self)));
         }
-        let receiver = self
-            .incoming_rx
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion receiver poisoned: {e}"))?
-            .take()
-            .context("ingestion dispatcher already consumed its channel")?;
-        let anchor = Arc::clone(self);
-        *handle = Some(tokio::spawn(async move {
-            IngestionTask::dispatch(group, receiver, &anchor).await;
-            drop(anchor);
-        }));
-        drop(handle);
         Ok(())
-    }
-}
-
-/// Native sources handed to the dispatcher together: one consumer per replay
-/// source in the group, one split queue per partition.
-struct NativeGroup {
-    contexts: Vec<LoopContext>,
-    queues: NativeQueues,
-    consumers: Vec<Arc<StreamConsumer>>,
-}
-
-type NativeQueues = Vec<
-    Option<(
-        Arc<StreamConsumer>,
-        StreamPartitionQueue<DefaultConsumerContext>,
-    )>,
->;
-type NativeConsumers = Vec<Option<Arc<StreamConsumer>>>;
-
-/// Create one consumer per replay source among `contexts` and split one
-/// partition queue per context. Every consumer gets the table's read-ahead
-/// limits; its memory is outside the shared pool.
-fn build_native_group(
-    contexts: &mut [LoopContext],
-    default_kafka_read_ahead_bytes: usize,
-) -> Result<(NativeQueues, Vec<Arc<StreamConsumer>>)> {
-    let mut consumers: Vec<Arc<StreamConsumer>> = Vec::new();
-    let mut queues = Vec::new();
-    consumers.try_reserve_exact(contexts.len())?;
-    queues.try_reserve_exact(contexts.len())?;
-    queues.resize_with(contexts.len(), || None);
-    for index in 0..contexts.len() {
-        if contexts[..index]
-            .iter()
-            .any(|other| same_replay_source(&other.config, &contexts[index].config))
-        {
-            continue;
-        }
-        let config = contexts[index].config.clone();
-        let read_ahead = KafkaReadAhead::for_table(
-            config.kafka_read_ahead_bytes,
-            default_kafka_read_ahead_bytes,
-        )?;
-        tracing::info!(
-            table = %config.table_name,
-            topic = %config.topic,
-            read_ahead_bytes = read_ahead.bytes(),
-            table_setting = config.kafka_read_ahead_bytes.is_some(),
-            "Kafka consumer read-ahead resolved"
-        );
-        let mut client = ClientConfig::new();
-        for (key, value) in read_ahead.settings() {
-            client.set(key, value);
-        }
-        let consumer: StreamConsumer = client
-            .set("bootstrap.servers", &config.kafka_brokers)
-            .set("group.id", &config.group_id)
-            .set("enable.auto.commit", "false")
-            .set("enable.auto.offset.store", "false")
-            .set("auto.offset.reset", "earliest")
-            .set("allow.auto.create.topics", "false")
-            .set("fetch.wait.max.ms", "100")
-            // Reaching the end of a partition is the broker's answer for one
-            // that has no records to read.
-            .set("enable.partition.eof", "true")
-            .create()
-            .context("failed to create pooled Kafka consumer")?;
-        let consumer = Arc::new(consumer);
-        let mut assignment = TopicPartitionList::new();
-        for partition in contexts
-            .iter()
-            .filter(|other| same_replay_source(&other.config, &config))
-        {
-            assignment.add_partition_offset(
-                &config.topic,
-                partition.partition,
-                Offset::Offset(partition.start_offset()),
-            )?;
-        }
-        consumer.assign(&assignment)?;
-        consumer.pause(&assignment)?;
-        for (position, partition) in contexts
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, other)| same_replay_source(&other.config, &config))
-        {
-            let queue = consumer
-                .split_partition_queue(&config.topic, partition.partition)
-                .context("failed to split Kafka partition queue")?;
-            queues[position] = Some((Arc::clone(&consumer), queue));
-            partition.consumer_slot = consumers.len();
-        }
-        consumers.push(consumer);
-    }
-    Ok((queues, consumers))
-}
-
-/// Drop every split queue of a stopped source and, once all queues of a
-/// consumer are stopped, the consumer itself, before announcing the stop.
-fn release_stopped_sources(
-    contexts: &[LoopContext],
-    stopped: &[bool],
-    queues: &mut [Option<(
-        Arc<StreamConsumer>,
-        StreamPartitionQueue<DefaultConsumerContext>,
-    )>],
-    consumers: &mut [Option<Arc<StreamConsumer>>],
-) {
-    for (index, stopped) in stopped.iter().enumerate() {
-        if *stopped {
-            queues[index].take();
-        }
-    }
-    for (slot, consumer) in consumers.iter_mut().enumerate() {
-        if consumer.is_none() {
-            continue;
-        }
-        let mut members = contexts
-            .iter()
-            .zip(stopped)
-            .filter(|(ctx, _)| ctx.consumer_slot == slot);
-        // The sources are marked completed when they are retired, after their
-        // admission is returned.
-        if members.all(|(_, stopped)| *stopped)
-            && let Some(consumer) = consumer.take()
-        {
-            tokio::task::block_in_place(|| drop(consumer));
-        }
-    }
-}
-
-/// Remove sources whose consumer was released and that are stopped, returning
-/// their admission to the runtime. `contexts`, `queues` and `stopped` always have
-/// one entry per source, so one flag list indexes all three; trailing released
-/// consumer slots are dropped and the others are reused by later consumers.
-fn retire_released_sources(
-    runtime: &IngestionRuntime,
-    contexts: &mut Vec<LoopContext>,
-    queues: &mut NativeQueues,
-    stopped: &mut Vec<bool>,
-    consumers: &mut NativeConsumers,
-) {
-    let retired: Vec<bool> = contexts
-        .iter()
-        .zip(stopped.iter())
-        .map(|(ctx, stopped)| *stopped && consumers[ctx.consumer_slot].is_none())
-        .collect();
-    if retired.iter().any(|retired| *retired) {
-        let mut index = 0;
-        contexts.retain(|ctx| {
-            let keep = !retired[index];
-            index += 1;
-            if !keep {
-                runtime.release_partition(ctx);
-            }
-            keep
-        });
-        let mut index = 0;
-        queues.retain(|_| {
-            index += 1;
-            !retired[index - 1]
-        });
-        let mut index = 0;
-        stopped.retain(|_| {
-            index += 1;
-            !retired[index - 1]
-        });
-    }
-    // Every source of a released consumer was retired above.
-    while consumers.last().is_some_and(Option::is_none) {
-        consumers.pop();
-    }
-}
-
-/// Stop every partition of `table`. Those that had not failed themselves are
-/// reported as stopped.
-fn stop_table(contexts: &[LoopContext], stopped: &mut [bool], table: &str) {
-    for (ctx, stopped) in contexts.iter().zip(stopped) {
-        if ctx.config.table_name == table {
-            *stopped = true;
-            IngestionTask::update_health(ctx, |health| {
-                if !health.is_failure() {
-                    STOPPED.clone_into(&mut health.status);
-                }
-            });
-        }
     }
 }
 
@@ -700,26 +755,20 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
         && a.group_id == b.group_id
 }
 
-/// A streaming ingestion task for a single Kafka partition.
+/// The ingestion of one Kafka partition.
 ///
-/// Created via [`IngestionTask::start`], which registers this partition in the
-/// finite node pool. [`IngestionRuntime::start_source`] runs one round-robin
-/// dispatcher and one processing lane. The source stops cooperatively when
-/// [`IngestionTask::shutdown`] is called.
+/// Created via [`IngestionTask::start`], which registers the partition;
+/// [`IngestionRuntime::start_source`] runs its task.
 #[derive(Debug)]
 pub struct IngestionTask {
-    shutdown: Arc<AtomicBool>,
+    signals: SourceSignals,
     stats: Arc<IngestionStats>,
     completed: Arc<AtomicBool>,
 }
 
 impl IngestionTask {
-    /// Create and start an ingestion task for a single Kafka partition.
-    ///
-    /// Registers the partition's writer in the preadmitted node pool. The
-    /// runtime later creates one consumer per replay source, assigns all its
-    /// partition queues from the writer's saved offsets and starts the shared
-    /// dispatcher.
+    /// Register one Kafka partition with `runtime`, to be read into `writer`
+    /// from its saved offset on.
     ///
     /// # Errors
     /// The runtime has shut down, or the partition already has a source.
@@ -727,10 +776,10 @@ impl IngestionTask {
         config: IngestionConfig,
         writer: PartitionWriter,
         health_registry: HealthRegistry,
-        shutdown: &Arc<AtomicBool>,
+        signals: &SourceSignals,
         runtime: &Arc<IngestionRuntime>,
     ) -> Result<Self> {
-        let shutdown = Arc::clone(shutdown);
+        let signals = signals.clone();
         // A resumed partition has read up to its commit, so `.status` carries
         // both offsets across a stop or restart.
         let stats = Arc::new(IngestionStats::new(
@@ -738,44 +787,40 @@ impl IngestionTask {
             writer.saved_offset().unwrap_or(-1),
         ));
         let completed = Arc::new(AtomicBool::new(false));
-
-        let ctx = LoopContext {
-            shutdown: Arc::clone(&shutdown),
+        let registry = Arc::clone(&health_registry);
+        let partition = writer.partition();
+        let mut health = TableHealth::new(CONNECTING, Some(partition), None);
+        health.writer = Some(writer.stats());
+        let key = format!("{}:p{partition}", config.table_name);
+        let batches =
+            PartitionBatches::new(writer, config.table_name.clone(), config.topic.clone());
+        runtime.register(PartitionSource {
+            signals: signals.clone(),
             completed: Arc::clone(&completed),
-            seal_hold: AtomicBool::new(false),
-            receive_failed: AtomicBool::new(false),
-            consumer_slot: 0,
+            receive_failed: false,
             stats: Arc::clone(&stats),
             config,
-            deser_schema: Arc::clone(writer.table().input_schema()),
-            partition: writer.partition(),
-            writer,
+            batches,
+            partition,
             health_registry,
-        };
-
-        let partition = ctx.partition;
-        let key = format!("{}:p{partition}", ctx.config.table_name);
-        let health_registry = Arc::clone(&ctx.health_registry);
-        let mut health = TableHealth::new(CONNECTING, Some(partition), None);
-        health.writer = Some(ctx.writer.stats());
-        runtime.register(ctx)?;
+        })?;
         // Listed from here on. Nothing reads the partition before its source
         // is activated, which the caller does after this.
-        health_registry
+        registry
             .write()
             .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
             .insert(key, health);
 
         Ok(Self {
-            shutdown,
+            signals,
             stats,
             completed,
         })
     }
 
-    /// Ask the ingestion loop to stop reading, without waiting.
+    /// Ask the partition's source to stop reading, without waiting.
     pub fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signals.request_stop();
     }
 
     /// Stop reading and wait for the task to complete. Nothing is saved here:
@@ -811,619 +856,6 @@ impl IngestionTask {
     pub fn stats(&self) -> &IngestionStats {
         &self.stats
     }
-
-    /// Update the partition's health entry. It is added when the partition
-    /// starts and removed when its table is stopped or dropped, and never added
-    /// back from here.
-    fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut TableHealth)) {
-        if let Ok(mut registry) = ctx.health_registry.write() {
-            let key = format!("{}:p{}", ctx.config.table_name, ctx.partition);
-            if let Some(entry) = registry.get_mut(&key) {
-                f(entry);
-            }
-        }
-    }
-
-    /// The broker answered for the partition, with a record or with its end.
-    /// `offset` is the record's.
-    fn broker_answered(ctx: &LoopContext, offset: Option<i64>) {
-        let recovered = ctx.receive_failed.swap(false, Ordering::Relaxed);
-        Self::update_health(ctx, |health| {
-            if health.status == CONNECTING {
-                CONSUMING.clone_into(&mut health.status);
-            }
-            if recovered {
-                health.error = None;
-            }
-            if offset.is_some() {
-                health.latest_offset = offset;
-            }
-        });
-    }
-
-    /// Exactly one native record and one decode/append/persistence lane are
-    /// outstanding. The cursor advances after one record, including hot queues.
-    async fn dispatch(
-        first: NativeGroup,
-        mut incoming: tokio::sync::mpsc::UnboundedReceiver<NativeGroup>,
-        runtime: &IngestionRuntime,
-    ) {
-        let mut contexts: Vec<LoopContext> = Vec::new();
-        let mut queues: NativeQueues = Vec::new();
-        let mut consumers: NativeConsumers = Vec::new();
-        let mut stopped: Vec<bool> = Vec::new();
-        let probe = ReceiverProbe::new();
-        Self::admit_group(
-            first,
-            &mut contexts,
-            &mut queues,
-            &mut consumers,
-            &mut stopped,
-            &probe,
-        )
-        .await;
-
-        loop {
-            while let Ok(group) = incoming.try_recv() {
-                Self::admit_group(
-                    group,
-                    &mut contexts,
-                    &mut queues,
-                    &mut consumers,
-                    &mut stopped,
-                    &probe,
-                )
-                .await;
-            }
-            release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
-            retire_released_sources(
-                runtime,
-                &mut contexts,
-                &mut queues,
-                &mut stopped,
-                &mut consumers,
-            );
-            runtime
-                .active_consumers
-                .store(consumers.iter().flatten().count(), Ordering::Release);
-            runtime
-                .active_partition_queues
-                .store(queues.iter().flatten().count(), Ordering::Release);
-            if stopped.iter().all(|value| *value) {
-                if runtime.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                // Nothing to serve: wait for a new source or for shutdown
-                // instead of sweeping.
-                tokio::select! {
-                    group = incoming.recv() => match group {
-                        Some(group) => {
-                            Self::admit_group(
-                                group,
-                                &mut contexts,
-                                &mut queues,
-                                &mut consumers,
-                                &mut stopped,
-                                &probe,
-                            )
-                            .await;
-                        }
-                        None => break,
-                    },
-                    () = runtime.closed_signal.notified() => {}
-                }
-                continue;
-            }
-            let processed_data = Self::sweep(&contexts, &queues, &mut stopped, &probe).await;
-            polling::finish_sweep(processed_data).await;
-        }
-        // Await real native queue/consumer destruction before announcing stop.
-        drop(queues);
-        drop(consumers);
-        for ctx in contexts {
-            ctx.completed.store(true, Ordering::Release);
-        }
-    }
-
-    /// One round-robin pass over every live partition, serving at most one
-    /// record from each. Returns whether any data was processed.
-    async fn sweep(
-        contexts: &[LoopContext],
-        queues: &NativeQueues,
-        stopped: &mut [bool],
-        probe: &ReceiverProbe,
-    ) -> bool {
-        let mut processed_data = false;
-        for index in 0..contexts.len() {
-            if stopped[index] {
-                continue;
-            }
-            let ctx = &contexts[index];
-            let Some((consumer, queue)) = &queues[index] else {
-                continue;
-            };
-            if !Self::service_partition(contexts, index, consumer, stopped).await {
-                continue;
-            }
-            // Main queues can retain records fetched before partition splitting.
-            // Serve one control delivery before this partition without retaining
-            // an extra application queue or borrowed message.
-            match Self::service_main_queue(contexts, consumer, queues, stopped, probe, false).await
-            {
-                Probe::Empty => {}
-                Probe::Ready(()) => {
-                    processed_data = true;
-                    continue;
-                }
-                Probe::Retry => continue,
-            }
-            if stopped[index] {
-                continue;
-            }
-            let Some(permit) = Self::room(contexts, index, consumer, stopped).await else {
-                continue;
-            };
-            let record = match probe.poll(queue.recv()) {
-                Probe::Ready(Ok(record)) => record,
-                Probe::Ready(Err(KafkaError::PartitionEOF(_))) => {
-                    Self::broker_answered(ctx, None);
-                    continue;
-                }
-                Probe::Empty | Probe::Retry => continue,
-                Probe::Ready(Err(error)) => {
-                    ctx.receive_failed.store(true, Ordering::Relaxed);
-                    Self::update_health(ctx, |h| h.error = Some(error.to_string()));
-                    continue;
-                }
-            };
-            processed_data = true;
-            let offset = record.offset();
-            ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-            Self::broker_answered(ctx, Some(offset));
-            let delivery = Self::process_delivered_record(
-                ctx,
-                permit,
-                record.payload().unwrap_or_default(),
-                offset,
-            );
-            drop(record);
-            Self::after_delivery(contexts, index, consumer, stopped, delivery).await;
-        }
-        processed_data
-    }
-
-    /// Leave to add the partition's next record. A save that is due runs first;
-    /// `None` when the partition cannot take one now.
-    async fn room<'a>(
-        contexts: &'a [LoopContext],
-        index: usize,
-        consumer: &StreamConsumer,
-        stopped: &mut [bool],
-    ) -> Option<Permit<'a>> {
-        let ctx = &contexts[index];
-        match ctx.writer.try_ready().await {
-            Ok(Some(permit)) => Some(permit),
-            Ok(None) => {
-                ctx.seal_hold.store(true, Ordering::Release);
-                Self::pause(ctx, consumer, true);
-                None
-            }
-            Err(error) => {
-                Self::writer_failed(contexts, index, stopped, error);
-                None
-            }
-        }
-    }
-
-    /// The writer itself cannot continue: stop the whole table. A closed writer
-    /// needs nothing here: whoever closed it, a DROP or a stop, ends the stream
-    /// next, which sets the partitions' shutdown flags.
-    fn writer_failed(
-        contexts: &[LoopContext],
-        index: usize,
-        stopped: &mut [bool],
-        error: WriteError,
-    ) {
-        let ctx = &contexts[index];
-        let (reason, error) = match error {
-            WriteError::Closed => return,
-            WriteError::Failed(error) => ("persistence_failed", error),
-            other => ("internal", other.into()),
-        };
-        Self::fail(ctx, reason, &error);
-        stop_table(contexts, stopped, &ctx.config.table_name);
-    }
-
-    /// Save a segment the delivered record filled, or pause the partition while
-    /// the table is busy saving.
-    async fn after_delivery(
-        contexts: &[LoopContext],
-        index: usize,
-        consumer: &StreamConsumer,
-        stopped: &mut [bool],
-        delivery: Delivery,
-    ) {
-        let ctx = &contexts[index];
-        match delivery {
-            Delivery::Continue => {}
-            Delivery::Stopped => stopped[index] = true,
-            Delivery::OffsetWentBack { offset, last } => {
-                Self::stop_for_offset(contexts, index, stopped, offset, last).await;
-            }
-        }
-        if stopped[index] {
-            Self::pause(ctx, consumer, true);
-            return;
-        }
-        Self::pause(ctx, consumer, false);
-        drop(Self::room(contexts, index, consumer, stopped).await);
-    }
-
-    /// Take over a freshly activated group: serve its pre-split main-queue
-    /// records first, then add its partitions to the sweep.
-    async fn admit_group(
-        group: NativeGroup,
-        contexts: &mut Vec<LoopContext>,
-        queues: &mut NativeQueues,
-        consumers: &mut NativeConsumers,
-        stopped: &mut Vec<bool>,
-        probe: &ReceiverProbe,
-    ) {
-        let NativeGroup {
-            contexts: new_contexts,
-            queues: new_queues,
-            consumers: new_consumers,
-        } = group;
-        // Each new consumer takes a free slot, or a new one.
-        let slots: Vec<usize> = new_consumers
-            .into_iter()
-            .map(|consumer| {
-                if let Some(slot) = consumers.iter().position(Option::is_none) {
-                    consumers[slot] = Some(consumer);
-                    slot
-                } else {
-                    consumers.push(Some(consumer));
-                    consumers.len() - 1
-                }
-            })
-            .collect();
-        for mut ctx in new_contexts {
-            ctx.consumer_slot = slots[ctx.consumer_slot];
-            contexts.push(ctx);
-            stopped.push(false);
-        }
-        queues.extend(new_queues);
-        let new_group: NativeConsumers =
-            slots.iter().map(|slot| consumers[*slot].clone()).collect();
-        Self::drain_startup_main(contexts, queues, &new_group, stopped, probe).await;
-    }
-
-    async fn drain_startup_main(
-        contexts: &[LoopContext],
-        queues: &NativeQueues,
-        consumers: &NativeConsumers,
-        stopped: &mut [bool],
-        probe: &ReceiverProbe,
-    ) {
-        loop {
-            let mut quiescent = true;
-            let mut processed_data = false;
-            for consumer in consumers.iter().flatten() {
-                match Self::service_main_queue(contexts, consumer, queues, stopped, probe, true)
-                    .await
-                {
-                    Probe::Empty => {}
-                    Probe::Ready(()) => {
-                        quiescent = false;
-                        processed_data = true;
-                    }
-                    Probe::Retry => quiescent = false,
-                }
-            }
-            if quiescent {
-                break;
-            }
-            polling::finish_sweep(processed_data).await;
-        }
-    }
-
-    async fn service_main_queue(
-        contexts: &[LoopContext],
-        consumer: &Arc<StreamConsumer>,
-        queues: &NativeQueues,
-        stopped: &mut [bool],
-        probe: &ReceiverProbe,
-        startup: bool,
-    ) -> Probe<()> {
-        for (index, queue) in queues.iter().enumerate() {
-            if !stopped[index]
-                && queue
-                    .as_ref()
-                    .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
-                && (startup || contexts[index].shutdown.load(Ordering::Acquire))
-            {
-                Self::service_partition(contexts, index, consumer, stopped).await;
-            }
-        }
-        if !queues.iter().enumerate().any(|(index, queue)| {
-            !stopped[index]
-                && queue
-                    .as_ref()
-                    .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
-        }) {
-            return Probe::Empty;
-        }
-        let record = match polling::main_probe(|| probe.poll(consumer.recv())) {
-            Probe::Ready(Ok(record)) => record,
-            Probe::Ready(Err(KafkaError::PartitionEOF(partition))) => {
-                // A consumer reads one topic, so the partition names the source.
-                if let Some((_, ctx)) = queues.iter().zip(contexts).find(|(queue, ctx)| {
-                    ctx.partition == partition
-                        && queue
-                            .as_ref()
-                            .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
-                }) {
-                    Self::broker_answered(ctx, None);
-                }
-                return Probe::Retry;
-            }
-            Probe::Ready(Err(error)) => {
-                tracing::warn!("Kafka control queue: {error}");
-                // A consumed error/EOF is progress, not an empty queue. Older
-                // data may follow it and must precede split-queue delivery.
-                return Probe::Retry;
-            }
-            Probe::Retry => return Probe::Retry,
-            Probe::Empty => return Probe::Empty,
-        };
-        let index = contexts.iter().enumerate().position(|(index, context)| {
-            context.partition == record.partition()
-                && context.config.topic == record.topic()
-                && queues[index]
-                    .as_ref()
-                    .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
-        });
-        if let Some(index) = index {
-            if !stopped[index] {
-                Self::process_main_record(
-                    contexts,
-                    index,
-                    consumer,
-                    stopped,
-                    record.payload().unwrap_or_default(),
-                    record.offset(),
-                )
-                .await;
-            }
-        } else {
-            for (index, queue) in queues.iter().enumerate() {
-                if queue
-                    .as_ref()
-                    .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
-                {
-                    Self::fail(
-                        &contexts[index],
-                        "native_source_identity_failed",
-                        &anyhow::anyhow!("main queue returned an unassigned partition"),
-                    );
-                    stopped[index] = true;
-                }
-            }
-        }
-        Probe::Ready(())
-    }
-
-    /// The topic gave an offset that does not follow the last one taken: it was
-    /// deleted and created again, or Kafka lost records. Rows taken under a
-    /// reused offset would be lost, so the table stops streaming. What it had
-    /// accepted is good and is saved first.
-    async fn stop_for_offset(
-        contexts: &[LoopContext],
-        index: usize,
-        stopped: &mut [bool],
-        offset: i64,
-        last: i64,
-    ) {
-        let ctx = &contexts[index];
-        let (table, topic) = (ctx.config.table_name.as_str(), ctx.config.topic.as_str());
-        let partition = ctx.partition;
-        if let Err((failed, error)) = Self::drain_table(contexts, table).await {
-            Self::fail(&contexts[failed], "persistence_failed", &error);
-        }
-        let error = format!(
-            "table '{table}' stopped streaming: topic '{topic}' partition {partition} returned \
-             offset {offset}, which does not come after {last}, the last offset taken from it. The \
-             topic was probably deleted and created again, or Kafka lost recent data. Rows already \
-             in the table stay. To stream the topic as it is now, drop the table and create it again."
-        );
-        tracing::error!(table, partition, "{error}");
-        // Ends the source's watcher too, so that partitions the topic gains are
-        // not read: the flag is the one every partition of the source shares.
-        ctx.shutdown.store(true, Ordering::Release);
-        Self::update_health(ctx, |health| {
-            "offset_went_back".clone_into(&mut health.status);
-            health.error = Some(error);
-        });
-        stop_table(contexts, stopped, table);
-    }
-
-    /// Ingest one record already taken from a consumer's main queue. A held
-    /// partition still ingests it (at most one over the limit) and then holds
-    /// again if its table is busy saving.
-    async fn process_main_record(
-        contexts: &[LoopContext],
-        index: usize,
-        consumer: &StreamConsumer,
-        stopped: &mut [bool],
-        payload: &[u8],
-        offset: i64,
-    ) {
-        let ctx = &contexts[index];
-        ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-        Self::broker_answered(ctx, Some(offset));
-        let delivery = match ctx.writer.claim().await {
-            Ok(permit) => Self::process_delivered_record(ctx, permit, payload, offset),
-            Err(error) => {
-                Self::writer_failed(contexts, index, stopped, error);
-                return;
-            }
-        };
-        Self::after_delivery(contexts, index, consumer, stopped, delivery).await;
-    }
-
-    async fn service_partition(
-        contexts: &[LoopContext],
-        index: usize,
-        consumer: &StreamConsumer,
-        stopped: &mut [bool],
-    ) -> bool {
-        let ctx = &contexts[index];
-        if ctx.shutdown.load(Ordering::Acquire) {
-            stopped[index] = true;
-            return false;
-        }
-        if ctx.seal_hold.load(Ordering::Acquire) {
-            return Self::service_held(contexts, index, consumer, stopped).await;
-        }
-        Self::pause(ctx, consumer, false);
-        // Time-triggered drain must not depend on another Kafka record.
-        Self::room(contexts, index, consumer, stopped)
-            .await
-            .is_some()
-    }
-
-    /// A partition waiting for a busy save. It stays paused until the writer has
-    /// room again.
-    async fn service_held(
-        contexts: &[LoopContext],
-        index: usize,
-        consumer: &StreamConsumer,
-        stopped: &mut [bool],
-    ) -> bool {
-        let ctx = &contexts[index];
-        if Self::room(contexts, index, consumer, stopped)
-            .await
-            .is_none()
-        {
-            return false;
-        }
-        ctx.seal_hold.store(false, Ordering::Release);
-        Self::pause(ctx, consumer, false);
-        true
-    }
-
-    fn process_delivered_record(
-        ctx: &LoopContext,
-        permit: Permit<'_>,
-        payload: &[u8],
-        offset: i64,
-    ) -> Delivery {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            Self::process_record(ctx, permit, payload, offset)
-        }));
-        let (reason, error) = match result {
-            Ok(Ok(())) => return Delivery::Continue,
-            Ok(Err(error)) => {
-                if error.downcast_ref::<RecordCannotFit>().is_some() {
-                    ("record_cannot_fit", error)
-                } else if error.downcast_ref::<MalformedInput>().is_some() {
-                    // Documented malformed-input skipping is not a task failure.
-                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                    Self::update_health(ctx, |h| h.error = Some(format!("{error:#}")));
-                    return Delivery::Continue;
-                } else {
-                    match error.downcast::<WriteError>() {
-                        Ok(WriteError::OffsetNotIncreasing { offset, last }) => {
-                            return Delivery::OffsetWentBack { offset, last };
-                        }
-                        Ok(error) => ("publication_failed", error.into()),
-                        Err(error) => ("publication_failed", error),
-                    }
-                }
-            }
-            Err(_) => (
-                "error",
-                anyhow::anyhow!("ingestion processing panic; offset remains replayable"),
-            ),
-        };
-        // What the partition has not saved is left to be read again.
-        ctx.writer.abandon();
-        Self::fail(ctx, reason, &error);
-        Delivery::Stopped
-    }
-
-    /// Persist the admitted rows of every healthy partition of one table, and
-    /// only that table.
-    async fn drain_table(
-        contexts: &[LoopContext],
-        table: &str,
-    ) -> std::result::Result<(), (usize, anyhow::Error)> {
-        for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.config.table_name != table || ctx.stats.flush_failed() {
-                continue;
-            }
-            match ctx.writer.flush().await {
-                Ok(()) | Err(WriteError::Closed) => {}
-                Err(error) => return Err((index, error.into())),
-            }
-        }
-        Ok(())
-    }
-
-    fn pause(ctx: &LoopContext, consumer: &StreamConsumer, paused: bool) {
-        let mut partitions = TopicPartitionList::new();
-        partitions.add_partition(&ctx.config.topic, ctx.partition);
-        let result = if paused {
-            consumer.pause(&partitions)
-        } else {
-            consumer.resume(&partitions)
-        };
-        if let Err(error) = result {
-            tracing::warn!("Kafka pause/resume failed: {error}");
-        }
-    }
-
-    fn fail(ctx: &LoopContext, reason: &str, error: &anyhow::Error) {
-        ctx.stats.failed.store(true, Ordering::Relaxed);
-        Self::update_health(ctx, |h| {
-            reason.clone_into(&mut h.status);
-            h.error = Some(format!("{error:#}"));
-        });
-        tracing::error!(table=%ctx.config.table_name, partition=ctx.partition, reason, "{error:#}");
-    }
-
-    fn process_record(
-        ctx: &LoopContext,
-        permit: Permit<'_>,
-        payload: &[u8],
-        offset: i64,
-    ) -> Result<()> {
-        let (batch, errors) =
-            deserialize_json_batch(&[payload], &ctx.deser_schema).map_err(MalformedInput)?;
-        ctx.stats
-            .errors
-            .fetch_add(u64::try_from(errors)?, Ordering::Relaxed);
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
-        match permit.append(&batch, offset) {
-            Ok(()) => {}
-            Err(WriteError::Rejected(error)) => return Err(MalformedInput(error).into()),
-            Err(WriteError::TooLarge { required, limit }) => {
-                return Err(RecordCannotFit {
-                    table: ctx.config.table_name.clone(),
-                    topic: ctx.config.topic.clone(),
-                    partition: ctx.partition,
-                    offset,
-                    required,
-                    limit,
-                }
-                .into());
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,39 +865,6 @@ impl IngestionTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shutdown_flag_default_is_false() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        assert!(
-            !shutdown.load(Ordering::Relaxed),
-            "shutdown flag should default to false"
-        );
-    }
-
-    #[test]
-    fn shutdown_flag_can_be_set_and_read() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        assert!(!shutdown.load(Ordering::Relaxed), "should start as false");
-
-        shutdown.store(true, Ordering::Relaxed);
-        assert!(
-            shutdown.load(Ordering::Relaxed),
-            "should be true after setting"
-        );
-    }
-
-    #[test]
-    fn shutdown_flag_visible_across_clones() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_clone = Arc::clone(&shutdown);
-
-        shutdown.store(true, Ordering::Relaxed);
-        assert!(
-            shutdown_clone.load(Ordering::Relaxed),
-            "clone should see the updated value"
-        );
-    }
 
     fn new_stats() -> IngestionStats {
         IngestionStats::new(Arc::new(PartitionStats::default()), -1)
@@ -1487,58 +886,5 @@ mod tests {
         let stats = new_stats();
         stats.failed.store(true, Ordering::Relaxed);
         assert!(stats.flush_failed());
-    }
-
-    // -- panic recovery tests --
-
-    /// Verify that `catch_unwind` captures panics from the kind of
-    /// synchronous processing code used in the ingestion loop (index
-    /// access, unwrap, arithmetic). The consumer loop wraps its sync
-    /// processing path in `catch_unwind(AssertUnwindSafe(..))` — this
-    /// test ensures the pattern actually catches panics and allows the
-    /// caller to continue.
-    #[test]
-    fn catch_unwind_captures_processing_panics() {
-        // Simulate a panic inside the processing closure.
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
-            // Simulate an index-out-of-bounds panic like those that
-            // can occur during deserialization or transform.
-            let v: Vec<i32> = vec![1, 2, 3];
-            let _x = v[99]; // panics
-            true
-        }));
-
-        assert!(result.is_err(), "catch_unwind should capture the panic");
-
-        // Verify we can extract a message from the panic payload.
-        if let Err(payload) = result {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unknown panic".to_owned()
-            };
-            assert!(!msg.is_empty(), "panic message should be extractable",);
-        }
-    }
-
-    /// Verify that a successful closure execution after catch_unwind
-    /// returns Ok with the inner value (the "happy path").
-    #[test]
-    fn catch_unwind_returns_ok_on_success() {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
-            // Normal processing — no panic.
-            true
-        }));
-
-        assert!(
-            result.is_ok(),
-            "catch_unwind should return Ok when no panic occurs"
-        );
-        assert!(
-            result.unwrap(),
-            "inner value should be true for successful processing",
-        );
     }
 }

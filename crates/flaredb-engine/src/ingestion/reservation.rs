@@ -1,8 +1,8 @@
 //! One table's worst-case ingestion memory, reserved from the shared pool.
 //!
 //! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`](super::config::IngestionConfig::max_segment_bytes).
-//! The dispatcher seals inline, so no successor fills during a seal: what
-//! coexists is the segment being sealed and its dictionary-encoded capture (plus
+//! A partition saves before it takes more rows, so no successor fills during a
+//! seal: what coexists is the segment being sealed and its dictionary-encoded capture (plus
 //! the sorted chunks taken from that capture when the sort column is unordered).
 //! One partition can therefore hold **two** full segments at once, which bounds
 //! a table's ingestion memory at `partitions × (2 × max_segment_bytes)`.

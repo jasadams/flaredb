@@ -8,14 +8,12 @@
 //! the health registry), not a failure of startup, and never affects another
 //! table. The topic itself is never created from here.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::task::{IngestionRuntime, IngestionTask, SourceSignals, TopicMetadata};
 use anyhow::{Context, Result};
-use tokio::sync::Notify;
-
-use crate::task::{IngestionRuntime, IngestionTask, TopicMetadata};
 use flaredb_engine::health::{CONNECTING, HealthRegistry, TableHealth, WAITING_FOR_TOPIC};
 use flaredb_engine::ingestion::config::IngestionConfig;
 use flaredb_engine::ingestion::reservation::IngestReservationError;
@@ -36,8 +34,7 @@ pub struct LiveSource {
     /// Where the table's rows go. It holds the table's memory reservation, which
     /// every partition context keeps alive until it drops.
     writer: TableWriter,
-    shutdown: Arc<AtomicBool>,
-    stop_signal: Notify,
+    signals: SourceSignals,
     tasks: Mutex<Vec<Arc<IngestionTask>>>,
     partitions: AtomicI32,
 }
@@ -57,8 +54,7 @@ impl LiveSource {
         Arc::new(Self {
             spec,
             writer,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            stop_signal: Notify::new(),
+            signals: SourceSignals::default(),
             tasks: Mutex::new(Vec::new()),
             partitions: AtomicI32::new(0),
         })
@@ -100,8 +96,7 @@ impl LiveSource {
 
     /// Ask the watcher and every partition task to stop, without waiting.
     pub fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.stop_signal.notify_one();
+        self.signals.request_stop();
     }
 
     /// Ask the brokers once and apply the answer. Used at startup so a table
@@ -123,11 +118,11 @@ impl LiveSource {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
-                () = self.stop_signal.notified() => {
+                () = self.signals.stop_requested() => {
                     return;
                 }
             }
-            if self.shutdown.load(Ordering::Acquire) {
+            if self.signals.is_stop_requested() {
                 return;
             }
             let probe = {
@@ -136,7 +131,7 @@ impl LiveSource {
             };
             let result = tokio::select! {
                 result = probe => result.map_err(anyhow::Error::from).and_then(|r| r),
-                () = self.stop_signal.notified() => {
+                () = self.signals.stop_requested() => {
                     return;
                 }
             };
@@ -224,7 +219,7 @@ impl LiveSource {
             spec.config.clone(),
             writer,
             Arc::clone(&spec.health_registry),
-            &self.shutdown,
+            &self.signals,
             &spec.runtime,
         )
         .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;

@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -640,36 +640,20 @@ impl fmt::Debug for PartitionWriter {
 
 /// Leave to add one batch to a partition. Nothing else is added to or saved from
 /// the partition while it is held.
-pub struct Permit<'a> {
+struct Permit<'a> {
     core: &'a TableCore,
     partition: &'a Partition,
     state: OwnedMutexGuard<PartitionState>,
 }
 
-impl fmt::Debug for Permit<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Permit")
-            .field("table", &self.core.parts.table_name)
-            .field("partition", &self.partition.id)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Permit<'_> {
     /// Add `batch`, whose last row is at `offset` in the source. The whole batch
     /// is added or none of it, and it is visible to queries on `Ok`.
-    ///
-    /// # Errors
-    /// See [`WriteError`].
-    pub fn append(mut self, batch: &RecordBatch, offset: i64) -> Result<(), WriteError> {
+    fn append(mut self, batch: &RecordBatch, offset: i64) -> Result<(), WriteError> {
         let (core, partition) = (self.core, self.partition);
-        if core.parts.upsert_manager.is_some() {
-            // An upsert table's admission reads and writes the key index.
-            crate::blocking::in_place(|| core.append(partition, &mut self.state, batch, offset))
-        } else {
-            core.append(partition, &mut self.state, batch, offset)
-        }
+        // Copying a batch into the segment takes a while, and an upsert table's
+        // admission also reads and writes the key index.
+        crate::blocking::in_place(|| core.append(partition, &mut self.state, batch, offset))
     }
 }
 
@@ -739,7 +723,9 @@ impl PartitionWriter {
     /// Write `batch`, whose last row is at `offset` in the source, waiting while
     /// the partition's segment is full. Offsets must increase. The whole batch
     /// is added or none of it, and it is visible to queries on `Ok`, which does
-    /// not mean saved: see [`Self::saved_offset`] and [`Self::flush`].
+    /// not mean saved: see [`Self::saved_offset`] and [`Self::flush`]. A
+    /// segment with rows that the batch would take past a limit is saved first,
+    /// and one the batch fills is saved before the call returns.
     ///
     /// A call dropped before it returns may have added the batch: sending it
     /// again is then refused with [`WriteError::OffsetNotIncreasing`].
@@ -748,10 +734,9 @@ impl PartitionWriter {
     /// See [`WriteError`].
     pub async fn write(&self, batch: &RecordBatch, offset: i64) -> Result<(), WriteError> {
         self.room_for(batch).await?.append(batch, offset)?;
-        // Save a segment this batch filled, unless the table is busy saving:
-        // then the next call does it. A failure here is reported by that call,
-        // because the batch itself was accepted.
-        match self.try_ready().await {
+        // Save a segment this batch filled. A failure here is reported by the
+        // next call, because the batch itself was accepted.
+        match self.save_due().await {
             Ok(_) | Err(WriteError::Closed) => {}
             Err(error) => tracing::error!(
                 table = %self.core.parts.table_name,
@@ -771,8 +756,8 @@ impl PartitionWriter {
         Ok(self.permit(state))
     }
 
-    /// Whether adding `batch` to a segment that has rows could take it past what
-    /// is reserved for it.
+    /// Whether adding `batch` to a segment that has rows could take it past its
+    /// row limit or past what is reserved for it.
     fn would_overflow(
         &self,
         segment: &MutableSegment,
@@ -780,6 +765,16 @@ impl PartitionWriter {
     ) -> Result<bool, WriteError> {
         if batch.num_rows() <= 1 || segment.num_rows() == 0 {
             return Ok(false);
+        }
+        if batch.num_rows()
+            > self
+                .core
+                .parts
+                .limits
+                .max_rows
+                .saturating_sub(segment.num_rows())
+        {
+            return Ok(true);
         }
         let room = self
             .core
@@ -790,36 +785,24 @@ impl PartitionWriter {
         Ok(batch_bytes(batch, room)? > room)
     }
 
-    /// Get leave to add a batch without ever waiting, for a caller that serves
-    /// many partitions from one task. A save that is due is run first. `None`
-    /// means the partition or the table's saving is busy: try again later.
+    /// Save the partition's segment if it has reached a limit, waiting for the
+    /// table's turn to commit, and give the time its age will next make it due:
+    /// `None` for a segment with no rows or no age limit. A caller with nothing
+    /// to write calls this again then.
     ///
     /// # Errors
     /// The writer is closed or failed, or the save failed.
-    pub async fn try_ready(&self) -> Result<Option<Permit<'_>>, WriteError> {
-        let Ok(mut state) = Arc::clone(&self.partition.state).try_lock_owned() else {
-            return Ok(None);
-        };
-        self.core.check_takes_rows(&self.partition)?;
+    pub async fn save_due(&self) -> Result<Option<Instant>, WriteError> {
+        let mut state = self.lock_for_rows().await?;
         if self.core.due(&state.segment) {
-            let Ok(seal) = self.core.parts.provider.seal_lock().try_lock_owned() else {
-                return Ok(None);
-            };
-            state = self.core.save_to_end(&self.partition, state, seal).await?;
+            state = self.save_in_turn(state).await?;
         }
-        Ok(Some(self.permit(state)))
-    }
-
-    /// Get leave to add a batch that has already been taken off its source and
-    /// cannot be put back: a segment over its limit still takes it.
-    /// [`Self::write`] is the normal way in; this is only for a caller that
-    /// cannot put a record back.
-    ///
-    /// # Errors
-    /// The writer is closed or failed.
-    pub async fn claim(&self) -> Result<Permit<'_>, WriteError> {
-        let state = self.lock_for_rows().await?;
-        Ok(self.permit(state))
+        let age_limit = self.core.parts.limits.max_duration;
+        let due = age_limit
+            .filter(|_| state.segment.num_rows() > 0)
+            .and_then(|limit| state.segment.created_at().checked_add(limit));
+        drop(state);
+        Ok(due)
     }
 
     /// Save the rows of this partition that are not saved, waiting for the

@@ -394,6 +394,13 @@ impl UpsertKeyStore {
         &self.pool
     }
 
+    /// The database's next sequence number. Each committed batch takes one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sequence_number(&self) -> u64 {
+        self.db.seqno()
+    }
+
     /// A write batch on the store's database (buffered write-ahead log, no fsync).
     #[must_use]
     pub fn batch(&self) -> fjall::OwnedWriteBatch {
