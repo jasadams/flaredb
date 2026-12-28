@@ -106,7 +106,14 @@ table that is ingesting publishes a new one as it changes (`LiveTable`,
   plan no optimizer runs over (the raw scan of a segment whose star-tree is gone at execution)
   sets them itself. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
   DataFusion's plan shape and adds the decoded-column cache. Footers come from DataFusion's
-  file metadata cache (section 10).
+  file metadata cache (section 10). Each file is handed to DataFusion with the minimum, maximum
+  and null count of its columns from its footer, so a top-N reads files in the order of their
+  ranges and skips those that cannot hold its rows. A bound is given only where no row of the
+  file lies outside it: none for a float column that may hold `NaN`, and a timestamp bound is
+  rounded outwards. A remote file's footer is read at planning for a scan that has a condition
+  to prune by, or has no limit and reads a column. The second includes a filtered `LIMIT`
+  without `ORDER BY`, whose limit stays above the filter, so that query reads every footer once
+  although it may open only a few files.
 - **Rows in memory.** Only the columns the scan asks for are read and cast to the table's
   types, and each column is kept until the segment next changes. A partition whose statistics
   or dictionaries rule the filters out is not read.

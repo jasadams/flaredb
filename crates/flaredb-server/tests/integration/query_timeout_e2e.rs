@@ -660,7 +660,9 @@ async fn a_slow_reader_past_the_deadline_gets_an_error_not_a_truncated_success()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flight_runtime_error_mentioning_the_timeout_keeps_its_status() {
     let h = common::OptimizationTestHarness::builder()
-        .table("events", "id\n1\n")
+        // Two ids: a column holding one value is folded into the expression,
+        // which renames the field in the error below.
+        .table("events", "id\n1\n2\n")
         .build()
         .await;
     let addr = start_flight_server(h.ctx.clone(), Duration::from_secs(30)).await;

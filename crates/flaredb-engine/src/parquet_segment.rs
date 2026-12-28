@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::MemoryReservation;
 use parquet::file::metadata::ParquetMetaData;
@@ -1058,6 +1060,34 @@ impl ParquetSegment {
         self.indexes
             .column_stats()
             .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref))
+    }
+
+    /// What the known column statistics say about the file, for `DataFusion` to
+    /// order and skip files by, in the columns of `schema`. `None` when nothing
+    /// is known without reading the file. `has_hidden_rows` says a validity
+    /// bitmap hides rows of it: the bounds still cover those that remain, but
+    /// the row count is no longer the file's.
+    pub(crate) fn file_statistics(
+        &self,
+        schema: &Schema,
+        has_hidden_rows: bool,
+    ) -> Option<Arc<Statistics>> {
+        let known = self.known_column_stats()?;
+        let mut statistics = Statistics::new_unknown(schema);
+        for (field, column) in schema
+            .fields()
+            .iter()
+            .zip(&mut statistics.column_statistics)
+        {
+            if let Some(stats) = known.get(field.name()) {
+                *column = stats.datafusion_statistics(field.data_type());
+            }
+        }
+        // Zero is a segment whose manifest records no count.
+        if !has_hidden_rows && self.catalog_row_count != 0 {
+            statistics.num_rows = Precision::Exact(self.catalog_row_count);
+        }
+        Some(Arc::new(statistics))
     }
 
     fn statistics<'a>(&'a self) -> StatisticsIndex<impl Fn(&str) -> Option<&'a ColumnStats>> {

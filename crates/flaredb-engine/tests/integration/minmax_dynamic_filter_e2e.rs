@@ -97,17 +97,11 @@ async fn an_aggregate_of_an_expression_keeps_its_rows() {
     assert_always(&ctx, "SELECT MIN(abs(i)), MIN(u) FROM t", [93, 0]).await;
 }
 
-/// The rows the dynamic filter kept the scan under `plan` from reading on.
-fn rows_skipped(plan: &dyn ExecutionPlan) -> usize {
-    let here = plan
-        .metrics()
-        .and_then(|metrics| metrics.sum_by_name("pushdown_rows_pruned"))
-        .map_or(0, |value| value.as_usize());
-    here + plan
-        .children()
-        .iter()
-        .map(|child| rows_skipped(child.as_ref()))
-        .sum::<usize>()
+/// What the dynamic filter kept the scan under `plan` from reading: rows, and
+/// whole files by their statistics.
+fn data_skipped(plan: &dyn ExecutionPlan) -> usize {
+    common::pruned(plan, "pushdown_rows_pruned")
+        + common::pruned(plan, "files_ranges_pruned_statistics")
 }
 
 /// The fix must not cost a single `MIN` its pruning. Which rows are skipped
@@ -128,9 +122,9 @@ async fn a_single_min_still_skips_data() {
         datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
             .await
             .unwrap();
-        if rows_skipped(plan.as_ref()) > 0 {
+        if data_skipped(plan.as_ref()) > 0 {
             return;
         }
     }
-    panic!("no run of a single MIN skipped a row");
+    panic!("no run of a single MIN skipped a row or a file");
 }

@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::stats::Precision;
+use datafusion::common::{ColumnStatistics, ScalarValue};
 
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -140,6 +143,106 @@ pub struct ColumnStats {
     ///
     /// Always `false` for rows in memory, whose bounds take NaN in.
     pub may_hold_nan: bool,
+}
+
+impl ColumnStats {
+    /// These statistics of a saved file's column for `DataFusion`, as the
+    /// `declared` type. `DataFusion` skips files by the values marked exact, and
+    /// reads a column whose min equals its max as that constant, so a value is
+    /// exact only when no row of the file lies outside it. A bound need not be a
+    /// value a row holds.
+    pub(crate) fn datafusion_statistics(&self, declared: &DataType) -> ColumnStatistics {
+        let mut statistics = ColumnStatistics::new_unknown();
+        // `None` leaves open that a row group added nothing to `min` and `max`.
+        let Some(nulls) = self
+            .null_count
+            .and_then(|nulls| usize::try_from(nulls).ok())
+        else {
+            return statistics;
+        };
+        statistics.null_count = Precision::Exact(nulls);
+        if self.may_hold_nan {
+            return statistics;
+        }
+        if let Some(min) = self.min.to_bound(declared, BoundSide::Lower) {
+            statistics.min_value = Precision::Exact(min);
+        }
+        if let Some(max) = self.max.to_bound(declared, BoundSide::Upper) {
+            statistics.max_value = Precision::Exact(max);
+        }
+        statistics
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BoundSide {
+    Lower,
+    Upper,
+}
+
+impl ColumnStatValue {
+    /// This bound as a value of the `declared` type, rounded away from the rows
+    /// when the type is coarser. `None` when it cannot be one.
+    fn to_bound(&self, declared: &DataType, side: BoundSide) -> Option<ScalarValue> {
+        Some(match (declared, self) {
+            // Epoch milliseconds. A file timestamp without a zone is shifted
+            // when read as a zone other than UTC, so its bounds would not hold.
+            (DataType::Timestamp(unit, zone), Self::Int64(millis))
+                if zone
+                    .as_deref()
+                    .is_none_or(|zone| matches!(zone, "UTC" | "+00:00")) =>
+            {
+                let millis = *millis;
+                let zone = zone.clone();
+                match unit {
+                    TimeUnit::Second => ScalarValue::TimestampSecond(
+                        Some(match side {
+                            BoundSide::Lower => millis.div_euclid(1_000),
+                            BoundSide::Upper => div_ceil_i64(millis, 1_000),
+                        }),
+                        zone,
+                    ),
+                    TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(millis), zone),
+                    TimeUnit::Microsecond => {
+                        ScalarValue::TimestampMicrosecond(Some(millis.checked_mul(1_000)?), zone)
+                    }
+                    TimeUnit::Nanosecond => {
+                        ScalarValue::TimestampNanosecond(Some(millis.checked_mul(1_000_000)?), zone)
+                    }
+                }
+            }
+            (DataType::Int8, Self::Int64(v)) => ScalarValue::Int8(Some(i8::try_from(*v).ok()?)),
+            (DataType::Int16, Self::Int64(v)) => ScalarValue::Int16(Some(i16::try_from(*v).ok()?)),
+            (DataType::Int32, Self::Int64(v)) => ScalarValue::Int32(Some(i32::try_from(*v).ok()?)),
+            (DataType::Int64, Self::Int64(v)) => ScalarValue::Int64(Some(*v)),
+            (DataType::UInt8, Self::Int64(v)) => ScalarValue::UInt8(Some(u8::try_from(*v).ok()?)),
+            (DataType::UInt16, Self::Int64(v)) => {
+                ScalarValue::UInt16(Some(u16::try_from(*v).ok()?))
+            }
+            (DataType::UInt32, Self::Int64(v)) => {
+                ScalarValue::UInt32(Some(u32::try_from(*v).ok()?))
+            }
+            (DataType::UInt64, Self::UInt64(v)) => ScalarValue::UInt64(Some(*v)),
+            (DataType::Date32, Self::Int64(v)) => {
+                ScalarValue::Date32(Some(i32::try_from(*v).ok()?))
+            }
+            (DataType::Float32, Self::Float32(v)) => ScalarValue::Float32(Some(*v)),
+            (DataType::Float64, Self::Float32(v)) => ScalarValue::Float64(Some(f64::from(*v))),
+            (DataType::Float64, Self::Double(v)) => ScalarValue::Float64(Some(*v)),
+            // Parquet shortens a long minimum downwards and a long maximum
+            // upwards, so both remain bounds.
+            (DataType::Utf8, _) => ScalarValue::Utf8(Some(self.as_utf8()?)),
+            (DataType::LargeUtf8, _) => ScalarValue::LargeUtf8(Some(self.as_utf8()?)),
+            (DataType::Utf8View, _) => ScalarValue::Utf8View(Some(self.as_utf8()?)),
+            _ => return None,
+        })
+    }
+
+    fn as_utf8(&self) -> Option<String> {
+        std::str::from_utf8(self.as_bytes()?)
+            .ok()
+            .map(str::to_owned)
+    }
 }
 
 /// Whether a column's `[min, max]` proves that no value of it matches.
@@ -1899,6 +2002,43 @@ mod tests {
                  be included by the star-tree"
             );
         }
+    }
+
+    #[test]
+    fn datafusion_bounds_round_outwards_and_need_proof_of_coverage() {
+        use datafusion::arrow::datatypes::{DataType, TimeUnit};
+        use datafusion::common::ScalarValue;
+        use datafusion::common::stats::Precision;
+
+        let stats = ColumnStats {
+            min: ColumnStatValue::Int64(-1_500),
+            max: ColumnStatValue::Int64(1_500),
+            null_count: Some(2),
+            may_hold_nan: false,
+        };
+        let seconds = |zone: Option<&str>| {
+            stats
+                .datafusion_statistics(&DataType::Timestamp(TimeUnit::Second, zone.map(Into::into)))
+        };
+        let bounds = seconds(None);
+        assert_eq!(
+            (bounds.min_value, bounds.max_value),
+            (
+                Precision::Exact(ScalarValue::TimestampSecond(Some(-2), None)),
+                Precision::Exact(ScalarValue::TimestampSecond(Some(2), None)),
+            )
+        );
+        // A zoneless file time read in another zone is shifted.
+        assert_eq!(seconds(Some("+07:00")).min_value, Precision::Absent);
+
+        let unproven = ColumnStats {
+            null_count: None,
+            ..stats
+        };
+        assert_eq!(
+            unproven.datafusion_statistics(&DataType::Int64),
+            datafusion::common::ColumnStatistics::new_unknown()
+        );
     }
 
     /// NaN rows fail the bound, but the bounds leave them out.

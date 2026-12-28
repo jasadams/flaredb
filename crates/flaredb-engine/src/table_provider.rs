@@ -420,6 +420,12 @@ impl FlareTable {
         // config built below resolves the same URL from the same registry.
         let plan_stores = resolve_plan_stores(segments, state)?;
         let footers = state.runtime_env().cache_manager.get_file_metadata_cache();
+        // A scan with no limit opens every file it cannot skip, and reads the
+        // footer of each it opens. One with a limit, or with no column as for
+        // `COUNT(*)`, may read few or none. A `LIMIT` above a filter does not
+        // reach the scan, so that one counts as reading them all.
+        let reads_every_footer =
+            limit.is_none() && projection.is_none_or(|columns| !columns.is_empty());
         let acquisitions: Vec<_> = segments
             .iter()
             .zip(plan_stores)
@@ -433,6 +439,7 @@ impl FlareTable {
                     Arc::clone(&footers),
                     filter_request.clone(),
                     bloom_policy.plan_time_pruning,
+                    reads_every_footer,
                 )
             })
             .collect();
@@ -471,6 +478,7 @@ impl FlareTable {
                 .and_then(|count| visibility_rows.and_then(|rows| count.checked_add(rows)));
             let validity =
                 validity.filter(|bitmap| physical_rows == 0 || bitmap.len() < physical_rows);
+            let has_hidden_rows = validity.is_some();
             let effective = match (match_bitmap, validity) {
                 (Some(matches), Some(valid)) => Some(Arc::new(&matches & &*valid)),
                 (Some(matches), None) => Some(Arc::new(matches)),
@@ -480,7 +488,8 @@ impl FlareTable {
             if effective.as_ref().is_some_and(|bitmap| bitmap.is_empty()) {
                 continue;
             }
-            surviving.push((url, size, effective));
+            let statistics = segment.file_statistics(&self.schema, has_hidden_rows);
+            surviving.push((url, size, effective, statistics));
         }
         let prune_us = t_prune.elapsed().as_micros();
         let after_prune = surviving.len();
@@ -652,7 +661,7 @@ impl FlareTable {
             && self.scan_policy
                 == crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
             && options.limit.is_none()
-            && files.iter().all(|(_, _, bitmap)| bitmap.is_none());
+            && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
             .with_bloom_filter_on_read(options.bloom_policy.on_read)
             .with_reorder_filters(state.config_options().execution.parquet.reorder_filters)
@@ -710,7 +719,7 @@ impl FlareTable {
         );
         let mut builder = FileScanConfigBuilder::new(store_url.clone(), source);
 
-        for (url, file_size, bitmap) in files {
+        for (url, file_size, bitmap, statistics) in files {
             // For local paths, strip the leading "/" so the object store path
             // doesn't double up the slash. For S3 URLs, strip the
             // "s3://bucket/" prefix — the object store path is relative to
@@ -718,6 +727,9 @@ impl FlareTable {
             let obj_path = url_to_object_store_path(url);
             // clone: PartitionedFile::new takes ownership; obj_path is reused below for the S3 metadata key
             let mut file = PartitionedFile::new(obj_path.clone(), *file_size);
+            if let Some(statistics) = statistics {
+                file = file.with_statistics(Arc::clone(statistics));
+            }
 
             // If the inverted index produced a match bitmap for this segment,
             // load the Parquet footer metadata (pre-warming the cache for
@@ -1033,7 +1045,12 @@ pub(crate) fn url_to_object_store_path(url: &str) -> String {
 // Tests
 // ---------------------------------------------------------------------------
 
-type NativeScanFile = (String, u64, Option<Arc<RoaringBitmap>>);
+type NativeScanFile = (
+    String,
+    u64,
+    Option<Arc<RoaringBitmap>>,
+    Option<Arc<Statistics>>,
+);
 
 type NativeScanSnapshot = (
     ParquetSegment,
@@ -1043,12 +1060,15 @@ type NativeScanSnapshot = (
 );
 
 /// `plan_time_bloom` gates only the plan-time bloom load; statistics and
-/// inverted-index pruning are unaffected (FLA-198).
+/// inverted-index pruning are unaffected (FLA-198). A remote file's statistics
+/// come from its footer, read here for a request that can prune by them, and for
+/// a scan that `reads_every_footer` anyway.
 async fn acquire_scan_snapshot(
     segment: Arc<ParquetSegment>,
     footers: Arc<FileMetadataCache>,
     request: crate::segment_query::AggregationRequest,
     plan_time_bloom: bool,
+    reads_every_footer: bool,
 ) -> anyhow::Result<Option<NativeScanSnapshot>> {
     let initial_request = request.clone();
     let captured = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -1069,11 +1089,10 @@ async fn acquire_scan_snapshot(
     let Some((mut indexes, validity, bitmap, location)) = captured else {
         return Ok(None);
     };
-    if !location.starts_with("s3://")
-        || (request.predicates.is_empty()
-            && request.in_predicates.is_empty()
-            && request.range_predicates.is_empty())
-    {
+    let prunes = !(request.predicates.is_empty()
+        && request.in_predicates.is_empty()
+        && request.range_predicates.is_empty());
+    if !location.starts_with("s3://") || !(prunes || reads_every_footer) {
         return Ok(Some((indexes, validity, bitmap, location)));
     }
     // Footer pruning can await IO before the sidecar row positions are captured.
