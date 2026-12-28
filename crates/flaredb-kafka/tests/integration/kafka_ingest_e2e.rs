@@ -883,6 +883,8 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
         held.segments[0].estimated_bytes()
     );
     assert_eq!(warehouse.committed("held", 0).await, None);
+    // A partition is held only once it has rows, so the broker has answered it.
+    assert_eq!(held.health("held", 0), Some(("consuming".to_owned(), None)));
 
     // Another table keeps ingesting while the first is held.
     let flowing_last = produce(&broker, flowing_topic, 0, 0..1).await;
