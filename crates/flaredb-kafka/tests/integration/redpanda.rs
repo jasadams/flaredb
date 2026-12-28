@@ -27,7 +27,7 @@ static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// to 128 MiB.
 pub struct Broker {
     brokers: String,
-    _container: ContainerAsync<GenericImage>,
+    container: ContainerAsync<GenericImage>,
     _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
@@ -74,7 +74,7 @@ impl Broker {
         };
         Self {
             brokers: format!("127.0.0.1:{port}"),
-            _container: container,
+            container,
             _slot: slot,
         }
     }
@@ -82,6 +82,30 @@ impl Broker {
     /// The bootstrap address.
     pub fn brokers(&self) -> &str {
         &self.brokers
+    }
+
+    /// Take the broker down, keeping its topics and records.
+    pub async fn stop(&self) {
+        self.container.stop().await.expect("stop the broker");
+    }
+
+    /// Bring a stopped broker back at the same address.
+    pub async fn restart(&self) {
+        self.container.start().await.expect("restart the broker");
+    }
+
+    /// Delete `topic`.
+    pub async fn delete_topic(&self, topic: &str) {
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("admin client");
+        admin
+            .delete_topics(&[topic], &AdminOptions::new())
+            .await
+            .expect("delete topic")[0]
+            .as_ref()
+            .expect("delete topic");
     }
 
     /// Create `topic` with `partitions` partitions.

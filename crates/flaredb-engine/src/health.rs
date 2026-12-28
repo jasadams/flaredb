@@ -7,21 +7,35 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+/// Health status of a table or partition the broker has not answered for yet.
+pub const CONNECTING: &str = "connecting";
+
+/// Health status of a partition the broker has answered for since it started.
+/// It does not say that the connection is up now.
+pub const CONSUMING: &str = "consuming";
+
+/// Health status of a partition that stopped because another partition's
+/// failure stopped the whole table.
+pub const STOPPED: &str = "stopped";
+
 /// Health status of a table whose topic does not exist yet.
 pub const WAITING_FOR_TOPIC: &str = "waiting_for_topic";
 
 /// Per-table ingestion health snapshot, exposed via the `/health` endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct TableHealth {
-    /// Current ingestion status: "connecting", "consuming", "paused", "stopped",
-    /// "`waiting_for_topic`" (the table exists, its topic does not yet), or "error".
+    /// Current ingestion status: [`CONNECTING`], [`CONSUMING`], [`STOPPED`],
+    /// [`WAITING_FOR_TOPIC`] (the table exists, its topic does not yet), or the
+    /// name of a failure: "error", "`offset_went_back`", "`record_cannot_fit`",
+    /// "`persistence_failed`", "`publication_failed`", "internal" or
+    /// "`native_source_identity_failed`".
     pub status: String,
     /// Timestamp of the last successful flush, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_flush_at: Option<DateTime<Utc>>,
     /// Number of successful flushes since ingestion started.
     pub flush_count: u64,
-    /// Latest consumed Kafka offset, if any messages have been consumed.
+    /// Latest consumed Kafka offset, absent until a record has been consumed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_offset: Option<i64>,
     /// Kafka partition this ingestion task is assigned to.
@@ -30,6 +44,32 @@ pub struct TableHealth {
     /// Error message, present when status is "error" or "`waiting_for_topic`".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl TableHealth {
+    /// An entry with nothing read or saved yet.
+    #[must_use]
+    pub fn new(status: &str, partition: Option<i32>, error: Option<String>) -> Self {
+        Self {
+            status: status.to_owned(),
+            last_flush_at: None,
+            flush_count: 0,
+            latest_offset: None,
+            partition,
+            error,
+        }
+    }
+
+    /// Whether this entry says ingestion has failed, which makes `/health`
+    /// degraded. A [`STOPPED`] partition is not counted: the partition that
+    /// stopped the table is.
+    #[must_use]
+    pub fn is_failure(&self) -> bool {
+        !matches!(
+            self.status.as_str(),
+            CONNECTING | CONSUMING | STOPPED | WAITING_FOR_TOPIC
+        )
+    }
 }
 
 /// Shared registry of per-table ingestion health, written by ingestion tasks

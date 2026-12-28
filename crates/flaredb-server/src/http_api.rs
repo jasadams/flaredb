@@ -480,12 +480,12 @@ async fn health_check(
 
     // Derive overall status: "degraded" if any table is still recovering or
     // unavailable, any
-    // ingestion has an error, OR any background task has panicked/errored;
-    // "healthy" otherwise.
+    // ingestion has failed (`TableHealth::is_failure`), OR any background task
+    // has panicked/errored; "healthy" otherwise. The HTTP status stays 200.
     let has_recovering = recovery_snapshot
         .values()
         .any(|s| matches!(s, RecoveryStatus::Recovering | RecoveryStatus::Unavailable));
-    let has_ingestion_error = ingestion_snapshot.values().any(|h| h.status == "error");
+    let has_ingestion_error = ingestion_snapshot.values().any(TableHealth::is_failure);
     let has_task_error = task_health_snapshot
         .values()
         .any(|h| h.status == "panicked" || h.status == "error");

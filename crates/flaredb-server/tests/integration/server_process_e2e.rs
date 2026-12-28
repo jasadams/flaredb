@@ -924,6 +924,141 @@ async fn wait_for_keys(server: &Server, table: &str, expected: &[&str]) {
     }
 }
 
+/// Ask `/health` until `reached` accepts it.
+async fn wait_for_health(server: &Server, what: &str, reached: impl Fn(&Value) -> bool) -> Value {
+    let started = tokio::time::Instant::now();
+    loop {
+        let health = server.health().await;
+        if reached(&health) {
+            return health;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "{what}: {health}\n{}",
+            server.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether every partition `/health` should list for `table` is consuming.
+fn all_consuming(health: &Value, table: &str, partitions: usize) -> bool {
+    (0..partitions).all(|p| health["ingestion"][format!("{table}:p{p}")]["status"] == "consuming")
+}
+
+/// FLA-181: every partition is in `/health` once its source starts, before any
+/// record arrives for it, with no offset until one has been read. `.stop` and
+/// `.drop` take the entries away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_lists_every_quiet_partition_until_its_table_is_stopped_or_dropped() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("quiet", 2).await;
+    produce_ids(&broker, "quiet", 0, &[1]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "quiet", Some(SEGMENT_LIMIT))
+        .await;
+    warehouse
+        .commit_from_topic("events", "quiet", 0, 0, &[1])
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    let listed = |health: &Value| all_consuming(health, "events", 2);
+    let health = wait_for_health(&server, "both partitions consuming", listed).await;
+    for partition in ["events:p0", "events:p1"] {
+        assert!(
+            health["ingestion"][partition]["latest_offset"].is_null(),
+            "nothing has been read since the restart: {health}"
+        );
+    }
+    assert!(health["ingestion"]["events"].is_null(), "{health}");
+    assert_eq!(health["status"], "healthy", "{health}");
+
+    produce_ids(&broker, "quiet", 1, &[2]).await;
+    let health = wait_for_health(&server, "an offset for partition 1", |health| {
+        health["ingestion"]["events:p1"]["latest_offset"] == 0
+    })
+    .await;
+    assert!(
+        health["ingestion"]["events:p0"]["latest_offset"].is_null(),
+        "{health}"
+    );
+
+    let empty = |health: &Value| {
+        health["ingestion"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+    };
+    let output = server.repl(".stop events");
+    assert!(!output.contains("Error: "), "{output}");
+    let health = server.health().await;
+    assert!(empty(&health), "a stopped table has no ingestion: {health}");
+
+    let output = server.repl(".ingest quiet events");
+    assert!(!output.contains("Error: "), "{output}");
+    wait_for_health(&server, "both partitions after .ingest", listed).await;
+
+    let output = server.repl(".drop events");
+    assert!(!output.contains("Error: "), "{output}");
+    let health = server.health().await;
+    assert!(empty(&health), "a dropped table has no ingestion: {health}");
+    server.stop();
+}
+
+/// FLA-188, FLA-181: started while the broker is down, the server answers from
+/// its saved rows and reports the failure; when the broker is back, every table
+/// ingests again without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tables_ingest_again_when_a_broker_that_was_down_at_startup_returns() {
+    let broker = redpanda::Broker::start().await;
+    let warehouse = Warehouse::new().await;
+    let tables = [("events", 1), ("mirror", 2)];
+    for (table, partitions) in tables {
+        broker.create_topic(table, partitions).await;
+        produce_ids(&broker, table, 0, &[1, 2, 3]).await;
+        warehouse
+            .create_ingesting_table_as(table, broker.brokers(), table, Some(SEGMENT_LIMIT), false)
+            .await;
+        warehouse
+            .commit_from_topic(table, table, 0, 2, &[1, 2, 3])
+            .await;
+    }
+    broker.stop().await;
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &["--ingestion-metadata-refresh-secs", "1"]).await;
+    let health = wait_for_health(&server, "both tables reporting the broker", |health| {
+        tables
+            .iter()
+            .all(|(table, _)| health["ingestion"][*table]["status"] == "error")
+    })
+    .await;
+    assert_eq!(health["status"], "degraded", "{health}");
+    for (table, _) in tables {
+        wait_for_keys(&server, table, &["1", "2", "3"]).await;
+    }
+
+    broker.restart().await;
+    for (table, _) in tables {
+        produce_ids(&broker, table, 0, &[4]).await;
+    }
+    for (table, _) in tables {
+        wait_for_keys(&server, table, &["1", "2", "3", "4"]).await;
+    }
+    let health = wait_for_health(&server, "a healthy server", |health| {
+        health["status"] == "healthy"
+            && tables
+                .iter()
+                .all(|(table, partitions)| all_consuming(health, table, *partitions as usize))
+    })
+    .await;
+    for (table, _) in tables {
+        assert!(health["ingestion"][table].is_null(), "{health}");
+    }
+    server.stop();
+}
+
 /// A table whose topic does not exist at start-up is created, reports that it
 /// waits, and starts ingesting when the topic appears; partitions added later
 /// join without a restart; another table whose topic exists is not held back.
@@ -988,6 +1123,14 @@ async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
         .unwrap();
     produce_ids(&broker, "late-topic", 2, &[2]).await;
     wait_for_keys(&server, "events", &["1", "2"]).await;
+    let health = wait_for_health(&server, "the added partitions consuming", |health| {
+        all_consuming(health, "events", 3)
+    })
+    .await;
+    assert!(
+        health["ingestion"]["events:p1"]["latest_offset"].is_null(),
+        "an added partition is listed before it has a record: {health}"
+    );
     server.stop();
 }
 
@@ -1078,6 +1221,7 @@ async fn wait_for_stop(server: &Server) {
         let health = server.health().await;
         let entry = &health["ingestion"]["t:p0"];
         if entry["status"] == "offset_went_back" {
+            assert_eq!(health["status"], "degraded", "{health}");
             let error = entry["error"].as_str().unwrap_or_default();
             for named in ["table 't'", "topic 'moved'", "partition 0", "after 9,"] {
                 assert!(error.contains(named), "{error}");

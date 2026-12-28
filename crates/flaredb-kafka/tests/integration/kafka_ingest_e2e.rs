@@ -474,6 +474,89 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
     );
 }
 
+/// FLA-181: a partition is listed as connecting from the moment its task starts,
+/// and stays so while no broker answers for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_no_broker_has_answered_for_is_connecting() {
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        unused_brokers(),
+        &Spec {
+            table: "unheard",
+            topic: "unheard",
+            partitions: &[0],
+            upsert: false,
+            resume: Some(41),
+        },
+        |_| {},
+    )
+    .await;
+    let connecting = Some(("connecting".to_owned(), None));
+    assert_eq!(source.health("unheard", 0), connecting);
+    assert_eq!(
+        source.health.read().unwrap()["unheard:p0"].latest_offset,
+        None,
+        "a resumed offset has not been observed"
+    );
+    runtime.start_source(&source.config).unwrap();
+    wait_until("the source's consumer", || {
+        runtime.native_queue_counts() == (1, 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(source.health("unheard", 0), connecting);
+    source.stop().await;
+    runtime.shutdown().await.unwrap();
+}
+
+/// An error from receiving is cleared once the broker answers for the partition
+/// again, here with a record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receive_error_is_cleared_when_the_partition_is_answered_again() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    broker.create_topic("vanishing", 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "vanishing",
+            topic: "vanishing",
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    let consuming = Some(("consuming".to_owned(), None));
+    wait_until("the empty partition to be answered", || {
+        source.health("vanishing", 0) == consuming
+    })
+    .await;
+    broker.delete_topic("vanishing").await;
+    wait_until("the receive error", || {
+        source
+            .health("vanishing", 0)
+            .is_some_and(|(_, error)| error.is_some())
+    })
+    .await;
+    broker.create_topic("vanishing", 1).await;
+    produce(&broker, "vanishing", 0, 0..1).await;
+    wait_until("the error to clear", || {
+        source.health("vanishing", 0) == consuming
+    })
+    .await;
+    source.stop().await;
+    runtime.shutdown().await.unwrap();
+}
+
 /// A partition has at most one source: registering an active partition again is
 /// refused, not served by a second consumer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2123,7 +2206,7 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
     let runtime = runtime(8 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let topic = "failed-persist";
-    broker.create_topic(topic, 1).await;
+    broker.create_topic(topic, 2).await;
     let source = register(
         &runtime,
         &warehouse,
@@ -2131,7 +2214,7 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
         &Spec {
             table: "failing",
             topic,
-            partitions: &[0],
+            partitions: &[0, 1],
             upsert: false,
             resume: None,
         },
@@ -2155,14 +2238,18 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
         .fence_table_generation("failing", &uuid)
         .unwrap();
     assert!(source.writer.flush().await.is_err());
-    // The task sees the failed writer on its next pass and stops the table.
+    // Whichever partition sees the failed writer first reports the failure and
+    // stops the table; the other is reported stopped.
     wait_until("the failed save to stop the table", || {
-        source
-            .health("failing", 0)
-            .is_some_and(|(status, _)| status == "persistence_failed")
+        let mut statuses: Vec<String> = (0..2)
+            .filter_map(|partition| source.health("failing", partition))
+            .map(|(status, _)| status)
+            .collect();
+        statuses.sort();
+        statuses == ["persistence_failed", "stopped"]
     })
     .await;
-    assert!(source.stats(0).flush_failed());
+    assert!(source.stats(0).flush_failed() || source.stats(1).flush_failed());
 
     drop_table(&warehouse, "failing")
         .await
@@ -2175,7 +2262,9 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
             .unwrap()
             .contains(&"failing".to_owned())
     );
-    let _ = source.tasks[0].shutdown().await;
+    for task in &source.tasks {
+        let _ = task.shutdown().await;
+    }
     runtime.shutdown().await.unwrap();
 }
 
