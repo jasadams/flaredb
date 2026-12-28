@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::sync::Arc;
+
 use arrow::array::BooleanBufferBuilder;
 use arrow::datatypes::Schema;
 use datafusion_common::{Result, assert_eq_or_internal_err, exec_err};
@@ -124,6 +126,49 @@ impl ParquetRowSelection {
 impl From<RowSelection> for ParquetRowSelection {
     fn from(selection: RowSelection) -> Self {
         Self::new(selection)
+    }
+}
+
+/// The function a [`DeferredParquetAccessPlan`] runs on a file.
+type ApplyAccess =
+    dyn Fn(&ParquetMetaData, &mut ParquetAccessPlan) -> Result<()> + Send + Sync;
+
+/// FlareDB: row access that is worked out when a file is opened, once its footer
+/// is loaded, so that a file the scan skips costs neither. See PATCHES.md.
+///
+/// Set it on a [`PartitionedFile`](datafusion_datasource::PartitionedFile) as a
+/// [`ParquetAccessPlan`] is set, and without one or a [`ParquetRowSelection`].
+///
+/// The function is given the whole file's metadata, and the plan the file's
+/// byte range has already narrowed. It may only narrow it further, with
+/// [`ParquetAccessPlan::skip`] and [`ParquetAccessPlan::scan_selection`].
+#[derive(Clone)]
+pub struct DeferredParquetAccessPlan(Arc<ApplyAccess>);
+
+impl DeferredParquetAccessPlan {
+    /// Row access that `apply` works out for each open of the file.
+    pub fn new(
+        apply: impl Fn(&ParquetMetaData, &mut ParquetAccessPlan) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(Arc::new(apply))
+    }
+
+    /// Narrows `plan` for the file that `metadata` describes.
+    pub(crate) fn apply(
+        &self,
+        metadata: &ParquetMetaData,
+        plan: &mut ParquetAccessPlan,
+    ) -> Result<()> {
+        (self.0)(metadata, plan)
+    }
+}
+
+impl std::fmt::Debug for DeferredParquetAccessPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeferredParquetAccessPlan")
     }
 }
 

@@ -22,8 +22,9 @@ use crate::push_decoder::{
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
-    BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
-    ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
+    BloomFilterStatistics, DeferredParquetAccessPlan, Int96Coercer, ParquetAccessPlan,
+    ParquetFileMetrics, ParquetFileReaderFactory, ParquetRowSelection,
+    ParquetVirtualColumn, RowGroupAccess,
     schema_coercion::apply_file_schema_type_coercions_with_rle,
 };
 use arrow::array::RecordBatch;
@@ -1296,6 +1297,15 @@ impl FiltersPreparedParquetOpen {
             );
         }
 
+        // FlareDB: row access left for now, after the byte range and before
+        // anything that reads the plan.
+        if let Some(deferred) = prepared.extensions.get::<DeferredParquetAccessPlan>()
+        {
+            let mut access_plan = row_groups.build();
+            deferred.apply(&file_metadata, &mut access_plan)?;
+            row_groups = RowGroupAccessPlanFilter::new(access_plan);
+        }
+
         // Substituting the columns file statistics proved constant
         // (`constant_columns_from_stats`) collapsed the predicate to a
         // constant that can never be true (`false`, or NULL — filters treat
@@ -2050,6 +2060,16 @@ fn create_initial_plan(
     rg_metadata: &[RowGroupMetaData],
 ) -> Result<ParquetAccessPlan> {
     let row_group_count = rg_metadata.len();
+    // FlareDB: a deferred plan is applied later, to a plan of the whole file.
+    if extensions.get::<DeferredParquetAccessPlan>().is_some()
+        && (extensions.get::<ParquetAccessPlan>().is_some()
+            || extensions.get::<ParquetRowSelection>().is_some())
+    {
+        return exec_err!(
+            "Invalid parquet access extensions for {file_name}. \
+            DeferredParquetAccessPlan cannot be combined with another access extension"
+        );
+    }
     match (
         extensions.get::<ParquetAccessPlan>(),
         extensions.get::<ParquetRowSelection>(),

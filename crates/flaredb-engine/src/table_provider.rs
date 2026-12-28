@@ -17,6 +17,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion_datasource_parquet::DeferredParquetAccessPlan;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
 use roaring::RoaringBitmap;
 
@@ -24,7 +25,7 @@ use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::ingestion::live_table::LiveTable;
-use crate::parquet_footer::{FooterReaderFactory, load_footer};
+use crate::parquet_footer::FooterReaderFactory;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
 use crate::table_snapshot::TableSnapshot;
@@ -556,22 +557,20 @@ impl FlareTable {
 
         let mut group_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(groups.len());
         for (store_url, is_local, files) in &groups {
-            let config = self
-                .build_group_scan_config(
-                    state,
-                    store_url,
-                    *is_local,
-                    files,
-                    GroupScanOptions {
-                        predicate: predicate.clone(),
-                        filtered: !filters.is_empty(),
-                        projection,
-                        limit,
-                        statistics: single_group.then_some((total_rows, filters.is_empty())),
-                        bloom_policy,
-                    },
-                )
-                .await?;
+            let config = self.build_group_scan_config(
+                state,
+                store_url,
+                *is_local,
+                files,
+                GroupScanOptions {
+                    predicate: predicate.clone(),
+                    filtered: !filters.is_empty(),
+                    projection,
+                    limit,
+                    statistics: single_group.then_some((total_rows, filters.is_empty())),
+                    bloom_policy,
+                },
+            )?;
             group_plans.push(DataSourceExec::from_data_source(config));
         }
 
@@ -629,7 +628,7 @@ impl FlareTable {
     /// `statistics` is `Some((total_rows, filters_empty))` only in the
     /// single-group case; in the multi-store case it is `None` because the
     /// whole-table `total_rows` cannot be attached to an individual store group.
-    async fn build_group_scan_config(
+    fn build_group_scan_config(
         &self,
         state: &dyn Session,
         store_url: &ObjectStoreUrl,
@@ -670,9 +669,8 @@ impl FlareTable {
             source = source.with_predicate(pred);
         }
 
-        // Resolve the object store once: it is needed both to wire the file
-        // reader factory and to load footer metadata in the per-file loop below.
-        // Local groups use the local filesystem store; S3 groups use the store
+        // The store the file reader factory reads through. Local groups use the
+        // local filesystem store; S3 groups use the store
         // registered on the runtime env for `store_url` (via
         // register_s3_object_store in production).
         let store = if is_local {
@@ -684,7 +682,7 @@ impl FlareTable {
         };
 
         // Footers come from the query runtime's file metadata cache, which
-        // planning (the per-file loop) and every later query share.
+        // planning's pruning and every later query share.
         let footers = state.runtime_env().cache_manager.get_file_metadata_cache();
         let page_index =
             options.filtered && state.config_options().execution.parquet.enable_page_index;
@@ -725,30 +723,17 @@ impl FlareTable {
             // "s3://bucket/" prefix — the object store path is relative to
             // the bucket root.
             let obj_path = url_to_object_store_path(url);
-            // clone: PartitionedFile::new takes ownership; obj_path is reused below for the S3 metadata key
-            let mut file = PartitionedFile::new(obj_path.clone(), *file_size);
+            let mut file = PartitionedFile::new(obj_path, *file_size);
             if let Some(statistics) = statistics {
                 file = file.with_statistics(Arc::clone(statistics));
             }
 
-            // If the inverted index produced a match bitmap for this segment,
-            // load the Parquet footer metadata (pre-warming the cache for
-            // execution) and build a ParquetAccessPlan that skips row groups
-            // with zero matches. The bitmap holds global row positions within
-            // the segment's Parquet file, which align with the file's row groups
-            // identically for local and S3 segments — so both attach the access
-            // plan, from the footer in the shared cache.
-            if let Some(bm) = bitmap {
-                let metadata = load_footer(
-                    Arc::clone(&footers),
-                    store.as_ref(),
-                    object_store::path::Path::from(obj_path.as_str()),
-                    *file_size,
-                )
-                .await
-                .map_err(|error| error.context(format!("load parquet metadata for {url}")))?;
-                let access_plan = checked_bitmap_access_plan(&metadata, bm, url)?;
-                file = file.with_extension(access_plan);
+            // The bitmap (inverted or range index matches, upsert validity)
+            // holds row positions within the file, local or remote. The
+            // reader turns it into a row selection when it opens the file, so
+            // a file the scan skips costs no footer read and no selection.
+            if let Some(bitmap) = bitmap {
+                file = file.with_extension(bitmap_access(Arc::clone(bitmap), url.clone()));
             }
 
             builder = builder.with_file(file);
@@ -789,25 +774,40 @@ impl FlareTable {
 // Filter extraction helpers
 // ---------------------------------------------------------------------------
 
-fn checked_bitmap_access_plan(
+/// The rows of `bitmap` as the access to the file at `location`, worked out when
+/// the file is opened.
+fn bitmap_access(bitmap: Arc<RoaringBitmap>, location: String) -> DeferredParquetAccessPlan {
+    DeferredParquetAccessPlan::new(move |metadata, access_plan| {
+        apply_bitmap(metadata, &bitmap, &location, access_plan)
+    })
+}
+
+/// [`narrow_to_bitmap`], after checking that `bitmap` fits the whole file.
+fn apply_bitmap(
     metadata: &ParquetMetaData,
     bitmap: &RoaringBitmap,
     location: &str,
-) -> datafusion::common::Result<ParquetAccessPlan> {
+    access_plan: &mut ParquetAccessPlan,
+) -> datafusion::common::Result<()> {
     let physical_rows = metadata.file_metadata().num_rows();
-    if u32::try_from(physical_rows).is_err() {
+    let Ok(addressable_rows) = u32::try_from(physical_rows) else {
         return Err(datafusion::common::DataFusionError::Execution(format!(
-            "bitmap scan cannot address {physical_rows} physical rows"
+            "bitmap scan cannot address {physical_rows} physical rows of {location}"
+        )));
+    };
+    if let Some(last) = bitmap.max().filter(|&last| last >= addressable_rows) {
+        return Err(datafusion::common::DataFusionError::Execution(format!(
+            "bitmap selects row position {last} of {location}, which has {physical_rows} rows"
         )));
     }
-    build_access_plan_from_bitmap(metadata, bitmap).ok_or_else(|| {
+    narrow_to_bitmap(metadata, bitmap, access_plan).ok_or_else(|| {
         datafusion::common::DataFusionError::Execution(format!(
             "invalid row selection metadata for {location}"
         ))
     })
 }
 
-/// Build a [`ParquetAccessPlan`] from a bitmap of global row positions
+/// Narrow a [`ParquetAccessPlan`] to a bitmap of global row positions
 /// (inverted-index matches, or upsert validity bits).
 ///
 /// Uses pre-loaded Parquet metadata to determine row group boundaries, then
@@ -816,25 +816,26 @@ fn checked_bitmap_access_plan(
 /// groups get a `RowSelection` so the reader emits exactly the bitmap's rows.
 ///
 /// For well-formed metadata where every row offset fits in `u32`, the
-/// returned plan selects exactly the bitmap positions, so it is safe to use
-/// as a correctness filter (upsert validity), not just as a pruning
-/// optimization. Callers relying on exactness must ensure the file's total
+/// narrowed plan selects exactly the bitmap positions in the row groups it
+/// already scanned, so it is safe to use as a correctness filter (upsert
+/// validity), not just as a pruning optimization. It never scans a row group
+/// the plan skipped. Callers relying on exactness must ensure the file's total
 /// row count fits in `u32` — row groups past `u32::MAX` rows are
 /// conservatively scanned in full.
 ///
-/// Returns `None` when no plan can be built (zero row groups, or malformed
-/// metadata reporting a negative row count).
-pub(crate) fn build_access_plan_from_bitmap(
+/// Returns `None` for zero row groups, or malformed metadata reporting a
+/// negative row count.
+pub(crate) fn narrow_to_bitmap(
     metadata: &ParquetMetaData,
     bitmap: &RoaringBitmap,
-) -> Option<ParquetAccessPlan> {
+    access_plan: &mut ParquetAccessPlan,
+) -> Option<()> {
     let num_row_groups = metadata.num_row_groups();
 
     if num_row_groups == 0 {
         return None;
     }
 
-    let mut access_plan = ParquetAccessPlan::new_all(num_row_groups);
     let mut skipped_count: usize = 0;
     let mut selection_count: usize = 0;
     let mut total_selected_rows: u64 = 0;
@@ -854,6 +855,10 @@ pub(crate) fn build_access_plan_from_bitmap(
         }
         let rg_num_rows = rg_num_rows_i64.cast_unsigned();
         let rg_end = row_offset + rg_num_rows;
+        if !access_plan.should_scan(rg_idx) {
+            row_offset = rg_end;
+            continue;
+        }
 
         // RoaringBitmap stores u32 values, so cap at u32::MAX.
         let start_u32 = u32::try_from(row_offset).unwrap_or(u32::MAX);
@@ -909,7 +914,7 @@ pub(crate) fn build_access_plan_from_bitmap(
         );
     }
 
-    Some(access_plan)
+    Some(())
 }
 
 /// Convert a range of positions from a [`RoaringBitmap`] into a
@@ -1712,7 +1717,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Unit test: build_access_plan_from_bitmap produces Selection variant
+    // Unit test: narrow_to_bitmap produces Selection variant
     // -----------------------------------------------------------------------
 
     #[tokio::test]
@@ -1750,7 +1755,7 @@ mod tests {
         writer.write(&batch).expect("write batch");
         writer.close().expect("close writer");
 
-        // Load ParquetMetaData directly — no path in build_access_plan_from_bitmap.
+        // Load ParquetMetaData directly — no path in narrow_to_bitmap.
         let metadata = {
             let f = std::fs::File::open(&parquet_path).expect("open parquet file");
             ParquetMetaDataReader::new()
@@ -1765,7 +1770,8 @@ mod tests {
         bitmap.insert(5);
         bitmap.insert(6);
 
-        let access_plan = build_access_plan_from_bitmap(&metadata, &bitmap)
+        let mut access_plan = ParquetAccessPlan::new_all(metadata.num_row_groups());
+        narrow_to_bitmap(&metadata, &bitmap, &mut access_plan)
             .expect("should produce an access plan");
 
         // The file has 1 row group. With only 3 of 10 rows matching,

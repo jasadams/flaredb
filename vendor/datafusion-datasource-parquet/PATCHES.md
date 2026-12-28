@@ -54,6 +54,21 @@ holds NaN or records no count (files from `parquet` before 60 or from
 `pyarrow`). FlareDB's own whole-file check (`crates/flaredb-engine/src/segment_index.rs`) applies the
 same rule to a column's conditions.
 
+## Row access worked out when a file is opened (FLA-280)
+
+`src/access_plan.rs` adds `DeferredParquetAccessPlan`, a `PartitionedFile`
+extension holding a function, and `src/opener/mod.rs` runs it in
+`prune_row_groups`: after file-level pruning, the footer load and the byte-range
+pruning, and before anything that reads the access plan. Upstream has no such
+hook: the opener takes `ParquetAccessPlan` and `ParquetRowSelection` from the
+extensions as they were before the footer was loaded.
+
+FlareDB turns a file's matching rows (indexes, upsert validity) into a row
+selection with it, so a file a top-N skips by its min and max costs no footer
+read and no selection. It is a correctness filter, so an opener that ignored it
+would return replaced rows; the engine names the type, and so does not compile
+against the published crate. Drop it when upstream can do the same.
+
 ## A marker the engine refers to (FLA-275)
 
 `src/mod.rs` adds `pub const FLAREDB_PATCHED`. `[patch]` entries apply only from the
