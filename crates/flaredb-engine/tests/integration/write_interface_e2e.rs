@@ -278,6 +278,46 @@ async fn a_panic_in_a_save_nobody_is_waiting_for_fails_the_writer() {
     database.engine.shutdown().await;
 }
 
+/// A save that waited its turn behind one that failed writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_queued_behind_a_failed_save_writes_nothing() {
+    let mut database = Database::new().await;
+    database.create("queued", false).await;
+    let writer = database.writer("queued", SegmentLimits::default()).await;
+    let partitions = partitions(&writer, 2);
+    for partition in &partitions {
+        partition.write(&batch(&[("a", 1)]), 0).await.unwrap();
+    }
+
+    let (reached, committing) = tokio::sync::oneshot::channel();
+    let (queued, second_is_queued) = std::sync::mpsc::channel();
+    database.commits.before_next_update(move || {
+        reached.send(()).unwrap();
+        second_is_queued.recv().unwrap();
+        panic!("injected into a save");
+    });
+    let (first, second) = tokio::join!(partitions[0].flush(), async {
+        committing.await.unwrap();
+        let waiting = partitions[1].flush();
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err(),
+            "the save did not wait its turn"
+        );
+        queued.send(()).unwrap();
+        waiting.await
+    });
+
+    assert!(matches!(first, Err(WriteError::Failed(_))), "{first:?}");
+    assert!(matches!(second, Err(WriteError::Failed(_))), "{second:?}");
+    assert_eq!(partitions[1].saved_offset(), None);
+    assert!(!partitions[1].stats().save_failed());
+    assert_eq!(database.saved("queued").await, Vec::<String>::new());
+    database.engine.shutdown().await;
+}
+
 /// A save whose caller stopped waiting is still running: stopping or dropping
 /// its table waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

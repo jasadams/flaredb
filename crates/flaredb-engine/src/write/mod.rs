@@ -699,6 +699,8 @@ impl PartitionWriter {
         state: OwnedMutexGuard<PartitionState>,
     ) -> Result<OwnedMutexGuard<PartitionState>, WriteError> {
         let seal = self.core.parts.provider.seal_lock().lock_owned().await;
+        // The save waited for may have failed, and nothing is written after that.
+        self.core.check_open(&self.partition)?;
         self.core.save_to_end(&self.partition, state, seal).await
     }
 
