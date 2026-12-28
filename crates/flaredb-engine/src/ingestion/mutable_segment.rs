@@ -483,18 +483,18 @@ fn merge_column_stats(
 struct DictionaryIndex<'a>(&'a SegmentBuffer);
 
 impl SegmentIndex for DictionaryIndex<'_> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+    fn prune(&self, predicate: &Predicate<'_>) -> anyhow::Result<Pruned> {
         let values: &[String] = match predicate {
             Predicate::Equals(equality) => std::slice::from_ref(&equality.value),
             Predicate::In(list) => &list.values,
-            Predicate::Range(_) => return Pruned::NoOpinion,
+            Predicate::Range(_) => return Ok(Pruned::NoOpinion),
         };
         let buffer = self.0;
         let Ok(column) = buffer.output_schema.index_of(predicate.column()) else {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         };
         let ColSource::Dict(dictionary) = buffer.sources[column] else {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         };
         let dictionary = &buffer.dicts[dictionary];
         let ids: HashSet<i32> = values
@@ -502,9 +502,9 @@ impl SegmentIndex for DictionaryIndex<'_> {
             .filter_map(|value| dictionary.lookup_id(value))
             .collect();
         if ids.is_empty() {
-            return Pruned::Skip;
+            return Ok(Pruned::Skip);
         }
-        Pruned::rows(dictionary.matching_row_ids(&ids))
+        Ok(Pruned::rows(dictionary.matching_row_ids(&ids)))
     }
 }
 
@@ -2070,8 +2070,10 @@ impl Segment for MutableSegment {
         //    the values asked for. Does NOT intersect with the validity bitmap
         //    — intentionally less precise but avoids O(dead-rows) cost.
         buffer.is_empty()
-            || segment_index::prune(&[&buffer.stats.index(), &DictionaryIndex(&buffer)], request)
-                .is_none()
+            || matches!(
+                segment_index::prune(&[&buffer.stats.index(), &DictionaryIndex(&buffer)], request),
+                Ok(None)
+            )
     }
 }
 

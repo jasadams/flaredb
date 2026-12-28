@@ -12,6 +12,7 @@ mod concurrent_ingest_query_e2e;
 mod datafusion55_scan_e2e;
 mod decoded_column_cache_e2e;
 mod fla198_bloom_measurement;
+mod fla210_inverted_read_e2e;
 mod fla219_bloom_typed_literals;
 mod fla227_seal_e2e;
 mod fla227_type_bridge_e2e;

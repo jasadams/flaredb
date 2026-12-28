@@ -15,6 +15,7 @@
 //! predicate, before upsert validity. A count may therefore be read off them
 //! when every predicate has one.
 
+use anyhow::Result;
 use roaring::RoaringBitmap;
 
 use crate::segment_indexes::{ColumnStats, stats_rule_out};
@@ -77,11 +78,17 @@ impl Pruned {
 }
 
 pub trait SegmentIndex {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned;
+    /// # Errors
+    /// The index is there but cannot be read.
+    fn prune(&self, predicate: &Predicate<'_>) -> Result<Pruned>;
 
     /// [`Self::prune`] for a predicate that is one of those of `request`, all
     /// of which a matching row passes.
-    fn prune_within(&self, predicate: &Predicate<'_>, _request: &AggregationRequest) -> Pruned {
+    fn prune_within(
+        &self,
+        predicate: &Predicate<'_>,
+        _request: &AggregationRequest,
+    ) -> Result<Pruned> {
         self.prune(predicate)
     }
 }
@@ -102,12 +109,16 @@ impl<'a, F: Fn(&str) -> Option<&'a ColumnStats>> StatisticsIndex<F> {
 }
 
 impl<'a, F: Fn(&str) -> Option<&'a ColumnStats>> SegmentIndex for StatisticsIndex<F> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
-        self.rule_out(predicate, false)
+    fn prune(&self, predicate: &Predicate<'_>) -> Result<Pruned> {
+        Ok(self.rule_out(predicate, false))
     }
 
-    fn prune_within(&self, predicate: &Predicate<'_>, request: &AggregationRequest) -> Pruned {
-        self.rule_out(predicate, excludes_nan(request, predicate.column()))
+    fn prune_within(
+        &self,
+        predicate: &Predicate<'_>,
+        request: &AggregationRequest,
+    ) -> Result<Pruned> {
+        Ok(self.rule_out(predicate, excludes_nan(request, predicate.column())))
     }
 }
 
@@ -148,17 +159,20 @@ pub struct SegmentPruning {
 /// means the segment holds no matching row.
 ///
 /// A predicate stops being asked about once an index has listed its rows.
+///
+/// # Errors
+/// An index it asks cannot be read.
 pub fn prune(
     indexes: &[&dyn SegmentIndex],
     request: &AggregationRequest,
-) -> Option<SegmentPruning> {
+) -> Result<Option<SegmentPruning>> {
     let mut pending: Vec<Predicate<'_>> = predicates(request).collect();
     let mut rows: Option<RoaringBitmap> = None;
     for index in indexes {
         let mut unanswered = Vec::with_capacity(pending.len());
         for predicate in pending {
-            match index.prune_within(&predicate, request) {
-                Pruned::Skip => return None,
+            match index.prune_within(&predicate, request)? {
+                Pruned::Skip => return Ok(None),
                 Pruned::Rows(matching) => {
                     let narrowed = match rows.take() {
                         Some(mut current) => {
@@ -168,7 +182,7 @@ pub fn prune(
                         None => matching,
                     };
                     if narrowed.is_empty() {
-                        return None;
+                        return Ok(None);
                     }
                     rows = Some(narrowed);
                 }
@@ -177,8 +191,8 @@ pub fn prune(
         }
         pending = unanswered;
     }
-    Some(SegmentPruning {
+    Ok(Some(SegmentPruning {
         exact: pending.is_empty() && request.exclusion_predicates.is_empty(),
         rows,
-    })
+    }))
 }

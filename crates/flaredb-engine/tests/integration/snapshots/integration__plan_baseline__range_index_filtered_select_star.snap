@@ -1,5 +1,5 @@
 ---
-source: tests/plan_baseline.rs
+source: crates/flaredb-engine/tests/integration/plan_baseline.rs
 expression: text
 ---
-DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[tenant_id, event_type, value], file_type=parquet, predicate=value@2 >= 300 AND value@2 >= 300, pruning_predicate=value_null_count@1 != row_count@2 AND value_max@0 >= 300 AND value_null_count@1 != row_count@2 AND value_max@0 >= 300, required_guarantees=[]
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[tenant_id, event_type, value], file_type=parquet, predicate=value@2 >= 300, pruning_predicate=value_null_count@1 != row_count@2 AND value_max@0 >= 300, required_guarantees=[]

@@ -1740,10 +1740,11 @@ mod tests {
         assert_eq!(&record.indexes, &seg.indexes);
 
         // Verify the index is readable and contains expected data.
-        let mut file = std::fs::File::open(&idx_path).expect("open inverted.idx");
-        let index = crate::inverted_index::InvertedIndex::read_from(&mut file).expect("read index");
-        let nyc = index.lookup("city", "NYC");
-        assert!(nyc.is_some(), "inverted index should contain city=NYC");
+        let nyc = crate::inverted_index::rows_in_file(&idx_path, "city", "NYC");
+        assert!(
+            nyc.is_some_and(|rows| !rows.is_empty()),
+            "inverted index should contain city=NYC"
+        );
     }
 
     #[tokio::test]

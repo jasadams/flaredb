@@ -1,5 +1,5 @@
 ---
-source: tests/integration/common/mod.rs
+source: crates/flaredb-engine/tests/integration/common/mod.rs
 description: "SELECT SUM(amount) FROM t WHERE region IN (10, 1.5)"
 expression: text
 ---
@@ -7,4 +7,4 @@ AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
   CoalescePartitionsExec
     AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=CAST(region@0 AS Float64) IN (SET) ([10, 1.5]) AND CAST(region@0 AS Float64) IN (SET) ([10, 1.5]), pruning_predicate=(region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64;N) <= 10 AND 10 <= CAST(region_max@1 AS Float64;N) OR region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64;N) <= 1.5 AND 1.5 <= CAST(region_max@1 AS Float64;N)) AND (region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64;N) <= 10 AND 10 <= CAST(region_max@1 AS Float64;N) OR region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64;N) <= 1.5 AND 1.5 <= CAST(region_max@1 AS Float64;N)), required_guarantees=[]
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=CAST(region@0 AS Float64) IN (SET) ([10, 1.5]), pruning_predicate=region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64;N) <= 10 AND 10 <= CAST(region_max@1 AS Float64;N) OR region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64;N) <= 1.5 AND 1.5 <= CAST(region_max@1 AS Float64;N), required_guarantees=[]

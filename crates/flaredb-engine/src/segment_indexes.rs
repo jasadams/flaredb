@@ -27,7 +27,7 @@ use crate::index_cache::{
 use crate::index_catalog::{
     ArtifactLocation, DataBinding, IndexCatalog, IndexKind, ManifestIndexCatalog,
 };
-use crate::inverted_index::InvertedIndex;
+use crate::inverted_index::InvertedIndexReader;
 use crate::range_bitmap::RangeBitmap;
 use crate::segment_index::Predicate;
 use crate::star_tree::builder::StarTreeIndex;
@@ -546,12 +546,15 @@ impl SegmentIndexes {
             .is_some_and(|path| path.is_file())
     }
 
-    /// Return the inverted index for this segment, loading it through the
-    /// shared cache on first access.
+    /// Open this segment's inverted index, for the lookups of one predicate.
+    /// Its block lists come from the shared cache.
     ///
     /// Returns `Ok(None)` when no inverted cache is configured or the inverted
     /// index file does not exist on disk.
-    pub fn inverted(&self) -> Result<Option<Arc<InvertedIndex>>> {
+    ///
+    /// # Errors
+    /// The file is there but cannot be read, or is damaged.
+    pub fn inverted(&self) -> Result<Option<InvertedIndexReader>> {
         let Some(cache) = &self.inverted_cache else {
             return Ok(None);
         };
@@ -560,11 +563,7 @@ impl SegmentIndexes {
             return Ok(None);
         };
 
-        let index = cache
-            .get_or_load(&idx_path)
-            .context("failed to load inverted index through cache")?;
-
-        Ok(Some(index))
+        InvertedIndexReader::open(&idx_path, cache)
     }
 
     /// The bloom filter cache, which also holds those read from object storage.
@@ -1383,7 +1382,7 @@ mod tests {
 
         let index = result.expect("already checked is_some");
         assert!(
-            index.lookup("city", "NYC").is_some(),
+            index.covers("city"),
             "loaded inverted index should contain city=NYC"
         );
 

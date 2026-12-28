@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::catalog::TableMetadata;
 
@@ -268,8 +268,7 @@ pub enum IndexStatus {
 /// `PathBuf`-keyed cache is not locked into the trait surface.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ArtifactLocation {
-    /// Local sidecar file (today's model). The cache loads it via the existing
-    /// `CacheableIndex::load_from_path`.
+    /// Local sidecar file (today's model). The cache of its kind loads it.
     LocalFile(PathBuf),
     /// Object-store artifact (Phase 5+ separate index store). Not loaded in
     /// Phase 1; included so the type is migration-stable.
@@ -500,7 +499,10 @@ impl IndexCatalog for ManifestIndexCatalog {
             // governs only owned local sidecars. Scan fallback from here.
             return Ok(None);
         };
-        if !path.exists() {
+        if !path
+            .try_exists()
+            .with_context(|| format!("cannot check index file {}", path.display()))?
+        {
             return Ok(None);
         }
 

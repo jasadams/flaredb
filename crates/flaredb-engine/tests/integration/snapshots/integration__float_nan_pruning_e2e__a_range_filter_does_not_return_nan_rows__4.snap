@@ -1,6 +1,6 @@
 ---
-source: tests/integration/common/mod.rs
+source: crates/flaredb-engine/tests/integration/common/mod.rs
 description: SELECT id FROM t WHERE x < 5 AND id >= 0
 expression: text
 ---
-DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[id], file_type=parquet, predicate=x@1 < 5 AND id@0 >= 0 AND x@1 < 5 AND id@0 >= 0, pruning_predicate=x_null_count@1 != row_count@2 AND x_min@0 < 5 AND id_null_count@4 != row_count@2 AND id_max@3 >= 0 AND x_null_count@1 != row_count@2 AND x_min@0 < 5 AND id_null_count@4 != row_count@2 AND id_max@3 >= 0, required_guarantees=[]
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[id], file_type=parquet, predicate=x@1 < 5 AND id@0 >= 0, pruning_predicate=x_null_count@1 != row_count@2 AND x_min@0 < 5 AND id_null_count@4 != row_count@2 AND id_max@3 >= 0, required_guarantees=[]

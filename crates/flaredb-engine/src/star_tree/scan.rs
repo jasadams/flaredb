@@ -40,7 +40,7 @@ use super::serve::{metric_positions, select_star_tree};
 use crate::parquet_segment::ParquetSegment;
 use crate::query_exec::{QueryStats, QueryStatsSlot};
 use crate::segment_query::AggregationRequest;
-use crate::table_provider::{FlareTable, filter_pushdown};
+use crate::table_provider::{FlareTable, ScanPredicate, filter_pushdown};
 use crate::table_snapshot::TableSnapshot;
 
 /// One index whose documents answer part of the query.
@@ -62,12 +62,14 @@ pub(crate) struct SegmentScan {
 }
 
 impl SegmentScan {
-    /// Plan `partial` over the captured rows of `segments`.
+    /// Plan `partial` over the captured rows of `segments`. `scan_predicate`
+    /// says whether the plan will be optimized afterwards.
     pub(crate) async fn plan(
         &self,
         session: &dyn Session,
         segments: Vec<Arc<ParquetSegment>>,
         mutable: bool,
+        scan_predicate: ScanPredicate,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let snapshot = Arc::clone(&self.snapshot);
         let provider = if mutable {
@@ -75,7 +77,8 @@ impl SegmentScan {
         } else {
             FlareTable::sealed_part_of(&snapshot, segments)
         }
-        .with_complete_column_scans();
+        .with_complete_column_scans()
+        .with_scan_predicate(scan_predicate);
         let pending = pending_scan(&self.partial)?;
         let scan = provider
             .scan(
@@ -107,7 +110,10 @@ impl SegmentScan {
             context.runtime_env(),
         )
         .state();
-        let plan = self.plan(&session, vec![segment], false).await?;
+        // Executed as built: no optimizer runs over it.
+        let plan = self
+            .plan(&session, vec![segment], false, ScanPredicate::SetByScan)
+            .await?;
         execute_stream(plan, context)
     }
 

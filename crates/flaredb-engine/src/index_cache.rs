@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 
 use crate::bloom_filter::BloomFilterSet;
-use crate::inverted_index::InvertedIndex;
+use crate::inverted_index::InvertedDirectory;
 use crate::range_bitmap::RangeBitmap;
 use crate::star_tree::builder::StarTreeIndex;
 
@@ -43,12 +43,11 @@ impl CacheableIndex for StarTreeIndex {
     }
 }
 
-impl CacheableIndex for InvertedIndex {
+impl CacheableIndex for InvertedDirectory {
     fn load_from_path(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open inverted index: {}", path.display()))?;
-        // Parsed a few bytes at a time, so unbuffered it is a system call each.
-        Self::read_from(&mut BufReader::new(file))
+        Self::read(&file)
     }
 
     fn estimated_byte_size(&self) -> usize {
@@ -93,8 +92,8 @@ impl CacheableIndex for RangeBitmap {
 pub struct IndexLruCache<T: CacheableIndex> {
     inner: Mutex<LruCacheInner<T>>,
     /// Count of disk loads (cache misses) since construction. A miss is any
-    /// `get_or_load` call that read the index from disk rather than returning
-    /// a resident `Arc`. Used to assert index-load behavior in tests (the
+    /// `get_or_load` or `get_or_load_open` call that read the index from disk
+    /// rather than returning a resident `Arc`. Used to assert index-load behavior in tests (the
     /// CLAUDE.md query-path rule): a query that never touches a given index
     /// leaves this at its prior value, and a retained cache produces zero new
     /// misses on a repeated query.
@@ -146,6 +145,11 @@ impl IndexFileGeneration {
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("read immutable index generation: {}", path.display()))?;
+        Self::of(&metadata)
+    }
+
+    /// The identity `metadata` describes; of an open file, the one it holds.
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Result<Self> {
         Ok(Self {
             size: metadata.len(),
             modified: metadata.modified()?,
@@ -187,41 +191,22 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<T>> {
         let cache_name = T::cache_name();
 
-        // Profiling: timing fields are nanosecond-cheap and always computed;
-        // emission is gated by the `query_profile` tracing target. Enable with
-        // `RUST_LOG=query_profile=debug`.
-        let t_lock = std::time::Instant::now();
-
         // Bind hits and loads to the selected immutable file generation.
         // Storage snapshot callers hold their replacement barrier across this
         // lookup; cache callers outside that barrier still reject raced fills.
         let generation = IndexFileGeneration::read(idx_path)?;
 
         // Phase 1: Check cache (fast path).
+        if let Some(value) = self.cached(idx_path, &generation)? {
+            return Ok(value);
+        }
         {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
-            let lock_wait_us = t_lock.elapsed().as_micros();
-
-            if let Some(entry) = inner.entries.get(idx_path)
-                && entry.generation.as_ref() == Some(&generation)
+            let mut inner = self.lock()?;
+            if inner
+                .entries
+                .get(idx_path)
+                .is_some_and(|entry| entry.generation.as_ref() != Some(&generation))
             {
-                let arc = Arc::clone(&entry.value);
-                touch_access_order(&mut inner.access_order, idx_path);
-                drop(inner);
-                tracing::debug!(
-                    target: "query_profile",
-                    cache = cache_name,
-                    event = "hit",
-                    lock_wait_us,
-                    path = %idx_path.display(),
-                    "index cache get_or_load",
-                );
-                return Ok(arc);
-            }
-            if inner.entries.contains_key(idx_path) {
                 anyhow::ensure!(
                     IndexFileGeneration::read(idx_path)? == generation,
                     "{cache_name} index generation changed during cache lookup: {}",
@@ -231,27 +216,96 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             }
         } // Lock dropped here.
 
-        // Phase 2: Load from disk without holding the lock. This is the cache
-        // miss — count it for index-load assertions in tests.
+        // Phase 2: Load from disk without holding the lock.
+        let (value, byte_size) = self.load_missed(idx_path, || {
+            T::load_from_path(idx_path).with_context(|| {
+                format!("failed to load {cache_name} index: {}", idx_path.display())
+            })
+        })?;
+
+        self.insert_loaded(idx_path, generation, value, byte_size)
+    }
+
+    /// [`Self::get_or_load`] for a caller that holds the file open: the cached
+    /// value is used only if it was read from that `generation`, and `load`
+    /// reads it from the caller's handle, so the two cannot differ.
+    pub(crate) fn get_or_load_open(
+        &self,
+        idx_path: &Path,
+        generation: IndexFileGeneration,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        if let Some(value) = self.cached(idx_path, &generation)? {
+            return Ok(value);
+        }
+        let (value, byte_size) = self.load_missed(idx_path, load)?;
+        admit(
+            &mut *self.lock()?,
+            idx_path,
+            LruEntry {
+                value: Arc::clone(&value),
+                byte_size,
+                generation: Some(generation),
+            },
+        );
+        Ok(value)
+    }
+
+    /// A cache miss: the value `load` reads, and its size. Misses are counted
+    /// for the index-load assertions in tests.
+    fn load_missed(
+        &self,
+        idx_path: &Path,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<(Arc<T>, usize)> {
         self.miss_count.fetch_add(1, Ordering::Relaxed);
         let t_disk = std::time::Instant::now();
-        let index = T::load_from_path(idx_path).with_context(|| {
-            format!("failed to load {cache_name} index: {}", idx_path.display())
-        })?;
-        let disk_load_us = t_disk.elapsed().as_micros();
-        let byte_size = index.estimated_byte_size();
-        let arc = Arc::new(index);
+        let value = load()?;
+        let byte_size = value.estimated_byte_size();
         tracing::debug!(
             target: "query_profile",
-            cache = cache_name,
+            cache = T::cache_name(),
             event = "miss",
-            disk_load_us,
+            disk_load_us = t_disk.elapsed().as_micros(),
             byte_size,
             path = %idx_path.display(),
-            "index cache get_or_load",
+            "index cache load",
         );
+        Ok((Arc::new(value), byte_size))
+    }
 
-        self.insert_loaded(idx_path, generation, arc, byte_size)
+    /// The resident value of `key`, if it was read from `generation`.
+    fn cached(&self, key: &Path, generation: &IndexFileGeneration) -> Result<Option<Arc<T>>> {
+        // Emitted only with `RUST_LOG=query_profile=debug`.
+        let t_lock = std::time::Instant::now();
+        let mut inner = self.lock()?;
+        let lock_wait_us = t_lock.elapsed().as_micros();
+        let value = inner
+            .entries
+            .get(key)
+            .filter(|entry| entry.generation.as_ref() == Some(generation))
+            .map(|entry| Arc::clone(&entry.value));
+        if value.is_some() {
+            touch_access_order(&mut inner.access_order, key);
+        }
+        drop(inner);
+        if value.is_some() {
+            tracing::debug!(
+                target: "query_profile",
+                cache = T::cache_name(),
+                event = "hit",
+                lock_wait_us,
+                path = %key.display(),
+                "index cache hit",
+            );
+        }
+        Ok(value)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, LruCacheInner<T>>> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("{} index cache lock poisoned", T::cache_name()))
     }
 
     fn insert_loaded(
@@ -271,10 +325,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             idx_path.display()
         );
         // Phase 3: Re-acquire lock and insert (check for concurrent load).
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
+        let mut inner = self.lock()?;
 
         // Check again under the cache lock before replacing an entry. A new
         // generation may have been admitted between our stat and this lock.
@@ -352,8 +403,8 @@ impl<T: CacheableIndex> IndexLruCache<T> {
 
     /// Total number of disk loads (cache misses) since construction.
     ///
-    /// A miss is any `get_or_load` call that read the index from disk rather
-    /// than returning a resident `Arc`. This is monotonic and never decreases.
+    /// A miss is any `get_or_load` or `get_or_load_open` call that read the
+    /// index from disk rather than returning a resident `Arc`. This is monotonic and never decreases.
     /// Used by index-path tests to assert that a query does NOT load a given
     /// index (count stays flat) and that a retained cache serves a repeated
     /// query without new disk loads (no new misses).
@@ -430,7 +481,7 @@ impl<T: CacheableIndex> std::fmt::Debug for IndexLruCache<T> {
 pub type StarTreeIndexCache = IndexLruCache<StarTreeIndex>;
 
 /// Shared LRU cache for inverted indexes across all segments.
-pub type InvertedIndexCache = IndexLruCache<InvertedIndex>;
+pub type InvertedIndexCache = IndexLruCache<InvertedDirectory>;
 
 /// Shared LRU cache for bloom filters across all segments.
 pub type BloomFilterCache = IndexLruCache<BloomFilterSet>;
@@ -448,6 +499,7 @@ mod tests {
 
     use super::*;
     use crate::ingestion::flush::SealIndexConfig;
+    use crate::inverted_index::{InvertedIndex, InvertedIndexReader};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
     fn test_star_tree_config() -> StarTreeConfig {
@@ -600,7 +652,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inverted_same_path_rebuild_refreshes_row_ids_while_old_arc_remains_valid() {
+    fn inverted_same_path_rebuild_refreshes_row_ids_while_an_open_reader_keeps_its_own() {
         let root = TempDir::new().expect("fixture root");
         let path = root.path().join("inverted.idx");
         let replacement = root.path().join("replacement.idx");
@@ -614,23 +666,26 @@ mod tests {
                 .write_to(&mut std::fs::File::create(file).expect("sidecar file"))
                 .expect("write inverted index");
         }
-        let (original, current) = replace_warm_generation::<InvertedIndex>(&path, &replacement);
-        assert_eq!(
-            original
-                .lookup("key", "old")
-                .expect("old row IDs")
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![0, 2]
-        );
-        assert_eq!(
-            current
-                .lookup("key", "old")
-                .expect("new row IDs")
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
+        let cache = InvertedIndexCache::new(usize::MAX);
+        let open = || {
+            InvertedIndexReader::open(&path, &cache)
+                .expect("open")
+                .expect("the file exists")
+        };
+        let rows = |reader: &InvertedIndexReader| -> Vec<u32> {
+            let found = reader.lookup("key", &["old"]).expect("read");
+            found.expect("covered").iter().flatten().collect()
+        };
+
+        let original = open();
+        std::fs::rename(&replacement, &path).expect("publish replacement at same path");
+        let current = open();
+        assert_eq!(rows(&original), [0, 2]);
+        assert_eq!(rows(&current), [1]);
+        assert_eq!(cache.miss_count(), 2, "a new file reloads the block lists");
+        assert_eq!(rows(&open()), [1]);
+        assert_eq!(cache.miss_count(), 2, "the same file does not");
+        assert_eq!(cache.entry_count(), 1);
     }
 
     #[cfg(unix)]
@@ -1088,7 +1143,7 @@ mod tests {
         );
         // Verify the loaded index has content — the CSV has city and country columns.
         assert!(
-            index.lookup("city", "NYC").is_some(),
+            index.covers("city"),
             "loaded inverted index should have city=NYC"
         );
     }
@@ -1151,10 +1206,7 @@ mod tests {
             1,
             "cache should have one entry after A"
         );
-        assert!(
-            first.lookup("city", "NYC").is_some(),
-            "index A should be valid"
-        );
+        assert!(first.covers("city"), "index A should be valid");
 
         // Load second index — should evict the first.
         let second = cache
@@ -1165,10 +1217,7 @@ mod tests {
             1,
             "cache should still have exactly one entry after eviction"
         );
-        assert!(
-            second.lookup("city", "Paris").is_some(),
-            "index B should be valid"
-        );
+        assert!(second.covers("city"), "index B should be valid");
 
         // The surviving entry should be the second index (B), not the first.
         let reloaded_b = cache
@@ -1201,7 +1250,7 @@ mod tests {
             .expect("get_or_load with zero budget should succeed");
 
         assert!(
-            index.lookup("city", "NYC").is_some(),
+            index.covers("city"),
             "loaded index should be usable even with zero-budget cache"
         );
         assert_eq!(

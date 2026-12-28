@@ -18,7 +18,6 @@ use crate::index_cache::{
 use crate::index_filter::{
     AndFilter, IndexFilter, InvertedIndexFilter, RangeIndexFilter, ValidDocIdsFilter,
 };
-use crate::inverted_index::InvertedIndex;
 use crate::segment_index::{
     self, Predicate, Pruned, SegmentIndex, SegmentPruning, StatisticsIndex,
 };
@@ -527,8 +526,13 @@ impl ParquetSegment {
     /// Sidecars belong to the directory generation captured with this segment.
     /// A remote object remains readable after its local sidecars are replaced;
     /// its scan then uses predicates on raw rows instead of foreign row IDs.
-    pub(crate) fn scan_index_bitmap(&self, request: &AggregationRequest) -> Option<RoaringBitmap> {
-        self.scan_filter(request).and_then(|filter| filter.bitmap())
+    pub(crate) fn scan_index_bitmap(
+        &self,
+        request: &AggregationRequest,
+    ) -> Result<Option<RoaringBitmap>> {
+        Ok(self
+            .scan_filter(request)?
+            .and_then(|filter| filter.bitmap()))
     }
 
     /// Number of native provider plans created for this shared segment handle.
@@ -585,7 +589,8 @@ impl Segment for ParquetSegment {
     }
 
     fn can_prune(&self, request: &AggregationRequest) -> bool {
-        self.can_prune_snapshot(request)
+        // A segment an index cannot be read for is kept: reading it reports why.
+        matches!(self.can_prune_snapshot(request), Ok(true))
     }
 }
 
@@ -653,10 +658,10 @@ impl<'a> BloomIndex<'a> {
 }
 
 impl SegmentIndex for BloomIndex<'_> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+    fn prune(&self, predicate: &Predicate<'_>) -> Result<Pruned> {
         let column = predicate.column();
         let Some(values) = candidate_values(predicate, self.segment.known_column_stats()) else {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         };
         let rules_out = |bloom: &BloomFilterSet| {
             // `all` stops at the first value that may be present.
@@ -672,55 +677,39 @@ impl SegmentIndex for BloomIndex<'_> {
             },
             rules_out,
         );
-        if absent {
+        Ok(if absent {
             Pruned::Skip
         } else {
             Pruned::NoOpinion
-        }
+        })
     }
 }
 
-/// The inverted index file, loaded when first asked about.
-struct InvertedSidecar<'a> {
-    segment: &'a ParquetSegment,
-    index: OnceCell<Option<Arc<InvertedIndex>>>,
-}
-
-impl<'a> InvertedSidecar<'a> {
-    const fn new(segment: &'a ParquetSegment) -> Self {
-        Self {
-            segment,
-            index: OnceCell::new(),
-        }
-    }
-}
+/// The inverted index file, opened for each predicate it is asked about.
+struct InvertedSidecar<'a>(&'a ParquetSegment);
 
 impl SegmentIndex for InvertedSidecar<'_> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+    fn prune(&self, predicate: &Predicate<'_>) -> Result<Pruned> {
         if !predicate.names_values() {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         }
-        let Some(index) = self
-            .index
-            .get_or_init(|| self.segment.indexes.inverted().ok().flatten())
-        else {
-            return Pruned::NoOpinion;
-        };
         let column = predicate.column();
-        if !index.covers(column) {
-            return Pruned::NoOpinion;
-        }
-        let Some(values) = candidate_values(predicate, self.segment.known_column_stats()) else {
-            return Pruned::NoOpinion;
+        let Some(index) = self.0.indexes.inverted()? else {
+            return Ok(Pruned::NoOpinion);
         };
-        // Unioned all at once: adding one value's rows at a time costs the
-        // square of the list's length.
-        Pruned::rows(
-            values
-                .into_iter()
-                .filter_map(|value| index.lookup(column, value))
-                .union(),
-        )
+        if !index.covers(column) {
+            return Ok(Pruned::NoOpinion);
+        }
+        let Some(values) = candidate_values(predicate, self.0.known_column_stats()) else {
+            return Ok(Pruned::NoOpinion);
+        };
+        Ok(index
+            .lookup(column, &values)?
+            .map_or(Pruned::NoOpinion, |bitmaps| {
+                // Unioned all at once: adding one value's rows at a time costs
+                // the square of the list's length.
+                Pruned::rows(bitmaps.iter().union())
+            }))
     }
 }
 
@@ -729,19 +718,21 @@ impl SegmentIndex for InvertedSidecar<'_> {
 struct RangeSidecar<'a>(&'a ParquetSegment);
 
 impl SegmentIndex for RangeSidecar<'_> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+    fn prune(&self, predicate: &Predicate<'_>) -> Result<Pruned> {
         let Predicate::Range(range) = predicate else {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         };
         let Some((lower, lower_inclusive, upper, upper_inclusive)) = range_bounds(range) else {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         };
         let Some(bitmap) = self.0.indexes.range(predicate.column()).ok().flatten() else {
-            return Pruned::NoOpinion;
+            return Ok(Pruned::NoOpinion);
         };
-        RangeIndexFilter::new(bitmap, lower, lower_inclusive, upper, upper_inclusive)
-            .bitmap()
-            .map_or(Pruned::NoOpinion, Pruned::rows)
+        Ok(
+            RangeIndexFilter::new(bitmap, lower, lower_inclusive, upper, upper_inclusive)
+                .bitmap()
+                .map_or(Pruned::NoOpinion, Pruned::rows),
+        )
     }
 }
 
@@ -832,7 +823,10 @@ impl ParquetSegment {
 
     /// Whether the column statistics known so far prove that no row matches.
     fn stats_prove_no_match(&self, request: &AggregationRequest) -> bool {
-        segment_index::prune(&[&self.statistics()], request).is_none()
+        matches!(
+            segment_index::prune(&[&self.statistics()], request),
+            Ok(None)
+        )
     }
 
     /// Populate footer-derived column statistics for an S3-backed segment so the
@@ -1051,7 +1045,10 @@ impl ParquetSegment {
     fn footer_proves_no_match(&self, request: &AggregationRequest) -> bool {
         // Footer-derived metadata belongs to the immutable remote object even
         // when a reader has no sidecar directory, or the object was replaced.
-        segment_index::prune(&[&self.statistics(), &BloomIndex::remote(self)], request).is_none()
+        matches!(
+            segment_index::prune(&[&self.statistics(), &BloomIndex::remote(self)], request),
+            Ok(None)
+        )
     }
 
     /// The column statistics known without reading anything: those read at
@@ -1080,7 +1077,7 @@ impl ParquetSegment {
     fn inverted_for(&self, request: &AggregationRequest) -> Option<InvertedSidecar<'_>> {
         self.indexes
             .should_probe_inverted(value_columns(request))
-            .then(|| InvertedSidecar::new(self))
+            .then_some(InvertedSidecar(self))
     }
 
     /// Whether the bloom filters are known to cover a column `request` names
@@ -1094,9 +1091,11 @@ impl ParquetSegment {
 
     /// Rows a raw scan may skip to. It can answer only some predicates: the
     /// scan applies the whole WHERE clause to whatever this leaves.
-    fn scan_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+    fn scan_filter(&self, request: &AggregationRequest) -> Result<Option<Box<dyn IndexFilter>>> {
         if self.footer_proves_no_match(request) {
-            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+            return Ok(Some(Box::new(InvertedIndexFilter::new(
+                RoaringBitmap::new(),
+            ))));
         }
 
         let bloom = self.bloom_for(request);
@@ -1110,23 +1109,30 @@ impl ParquetSegment {
         indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
         indexes.push(&range);
 
-        match segment_index::prune(&indexes, request) {
+        Ok(match segment_index::prune(&indexes, request)? {
             None => Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new()))),
             // No index listed any row: nothing to narrow the scan with.
             Some(pruning) => pruning.rows.map(|rows| self.compose_with_validity(rows)),
-        }
+        })
     }
 
     /// The rows matching the whole WHERE clause, for a count that reads no
     /// data. `None`, so the segment is scanned, unless every predicate is
     /// answered exactly.
-    #[must_use]
-    pub fn count_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+    ///
+    /// # Errors
+    /// An index it asks cannot be read.
+    pub fn count_filter(
+        &self,
+        request: &AggregationRequest,
+    ) -> Result<Option<Box<dyn IndexFilter>>> {
         if self.footer_proves_no_match(request) {
-            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+            return Ok(Some(Box::new(InvertedIndexFilter::new(
+                RoaringBitmap::new(),
+            ))));
         }
         if !request.exclusion_predicates.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let bloom = self.bloom_for(request);
@@ -1137,14 +1143,14 @@ impl ParquetSegment {
         indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
         indexes.push(&range);
 
-        match segment_index::prune(&indexes, request) {
+        Ok(match segment_index::prune(&indexes, request)? {
             None => Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new()))),
             Some(SegmentPruning {
                 rows: Some(rows),
                 exact: true,
             }) => Some(self.compose_with_validity(rows)),
             Some(_) => None,
-        }
+        })
     }
 
     /// The rows, and on an upsert table only those still valid.
@@ -1162,26 +1168,26 @@ impl ParquetSegment {
     /// How this segment answers `request`. Reads the index files it needs to
     /// prune or count, so it is not for an async thread. A star-tree is loaded
     /// only when the query reads it.
-    pub(crate) fn answer(&self, request: &Arc<AggregationRequest>) -> SegmentAnswer {
-        if self.can_prune_snapshot(request) {
-            return SegmentAnswer::Pruned;
+    pub(crate) fn answer(&self, request: &Arc<AggregationRequest>) -> Result<SegmentAnswer> {
+        if self.can_prune_snapshot(request)? {
+            return Ok(SegmentAnswer::Pruned);
         }
         if let Some(st_request) = self.star_tree_request(request)
             && self.indexes.star_tree_file_is_present()
         {
-            return SegmentAnswer::StarTree(match st_request {
+            return Ok(SegmentAnswer::StarTree(match st_request {
                 std::borrow::Cow::Borrowed(_) => Arc::clone(request),
                 std::borrow::Cow::Owned(simplified) => Arc::new(simplified),
-            });
+            }));
         }
         if crate::segment_query::is_filtered_count_star(request)
-            && let Some(filter) = self.count_filter(request)
+            && let Some(filter) = self.count_filter(request)?
             && filter.can_optimize_count()
             && let Some(rows) = filter.count()
         {
-            return SegmentAnswer::Count(rows);
+            return Ok(SegmentAnswer::Count(rows));
         }
-        SegmentAnswer::Scan
+        Ok(SegmentAnswer::Scan)
     }
 
     /// Whether the data file is in object storage.
@@ -1189,13 +1195,13 @@ impl ParquetSegment {
         self.parquet_location.starts_with("s3://")
     }
 
-    fn can_prune_snapshot(&self, request: &AggregationRequest) -> bool {
+    fn can_prune_snapshot(&self, request: &AggregationRequest) -> Result<bool> {
         // 1. Stats pruning — O(1) check against per-column min/max. ALWAYS
         //    runs: it is in-memory, free, and orthogonal to the star-tree
         //    (a value outside this segment's min/max is absent regardless of
         //    how the request is served).
         if self.footer_proves_no_match(request) {
-            return true;
+            return Ok(true);
         }
 
         // FLA-119 Fix C: when this segment can serve the request via its
@@ -1225,7 +1231,7 @@ impl ParquetSegment {
         // leaves a small optimization gap for the rarer elision case.
         let star_tree_servable = self.can_use_star_tree(request);
         if star_tree_servable {
-            return false;
+            return Ok(false);
         }
 
         let bloom = self.bloom_for(request);
@@ -1238,7 +1244,7 @@ impl ParquetSegment {
         let mut indexes: Vec<&dyn SegmentIndex> = Vec::with_capacity(2);
         indexes.extend(bloom.as_ref().map(|index| index as &dyn SegmentIndex));
         indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
-        segment_index::prune(&indexes, request).is_none()
+        Ok(segment_index::prune(&indexes, request)?.is_none())
     }
 }
 

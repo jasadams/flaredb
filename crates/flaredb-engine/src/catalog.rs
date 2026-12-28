@@ -51,7 +51,7 @@ fn is_default_fpp(fpp: &f64) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Version of what an inverted index file holds; see [`RANGE_INDEX_FORMAT`].
-const INVERTED_INDEX_FORMAT: &str = "inverted-2";
+const INVERTED_INDEX_FORMAT: &str = "inverted-3";
 
 /// Compute a deterministic SHA-256 hash of an inverted index column list.
 ///
