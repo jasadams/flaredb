@@ -421,8 +421,9 @@ impl FlareTable {
         let plan_stores = resolve_plan_stores(segments, state)?;
         let footers = state.runtime_env().cache_manager.get_file_metadata_cache();
         // A scan with no limit opens every file it cannot skip, and reads the
-        // footer of each it opens. Without one, as for `COUNT(*)` or a plain
-        // `LIMIT`, it may read few or none.
+        // footer of each it opens. One with a limit, or with no column as for
+        // `COUNT(*)`, may read few or none. A `LIMIT` above a filter does not
+        // reach the scan, so that one counts as reading them all.
         let reads_every_footer =
             limit.is_none() && projection.is_none_or(|columns| !columns.is_empty());
         let acquisitions: Vec<_> = segments

@@ -662,26 +662,6 @@ async fn write_data_file(
     writer.close().await.expect("close")
 }
 
-/// The sum of the pruning or count metric `name` over `plan`, counting what was
-/// ruled out.
-fn pruned(plan: &dyn ExecutionPlan, name: &str) -> usize {
-    use datafusion::physical_plan::metrics::MetricValue;
-    let own = plan
-        .metrics()
-        .and_then(|metrics| metrics.sum_by_name(name))
-        .map_or(0, |metric| match metric {
-            MetricValue::PruningMetrics {
-                pruning_metrics, ..
-            } => pruning_metrics.pruned(),
-            other => other.as_usize(),
-        });
-    own + plan
-        .children()
-        .iter()
-        .map(|child| pruned(child.as_ref(), name))
-        .sum::<usize>()
-}
-
 async fn run(ctx: &SessionContext, sql: &str) -> (Arc<dyn ExecutionPlan>, Vec<RecordBatch>) {
     let plan = ctx
         .sql(sql)
@@ -736,7 +716,7 @@ async fn a_top_n_reads_a_row_group_whose_nan_sorts_first() {
         let shown = displayable(plan.as_ref()).indent(true).to_string();
         assert!(shown.contains("DynamicFilter ["), "{shown}");
         assert_eq!(
-            pruned(plan.as_ref(), "row_groups_pruned_dynamic_filter") > 0,
+            common::pruned(plan.as_ref(), "row_groups_pruned_dynamic_filter") > 0,
             skips,
             "{values:?} {order}: {shown}"
         );
@@ -800,7 +780,7 @@ async fn files_and_row_groups_without_nan_are_still_skipped() {
     for predicate in ["d > 100", "id > 3", "s = 'c'"] {
         let (plan, _) = run(&ctx, &format!("SELECT id FROM t WHERE {predicate}")).await;
         assert_eq!(
-            pruned(plan.as_ref(), "row_groups_pruned_statistics"),
+            common::pruned(plan.as_ref(), "row_groups_pruned_statistics"),
             2,
             "{predicate}: {}",
             displayable(plan.as_ref()).indent(true)
@@ -854,7 +834,7 @@ async fn a_filter_no_nan_passes_skips_data_holding_nan() {
             assert_eq!(ids(&ctx, &sql).await, [2], "{predicate}");
             let (plan, _) = run(&ctx, &sql).await;
             assert_eq!(
-                pruned(plan.as_ref(), metric),
+                common::pruned(plan.as_ref(), metric),
                 skipped,
                 "{predicate}: {}",
                 displayable(plan.as_ref()).indent(true)
@@ -937,7 +917,7 @@ async fn casts_and_ors_skip_data_no_nan_of_which_passes() {
             };
             let (plan, _) = run(&ctx, &sql).await;
             assert_eq!(
-                pruned(plan.as_ref(), metric),
+                common::pruned(plan.as_ref(), metric),
                 skipped * per_group,
                 "{predicate} {file:?}: {}",
                 displayable(plan.as_ref()).indent(true)
@@ -956,5 +936,8 @@ async fn casts_and_ors_skip_data_no_nan_of_which_passes() {
         .build()
         .await;
     let (plan, _) = run(&h.ctx, "SELECT id FROM t WHERE f BETWEEN 1.5 AND 2.5").await;
-    assert_eq!(pruned(plan.as_ref(), "row_groups_pruned_statistics"), 1);
+    assert_eq!(
+        common::pruned(plan.as_ref(), "row_groups_pruned_statistics"),
+        1
+    );
 }

@@ -2004,7 +2004,6 @@ mod tests {
         }
     }
 
-    /// NaN rows fail the bound, but the bounds leave them out.
     #[test]
     fn datafusion_bounds_round_outwards_and_need_proof_of_coverage() {
         use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -2042,6 +2041,7 @@ mod tests {
         );
     }
 
+    /// NaN rows fail the bound, but the bounds leave them out.
     #[test]
     fn vacuity_refused_when_the_column_may_hold_nan() {
         let mut stats = int_stats(100, 200);

@@ -110,8 +110,10 @@ table that is ingesting publishes a new one as it changes (`LiveTable`,
   and null count of its columns from its footer, so a top-N reads files in the order of their
   ranges and skips those that cannot hold its rows. A bound is given only where no row of the
   file lies outside it: none for a float column that may hold `NaN`, and a timestamp bound is
-  rounded outwards. A remote file's footer is read at planning for a scan that would read it
-  anyway (no limit, some column) or that has a condition to prune by.
+  rounded outwards. A remote file's footer is read at planning for a scan that has a condition
+  to prune by, or has no limit and reads a column. The second includes a filtered `LIMIT`
+  without `ORDER BY`, whose limit stays above the filter, so that query reads every footer once
+  although it may open only a few files.
 - **Rows in memory.** Only the columns the scan asks for are read and cast to the table's
   types, and each column is kept until the segment next changes. A partition whose statistics
   or dictionaries rule the filters out is not read.

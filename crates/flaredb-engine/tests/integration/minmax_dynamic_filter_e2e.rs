@@ -10,7 +10,6 @@ use datafusion::arrow::array::{Array, AsArray, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
@@ -101,25 +100,8 @@ async fn an_aggregate_of_an_expression_keeps_its_rows() {
 /// What the dynamic filter kept the scan under `plan` from reading: rows, and
 /// whole files by their statistics.
 fn data_skipped(plan: &dyn ExecutionPlan) -> usize {
-    let here = plan.metrics().map_or(0, |metrics| {
-        let rows = metrics
-            .sum_by_name("pushdown_rows_pruned")
-            .map_or(0, |value| value.as_usize());
-        let files = metrics
-            .sum_by_name("files_ranges_pruned_statistics")
-            .map_or(0, |value| match value {
-                MetricValue::PruningMetrics {
-                    pruning_metrics, ..
-                } => pruning_metrics.pruned(),
-                other => panic!("unexpected metric {other}"),
-            });
-        rows + files
-    });
-    here + plan
-        .children()
-        .iter()
-        .map(|child| data_skipped(child.as_ref()))
-        .sum::<usize>()
+    common::pruned(plan, "pushdown_rows_pruned")
+        + common::pruned(plan, "files_ranges_pruned_statistics")
 }
 
 /// The fix must not cost a single `MIN` its pruning. Which rows are skipped

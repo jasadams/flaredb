@@ -3856,3 +3856,23 @@ pub fn star_tree_counts(
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), output).expect("counts batch")
 }
+
+/// The sum of the pruning or count metric `name` over `plan`, counting what was
+/// ruled out.
+pub fn pruned(plan: &dyn datafusion::physical_plan::ExecutionPlan, name: &str) -> usize {
+    use datafusion::physical_plan::metrics::MetricValue;
+    let own = plan
+        .metrics()
+        .and_then(|metrics| metrics.sum_by_name(name))
+        .map_or(0, |metric| match metric {
+            MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            } => pruning_metrics.pruned(),
+            other => other.as_usize(),
+        });
+    own + plan
+        .children()
+        .iter()
+        .map(|child| pruned(child.as_ref(), name))
+        .sum::<usize>()
+}

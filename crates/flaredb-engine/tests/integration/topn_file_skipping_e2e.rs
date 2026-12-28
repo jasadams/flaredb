@@ -17,7 +17,6 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit}
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::MemTable;
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use flaredb_engine::column_cache::DecodedColumnCache;
 use flaredb_engine::index_cache::StarTreeIndexCache;
@@ -209,26 +208,8 @@ async fn run(ctx: &SessionContext, sql: &str) -> (String, usize) {
         .unwrap();
     (
         pretty_format_batches(&batches).unwrap().to_string(),
-        files_skipped(plan.as_ref()),
+        common::pruned(plan.as_ref(), "files_ranges_pruned_statistics"),
     )
-}
-
-fn files_skipped(plan: &dyn ExecutionPlan) -> usize {
-    let here = plan
-        .metrics()
-        .and_then(|metrics| metrics.sum_by_name("files_ranges_pruned_statistics"))
-        .map_or(0, |value| match value {
-            datafusion::physical_plan::metrics::MetricValue::PruningMetrics {
-                pruning_metrics,
-                ..
-            } => pruning_metrics.pruned(),
-            other => panic!("unexpected metric {other}"),
-        });
-    here + plan
-        .children()
-        .iter()
-        .map(|child| files_skipped(child.as_ref()))
-        .sum::<usize>()
 }
 
 /// `sql` over `t` answers as it does over `expected`, however the files are
