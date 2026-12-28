@@ -366,6 +366,18 @@ files are removed. The segment is then published without the star-tree and retri
   are activated. A missing topic shows in `/health` and `.status` as `waiting_for_topic`; a
   broker, metadata or capacity failure shows as `error` and is retried on the next refresh.
   One table's state never affects another's. FlareDB never creates the topic.
+- **Ingestion health** (`/health`, `crates/flaredb-engine/src/health.rs`). A table is listed by
+  name as `connecting` from the moment startup recovery finds it until its partitions are
+  known; from then on each partition has an entry (`<table>:p<n>`). A partition is
+  `connecting` until the broker answers for it, then `consuming`: the broker has answered for
+  this partition since it started, which does not say the connection is up now.
+  `latest_offset` is absent until a record has been read. An error received for a partition
+  is cleared by its next record or end of partition; librdkafka reports an end only once per
+  offset, so a partition with nothing new keeps the error until a record arrives. A failure
+  (`error`, `offset_went_back`, `record_cannot_fit`, `persistence_failed`,
+  `publication_failed`, `internal`, `native_source_identity_failed`) makes `/health`
+  `degraded`; the HTTP status stays 200. When one partition's failure stops the whole table,
+  the others are `stopped`. `.stop` and `.drop` remove the table's entries.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
   memory per partition in Arrow builders and serves query snapshots. String columns use a
   segment-level dictionary forward index (stable integer IDs), which also supports upsert.
@@ -695,8 +707,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
 ## 11. HTTP and Flight APIs
 
 - HTTP (`crates/flaredb-server/src/http_api.rs`, `--http host:port`, axum): `POST /query/sql` (JSON result;
-  `X-Include-Stats` adds query path and segment counts), `GET /health` (task and recovery
-  state), `GET /metrics` (Prometheus). A query runs in its own task under one
+  `X-Include-Stats` adds query path and segment counts), `GET /health` (task, recovery and
+  ingestion state; section 7), `GET /metrics` (Prometheus). A query runs in its own task under one
   `--query-timeout-secs` budget; on expiry or a disconnected client the task is aborted and
   the DataFusion stream dropped, and the client gets HTTP 408
   `query timed out after {n}s`.
