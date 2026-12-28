@@ -127,8 +127,14 @@ fn segment(
 
 fn session(declared: SchemaRef, segments: Vec<Arc<ParquetSegment>>, dir: TempDir) -> Table {
     let cache = Arc::new(DecodedColumnCache::new(64 << 20));
+    // These files are far smaller than a real table's. DataFusion regroups a
+    // scan into the target partitions only when it has more rows than a batch,
+    // and splits filtered files only above a size, so both are lowered: without
+    // that every file is its own partition, all opened before any row arrives.
     let config = flaredb_engine::default_session_config()
         .with_target_partitions(2)
+        .with_batch_size(usize::try_from(ROWS).unwrap())
+        .set_usize("datafusion.optimizer.repartition_file_min_size", 1)
         .with_extension(Arc::clone(&cache));
     let ctx = SessionContext::new_with_config(config);
     ctx.register_table("t", Arc::new(FlareTable::new(declared, segments)))
@@ -222,9 +228,8 @@ async fn assert_right(ctx: &SessionContext, sql: &str) {
     }
 }
 
-/// One thread, so how many files are opened before the first rows arrive does
-/// not depend on scheduling.
-#[tokio::test]
+/// Each of the two partitions may open one file before the first rows arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_top_n_reads_the_first_files_and_skips_the_rest() {
     const FILES: i64 = 24;
     let table = local(&separate_files(FILES));
@@ -418,7 +423,8 @@ async fn object_storage_files_are_skipped_without_extra_footer_reads() {
 
         let (answer, skipped) = run(&table.ctx, sql).await;
         assert!(answer.contains("| at"), "{answer}");
-        assert!(skipped >= 10, "{sql} skipped {skipped} of {FILES} files");
+        // One file for each partition may be opened before the first rows.
+        assert!(skipped >= 14, "{sql} skipped {skipped} of {FILES} files");
         let footer_reads = store
             .classified_reads()
             .into_iter()
