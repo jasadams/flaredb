@@ -704,10 +704,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
     fjall holds a writer after its batch, for the table it wrote only, while that table has 4
     sealed memtables or 30 level-0 runs (slowing it from 20). The limit is not
     exact: each writer already past the check adds its batch, and the flushed copies fjall
-    keeps until the next rotation can hold memtables above their share: with one table being
-    written, up to the limit plus two batches, because the active memtable and the kept copy can
-    each pass half the share by the batch written after the check. Measured at 64 MiB with
-    32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
+    keeps can hold memtables above their share. fjall frees an old copy only when a later
+    rotation cleans up old versions, so a flush still running at the next rotation leaves two
+    copies beside the active memtable. With one table written by one writer that is up to the
+    limit plus half the memtables' share and three batches (about 1.25 times the limit when a
+    batch is small beside it), because each of the three memtables can pass half the share by
+    the batch written after the check. It does not grow further, and every memtable held is
+    charged to the pool. Many tables written at once: read from the code, not measured.
+    Measured at 64 MiB with 32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
     cache at 81 to 88 MB; one and eight writers stayed inside the limit. The server writes keys
     from each upsert partition's task (one write per batch) and from `.load`, so up to one writer
     per upsert partition can be past the check at once; one that waits holds up its own
