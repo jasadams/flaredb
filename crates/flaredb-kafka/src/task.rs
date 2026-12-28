@@ -59,7 +59,7 @@ pub struct IngestionStats {
 
 impl IngestionStats {
     pub fn source_offset(&self) -> i64 {
-        self.source_offset.load(Ordering::Relaxed)
+        self.source_offset.load(Ordering::Acquire)
     }
     pub fn durable_offset(&self) -> i64 {
         self.writer.saved_offset().unwrap_or(-1)
@@ -356,11 +356,17 @@ impl PartitionSource {
                 .iter()
                 .map(|message| (message.offset(), message.payload().unwrap_or_default()))
                 .collect();
-            if let Some(&(offset, _)) = records.last() {
-                self.stats.source_offset.store(offset, Ordering::Relaxed);
-                self.broker_answered(Some(offset));
+            let last = records.last().map(|&(offset, _)| offset);
+            if last.is_some() {
+                self.broker_answered(last);
             }
-            match self.batches.add(&records, &self.stats.errors).await {
+            let added = self.batches.add(&records, &self.stats.errors).await;
+            // After the add, so that the offset read never runs ahead of the
+            // rows: a flush made once it shows a record saves that record.
+            if let Some(offset) = last {
+                self.stats.source_offset.store(offset, Ordering::Release);
+            }
+            match added {
                 Ok(None) => {}
                 Ok(Some(error)) => {
                     self.update_health(|health| health.error = Some(format!("{error:#}")));

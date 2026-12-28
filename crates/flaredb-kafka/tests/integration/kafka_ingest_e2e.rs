@@ -988,6 +988,66 @@ async fn a_table_whose_save_is_blocked_does_not_stop_another_table() {
     runtime.shutdown().await.unwrap();
 }
 
+/// The offset a source reports as read never runs ahead of the rows added, so
+/// a save made once it shows a record holds that record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_read_offset_moves_only_after_its_record_is_added() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "read-after-add";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "read_after_add",
+            topic,
+            partitions: &[0],
+            upsert: true,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..1).await;
+    wait_until("the first record", || source.stats(0).source_offset() == 0).await;
+
+    // An upsert add waits for the key index, so holding it holds the add.
+    let manager = Arc::clone(source.manager.as_ref().unwrap());
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _manager = manager.lock().unwrap();
+        held.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    is_held.recv().unwrap();
+    let offset = produce(&broker, topic, 0, 1..2).await;
+    wait_until("the task to receive the record", || {
+        source
+            .health
+            .read()
+            .unwrap()
+            .values()
+            .any(|health| health.latest_offset == Some(offset))
+    })
+    .await;
+    assert_eq!(source.stats(0).source_offset(), 0);
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    wait_until("the second record", || {
+        source.stats(0).source_offset() == offset
+    })
+    .await;
+    assert_eq!(source.stats(0).rows_ingested(), 2);
+    source.stop().await;
+    runtime.shutdown().await.unwrap();
+}
+
 /// FLA-244 major 3: a partition that waited for the seal lock and whose seal
 /// then fails stops the table. The
 /// seal fails for real: the table's Iceberg generation is closed while the
