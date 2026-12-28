@@ -10,6 +10,7 @@ use datafusion::arrow::array::{Array, AsArray, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
@@ -97,16 +98,27 @@ async fn an_aggregate_of_an_expression_keeps_its_rows() {
     assert_always(&ctx, "SELECT MIN(abs(i)), MIN(u) FROM t", [93, 0]).await;
 }
 
-/// The rows the dynamic filter kept the scan under `plan` from reading on.
-fn rows_skipped(plan: &dyn ExecutionPlan) -> usize {
-    let here = plan
-        .metrics()
-        .and_then(|metrics| metrics.sum_by_name("pushdown_rows_pruned"))
-        .map_or(0, |value| value.as_usize());
+/// What the dynamic filter kept the scan under `plan` from reading: rows, and
+/// whole files by their statistics.
+fn data_skipped(plan: &dyn ExecutionPlan) -> usize {
+    let here = plan.metrics().map_or(0, |metrics| {
+        let rows = metrics
+            .sum_by_name("pushdown_rows_pruned")
+            .map_or(0, |value| value.as_usize());
+        let files = metrics
+            .sum_by_name("files_ranges_pruned_statistics")
+            .map_or(0, |value| match value {
+                MetricValue::PruningMetrics {
+                    pruning_metrics, ..
+                } => pruning_metrics.pruned(),
+                other => panic!("unexpected metric {other}"),
+            });
+        rows + files
+    });
     here + plan
         .children()
         .iter()
-        .map(|child| rows_skipped(child.as_ref()))
+        .map(|child| data_skipped(child.as_ref()))
         .sum::<usize>()
 }
 
@@ -128,9 +140,9 @@ async fn a_single_min_still_skips_data() {
         datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
             .await
             .unwrap();
-        if rows_skipped(plan.as_ref()) > 0 {
+        if data_skipped(plan.as_ref()) > 0 {
             return;
         }
     }
-    panic!("no run of a single MIN skipped a row");
+    panic!("no run of a single MIN skipped a row or a file");
 }
