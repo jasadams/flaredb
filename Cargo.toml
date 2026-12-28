@@ -138,7 +138,8 @@ iceberg-property-macro = { path = "vendor/iceberg-rust/crates/property-macro" }
 # FLA-258: joins spend tokio's cooperative budget, so queries stay cancellable.
 # See vendor/datafusion-physical-plan/PATCHES.md.
 # FLA-274: float filters are not skipped from min/max statistics, which leave
-# NaN out. See vendor/datafusion-datasource-parquet/PATCHES.md.
+# NaN out. FLA-280: a file's row selection is built when it is opened.
+# See vendor/datafusion-datasource-parquet/PATCHES.md.
 [patch.crates-io]
 datafusion-datasource-parquet = { path = "vendor/datafusion-datasource-parquet" }
 datafusion-physical-plan = { path = "vendor/datafusion-physical-plan" }

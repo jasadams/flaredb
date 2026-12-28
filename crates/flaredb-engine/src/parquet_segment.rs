@@ -477,18 +477,6 @@ impl ParquetSegment {
         self.indexes.star_tree()
     }
 
-    /// Build a [`ParquetAccessPlan`] restricting the Parquet read to rows
-    /// whose bit is set in this segment's validity bitmap.
-    ///
-    /// Returns `Ok(None)` when no read-time filtering is needed: the segment
-    /// has no validity bitmap (append-only), or the bitmap covers every row
-    /// in the file (no rows have been invalidated yet).
-    ///
-    /// The plan selects rows by their position IN THE FILE, so downstream
-    /// consumers are correct regardless of the order in which a parallel
-    /// scan delivers batches — unlike positional post-filtering of collected
-    /// batches, which silently mis-filters when batches arrive out of file
-    /// order (FLA-105).
     /// The footer of this segment's remote file, from the shared footer cache.
     /// The handle keeps none of it: a footer grows with columns times row
     /// groups, and only the cache can evict it. The file's size is the one the

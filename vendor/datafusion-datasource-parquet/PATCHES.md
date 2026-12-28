@@ -21,9 +21,10 @@ Two places drew a conclusion about every row from those bounds:
 
 Files that statistics rule out are pruned as before.
 
-Remove this directory and the `[patch.crates-io]` entry when upstream no longer
-treats float statistics as covering NaN, in these two places and in the one below.
-`tests/integration/float_nan_pruning_e2e.rs` shows whether a release does.
+Drop these two parts, and the one below, when upstream no longer treats float
+statistics as covering NaN. The directory and its `[patch.crates-io]` entry go
+only when every part here has gone, the FLA-280 one included.
+`tests/integration/float_nan_pruning_e2e.rs` shows whether a release handles NaN.
 
 ## Float min/max skip rows that hold NaN (FLA-276)
 
@@ -53,6 +54,21 @@ So a one-sided, `<>`, `NOT` or NaN filter reads every row group and page that
 holds NaN or records no count (files from `parquet` before 60 or from
 `pyarrow`). FlareDB's own whole-file check (`crates/flaredb-engine/src/segment_index.rs`) applies the
 same rule to a column's conditions.
+
+## Row access worked out when a file is opened (FLA-280)
+
+`src/access_plan.rs` adds `DeferredParquetAccessPlan`, a `PartitionedFile`
+extension holding a function, and `src/opener/mod.rs` runs it in
+`prune_row_groups`: after file-level pruning, the footer load and the byte-range
+pruning, and before anything that reads the access plan. Upstream has no such
+hook: the opener takes `ParquetAccessPlan` and `ParquetRowSelection` from the
+extensions as they were before the footer was loaded.
+
+FlareDB turns a file's matching rows (indexes, upsert validity) into a row
+selection with it, so a file a top-N skips by its min and max costs no footer
+read and no selection. It is a correctness filter, so an opener that ignored it
+would return replaced rows; the engine names the type, and so does not compile
+against the published crate. Drop it when upstream can do the same.
 
 ## A marker the engine refers to (FLA-275)
 
