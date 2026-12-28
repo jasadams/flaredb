@@ -345,7 +345,9 @@ files are removed. The segment is then published without the star-tree and retri
   `fetch.queue.backoff.ms` 1). FlareDB does not read blindly: a partition's task takes one batch
   at a time, so when it is slow (for example during a seal) the queue fills and librdkafka
   stops fetching by itself; messages wait in Kafka. Nothing checks or pauses at run time.
-  A partition's Kafka client memory is not part of the ingestion reservation: it lives in
+  Each partition has its own Kafka client. Measured idle on macOS (32 partitions against 1),
+  each further client adds 4 threads and about 0.75 MiB of resident memory, before any
+  read-ahead is filled. A partition's Kafka client memory is not part of the ingestion reservation: it lives in
   the headroom `--memory-limit` leaves outside the pool (75% of the machine's memory by default).
   What a partition's client typically holds at a given read-ahead is measured in
   `read_ahead.rs`: about 9 MiB for 4 MiB of 100 B values and 7-11 MiB for 4 MiB of gzip batches. Keys are
