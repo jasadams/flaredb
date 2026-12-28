@@ -21,9 +21,10 @@ Two places drew a conclusion about every row from those bounds:
 
 Files that statistics rule out are pruned as before.
 
-Remove this directory and the `[patch.crates-io]` entry when upstream no longer
-treats float statistics as covering NaN, in these two places and in the one below.
-`tests/integration/float_nan_pruning_e2e.rs` shows whether a release does.
+Drop these two parts, and the one below, when upstream no longer treats float
+statistics as covering NaN. The directory and its `[patch.crates-io]` entry go
+only when every part here has gone, the FLA-280 one included.
+`tests/integration/float_nan_pruning_e2e.rs` shows whether a release handles NaN.
 
 ## Float min/max skip rows that hold NaN (FLA-276)
 

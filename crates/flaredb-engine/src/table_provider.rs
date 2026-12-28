@@ -468,6 +468,13 @@ impl FlareTable {
                 )
             })?;
             let physical_rows = segment.catalog_row_count() as u64;
+            // Checked here as well as when the file is opened: `COUNT(*)` is
+            // answered from a validity bitmap's length, opening no file.
+            if physical_rows != 0 {
+                for bitmap in validity.as_deref().into_iter().chain(&match_bitmap) {
+                    check_bitmap_fits(bitmap, physical_rows, &url)?;
+                }
+            }
             // Legacy/eager providers may not carry a catalog row count. A
             // validity selection always uses physical positions; zero metadata
             // cannot mean all bitmap rows are valid.
@@ -782,6 +789,22 @@ fn bitmap_access(bitmap: Arc<RoaringBitmap>, location: String) -> DeferredParque
     })
 }
 
+/// Every row position of `bitmap` is inside a file of `rows` rows.
+fn check_bitmap_fits(
+    bitmap: &RoaringBitmap,
+    rows: u64,
+    location: &str,
+) -> datafusion::common::Result<()> {
+    bitmap
+        .max()
+        .filter(|&last| u64::from(last) >= rows)
+        .map_or(Ok(()), |last| {
+            Err(datafusion::common::DataFusionError::Execution(format!(
+                "bitmap selects row position {last} of {location}, which has {rows} rows"
+            )))
+        })
+}
+
 /// [`narrow_to_bitmap`], after checking that `bitmap` fits the whole file.
 fn apply_bitmap(
     metadata: &ParquetMetaData,
@@ -795,11 +818,7 @@ fn apply_bitmap(
             "bitmap scan cannot address {physical_rows} physical rows of {location}"
         )));
     };
-    if let Some(last) = bitmap.max().filter(|&last| last >= addressable_rows) {
-        return Err(datafusion::common::DataFusionError::Execution(format!(
-            "bitmap selects row position {last} of {location}, which has {physical_rows} rows"
-        )));
-    }
+    check_bitmap_fits(bitmap, u64::from(addressable_rows), location)?;
     narrow_to_bitmap(metadata, bitmap, access_plan).ok_or_else(|| {
         datafusion::common::DataFusionError::Execution(format!(
             "invalid row selection metadata for {location}"

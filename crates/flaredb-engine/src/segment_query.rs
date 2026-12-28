@@ -307,7 +307,7 @@ pub trait Segment: Send + Sync {
 /// from a multi-partition `DataFusion` scan have NO ordering guarantee and
 /// must never be fed to this function — doing so attributes validity bits
 /// to the wrong rows and silently corrupts results. `ParquetSegment`
-/// instead pushes its validity bitmap into the Parquet reader as a
+/// instead has the Parquet reader turn its validity bitmap into a
 /// `ParquetAccessPlan`, which selects rows by file position and is immune
 /// to batch arrival order.
 ///

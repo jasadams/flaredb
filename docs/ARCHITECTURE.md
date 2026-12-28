@@ -52,7 +52,7 @@ crate on the engine, the server on both.
 - `vendor/datafusion-datasource-parquet/`: DataFusion 56.0.0's Parquet scan, patched because float
   minimum and maximum statistics leave `NaN` out: they are never taken to describe every row, and
   a row group or page whose `NaN` count is not zero is skipped by them only under a filter that
-  no `NaN` passes
+  no `NaN` passes. It also lets a file's row access be worked out when the file is opened
   (`vendor/datafusion-datasource-parquet/PATCHES.md`). Both patches are why `datafusion` is pinned
   to 56.0.0.
 - Dependencies that matter: `datafusion` 56.0, `parquet`/`arrow`, `rdkafka`, `roaring`,
@@ -100,9 +100,10 @@ upsert validity that goes with them. An idle table's snapshot is taken from the 
 table that is ingesting publishes a new one as it changes (`LiveTable`,
 `src/ingestion/live_table.rs`), and each statement pins the one it resolved.
 
-- **Sealed segments.** It groups them by storage, prunes (below), turns the inverted-index and
-  upsert-validity bitmaps into a Parquet `RowSelection`, and returns DataFusion's own Parquet
-  scan. The query's filters reach that scan by DataFusion's physical filter pushdown; the one
+- **Sealed segments.** It groups them by storage, prunes (below), attaches each file's
+  inverted-index and upsert-validity bitmap to it, and returns DataFusion's own Parquet scan. The
+  reader turns a bitmap into a row selection when it opens that file, after the min/max check, so
+  a file a top-N skips costs no footer read and no selection. The query's filters reach that scan by DataFusion's physical filter pushdown; the one
   plan no optimizer runs over (the raw scan of a segment whose star-tree is gone at execution)
   sets them itself. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
   DataFusion's plan shape and adds the decoded-column cache. Footers come from DataFusion's

@@ -474,24 +474,38 @@ async fn object_storage_files_are_skipped_without_extra_footer_reads() {
     }
 }
 
-/// How many of the scan's files leave their row selection to the reader.
-fn deferred_selections(plan: &dyn ExecutionPlan) -> usize {
-    let own = plan
-        .downcast_ref::<DataSourceExec>()
-        .and_then(|source| source.data_source().downcast_ref::<FileScanConfig>())
-        .map_or(0, |config| {
-            config
-                .file_groups
-                .iter()
-                .flat_map(|group| group.files())
-                .filter(|file| file.extensions.get::<DeferredParquetAccessPlan>().is_some())
-                .count()
-        });
-    own + plan
+/// The scan's files that leave their row selection to the reader, each with the
+/// partition that reads it.
+fn deferred_files(plan: &dyn ExecutionPlan) -> Vec<(usize, String)> {
+    let mut files: Vec<_> = plan
         .children()
         .into_iter()
-        .map(|child| deferred_selections(child.as_ref()))
-        .sum::<usize>()
+        .flat_map(|child| deferred_files(child.as_ref()))
+        .collect();
+    if let Some(config) = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|source| source.data_source().downcast_ref::<FileScanConfig>())
+    {
+        for (partition, group) in config.file_groups.iter().enumerate() {
+            files.extend(
+                group
+                    .files()
+                    .iter()
+                    .filter(|file| file.extensions.get::<DeferredParquetAccessPlan>().is_some())
+                    .map(|file| (partition, file.object_meta.location.to_string())),
+            );
+        }
+    }
+    files
+}
+
+fn splits_a_deferred_file(plan: &dyn ExecutionPlan) -> bool {
+    let files = deferred_files(plan);
+    files.iter().any(|(partition, location)| {
+        files
+            .iter()
+            .any(|(other, same)| same == location && other != partition)
+    })
 }
 
 /// "The latest of one tenant" through the inverted index: every file's rows are
@@ -551,7 +565,7 @@ async fn a_filtered_top_n_selects_rows_only_in_the_files_it_opens() {
         .await
         .unwrap();
     assert_eq!(
-        deferred_selections(plan.as_ref()),
+        deferred_files(plan.as_ref()).len(),
         usize::try_from(FILES).unwrap(),
         "the index lists rows in every file"
     );
@@ -582,20 +596,35 @@ async fn a_filtered_top_n_selects_rows_only_in_the_files_it_opens() {
 /// plain `LIMIT`, which counts rows and would count a hidden one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaced_rows_are_never_counted_by_a_limit() {
-    let files: Vec<_> = separate_files(6)
+    // An odd number, so that splitting them between two partitions splits one.
+    let files: Vec<_> = separate_files(5)
         .into_iter()
         .map(|(rows, _)| {
-            // Some row groups lose every row, the others most of them.
+            // The first row group loses every row, the others some, and more
+            // than a batch are left, so DataFusion splits the scan.
             let visible = (25..u32::try_from(ROWS).unwrap())
-                .filter(|row| row % 4 == 1)
+                .filter(|row| row % 4 != 1)
                 .collect::<RoaringBitmap>();
             (rows, Some(visible))
         })
         .collect();
-    let visible = 6 * files[0].1.as_ref().unwrap().len();
+    let visible = 5 * files[0].1.as_ref().unwrap().len();
     // Several row groups a file, so a file split between partitions has each
     // read some of them.
     let table = local_grouped(&declared(), &files, Some(25));
+    let plan = table
+        .ctx
+        .sql("SELECT id FROM t")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    assert!(
+        splits_a_deferred_file(plan.as_ref()),
+        "no file is split between partitions: {}",
+        datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
+    );
     for sql in [
         "SELECT id, at FROM t ORDER BY at DESC LIMIT 30",
         "SELECT id, at FROM t WHERE kind = 'click' ORDER BY at ASC LIMIT 30",
@@ -632,24 +661,50 @@ fn ids_of(answer: &str) -> Vec<i64> {
         .collect()
 }
 
-/// A bitmap that does not fit its file is an error, not rows silently dropped.
+/// A bitmap that does not fit its file is an error, not rows silently dropped:
+/// found while planning when the table's own row count shows it, and otherwise
+/// when the file is opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bitmap_past_the_end_of_its_file_fails_the_query() {
-    let mut files = separate_files(1);
-    files[0].1 = Some([0, u32::try_from(ROWS).unwrap()].into_iter().collect());
-    let table = local(&files);
-    let error = table
-        .ctx
-        .sql("SELECT id FROM t")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("selects row position 100 of")
-            && error.contains("0/data.parquet, which has 100 rows"),
-        "{error}"
-    );
+    let past_the_end: RoaringBitmap = [0, u32::try_from(ROWS).unwrap()].into_iter().collect();
+    // The recorded row count: the file's own, and one too large for it.
+    for recorded in [ROWS, 2 * ROWS] {
+        let dir = tempfile::tempdir().unwrap();
+        let size = write(dir.path(), &separate_files(1)[0].0);
+        let location = dir
+            .path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned();
+        let segment = ParquetSegment::with_index_cache_and_location(
+            dir.path().to_owned(),
+            declared(),
+            None,
+            Some(Arc::new(past_the_end.clone())),
+            usize::try_from(recorded).unwrap(),
+            Arc::new(StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+            location,
+            size,
+        );
+        let table = session(declared(), vec![Arc::new(segment)], dir);
+        for sql in ["SELECT id FROM t", "SELECT COUNT(*) FROM t"] {
+            // With the count too large, `COUNT(*)` opens no file to learn it.
+            if recorded != ROWS && sql.contains("COUNT") {
+                continue;
+            }
+            let result = match table.ctx.sql(sql).await {
+                Ok(query) => query.collect().await,
+                Err(error) => Err(error),
+            };
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("selects row position 100 of")
+                    && error.contains("data.parquet, which has 100 rows"),
+                "{sql}: {error}"
+            );
+        }
+    }
 }
