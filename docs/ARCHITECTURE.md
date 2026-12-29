@@ -364,7 +364,8 @@ files are removed. The segment is then published without the star-tree and retri
   not counted by librdkafka's byte limit (`rdkafka_op.c:848`, `rdkafka_queue.h:408`), so
   `queued.min.messages` (the setting divided by 590, 7,109 at the default) is the only limit
   on them: a partition holds up to about `queued.min.messages × (key + value + 1 KiB)`,
-  which is 150 MB for 7,109 records of 20 KB keys and 6.4 GB for 900 KB keys. A compressed batch is unpacked whole by
+  which is 150 MB for 7,109 records of 20 KB keys and 6.4 GB for 900 KB keys. FlareDB reads
+  uncompressed, gzip, snappy, lz4 and zstd batches. A compressed batch is unpacked whole by
   librdkafka with no cap for gzip/snappy/lz4 (gzip `rdgz.c` mallocs the full inflated length,
   snappy `rdkafka_msgset_reader.c` the declared length, lz4 `rdkafka_lz4.c` grows by
   `rd_realloc`; only zstd `rdkafka_zstd.c` refuses a frame above

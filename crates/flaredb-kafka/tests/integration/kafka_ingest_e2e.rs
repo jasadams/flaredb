@@ -3129,3 +3129,149 @@ async fn a_batch_past_the_segments_row_limit_saves_the_segment_first() {
     assert_eq!(cities(&source).await, ["a", "b", "c", "d", "e", "f"]);
     node.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Compressed Kafka batches (FLA-282)
+// ---------------------------------------------------------------------------
+
+/// The compression codec (attributes bits 0-2) of each data batch in a
+/// Redpanda segment file: 0 none, 3 lz4, 4 zstd. Redpanda stores each batch
+/// with a 4-byte header CRC, a little-endian 4-byte total size, then the batch
+/// header; the record batch type at offset 16 is 1 for topic data (2 is the
+/// partition's configuration batch) and the attributes are at offset 21.
+fn stored_batch_codecs(log: &[u8]) -> Vec<u8> {
+    let mut codecs = Vec::new();
+    let mut offset = 0;
+    while offset + 61 <= log.len() {
+        let size = u32::from_le_bytes(log[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        if size < 61 || offset + size > log.len() {
+            break;
+        }
+        if log[offset + 16] == 1 {
+            let attributes = u16::from_le_bytes(log[offset + 21..offset + 23].try_into().unwrap());
+            codecs.push((attributes & 0x07) as u8);
+        }
+        offset += size;
+    }
+    codecs
+}
+
+/// FLA-282: a topic holding uncompressed, lz4 and zstd batches together is
+/// ingested completely with the right values. The batches are produced with
+/// `rpk` inside the broker container, so the test also proves the codecs are
+/// really stored before our client reads them and runs before zstd support
+/// exists in our producer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_uncompressed_lz4_and_zstd_batches_are_ingested_completely() {
+    const PER_CODEC: usize = 50;
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "compressed-batches";
+    broker.create_topic(topic, 1).await;
+
+    produce(&broker, topic, 0, 0..1).await;
+    let mut expected_rows = vec![("c0".to_owned(), 0_i64)];
+    let lz4_payloads: Vec<String> = (0..PER_CODEC)
+        .map(|row| {
+            let population = 1000 + i64::try_from(row).unwrap();
+            let city = format!("lz4-{row:02}-{}", "x".repeat(240));
+            expected_rows.push((city.clone(), population));
+            record(&city, population)
+        })
+        .collect();
+    broker
+        .produce_with_rpk(topic, 0, "lz4", &lz4_payloads)
+        .await;
+    let zstd_payloads: Vec<String> = (0..PER_CODEC)
+        .map(|row| {
+            let population = 2000 + i64::try_from(row).unwrap();
+            let city = format!("zstd-{row:02}-{}", "y".repeat(240));
+            expected_rows.push((city.clone(), population));
+            record(&city, population)
+        })
+        .collect();
+    broker
+        .produce_with_rpk(topic, 0, "zstd", &zstd_payloads)
+        .await;
+    expected_rows.sort();
+    let expected_count = expected_rows.len();
+    let last_offset = i64::try_from(expected_count).unwrap() - 1;
+
+    let codecs = stored_batch_codecs(&broker.topic_log(topic).await);
+    assert_eq!(
+        codecs,
+        [0, 3, 4],
+        "the topic must store one uncompressed, one lz4 and one zstd batch"
+    );
+
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "compressed",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(30), async {
+        while source.stats(0).rows_ingested() < u64::try_from(expected_count).unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "timed out with {}/{} rows, source_offset {}, health {:?}, errors {}",
+        source.stats(0).rows_ingested(),
+        expected_count,
+        source.stats(0).source_offset(),
+        source.health("compressed", 0),
+        source.stats(0).errors(),
+    );
+    assert_eq!(source.stats(0).source_offset(), last_offset);
+    source.stop().await;
+    runtime.shutdown().await.unwrap();
+
+    assert_eq!(source.count().await, i64::try_from(expected_count).unwrap());
+    assert_eq!(
+        warehouse.committed("compressed", 0).await,
+        Some(last_offset)
+    );
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "t",
+        Arc::new(FlareTable::live(Arc::clone(&source.provider))) as _,
+    )
+    .unwrap();
+    let batches = ctx
+        .sql("SELECT city, population FROM t ORDER BY city")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let cities = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let populations = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((cities.value(row).to_owned(), populations.value(row)));
+        }
+    }
+    assert_eq!(rows, expected_rows);
+}
