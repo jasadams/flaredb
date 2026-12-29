@@ -103,6 +103,12 @@ pub async fn start_ingestion(
         restored.context("failed to restore table registrations after refused startup")?;
         return Err(error);
     }
+    // An earlier failed start of this table is no longer what to report.
+    crate::health::mark(
+        &state.recovery,
+        table_name,
+        crate::health::RecoveryStatus::Ready,
+    )?;
 
     let partition_count = state
         .active_ingestions

@@ -1062,9 +1062,11 @@ async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
     // The table exists and answers while it waits; the other table is not held back.
     wait_for_keys(&server, "events", &[]).await;
     wait_for_keys(&server, "mirror", &["7"]).await;
-    let health = server.health().await;
+    let health = wait_for_health(&server, "events waiting for its topic", |health| {
+        health["ingestion"]["events"]["status"] == "waiting_for_topic"
+    })
+    .await;
     let waiting = &health["ingestion"]["events"];
-    assert_eq!(waiting["status"], "waiting_for_topic", "{health}");
     assert!(
         waiting["error"]
             .as_str()
@@ -1280,7 +1282,6 @@ async fn a_committed_watermark_of_another_topic_cannot_set_the_resume_point() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.health().await;
     let started = tokio::time::Instant::now();
     while !server
         .log_text()
@@ -1477,7 +1478,6 @@ async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.health().await;
     let started = tokio::time::Instant::now();
     while !server.log_text().contains("cannot be ingested") {
         assert!(
@@ -1694,7 +1694,6 @@ async fn startup_rebuilds_a_missing_range_index_and_leaves_a_current_one_alone()
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.health().await;
     tokio::time::timeout(Duration::from_secs(60), async {
         while range_files(&cleared_dir).is_empty() || range_files(&lost_dir).is_empty() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1835,7 +1834,6 @@ async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.health().await;
     assert_eq!(
         server.column("SELECT id FROM events ORDER BY id").await,
         ["20"],
@@ -2152,6 +2150,11 @@ async fn stopping_a_table_returns_its_reservation_so_a_refused_table_starts() {
     produce_ids(&broker, refused_topic, 0, &[9]).await;
     wait_for_keys(&server, refused, &["9"]).await;
     assert!(health_error(&server, refused).await.is_none());
+    let health = server.health().await;
+    assert_eq!(
+        health["recovery"][refused], "ready",
+        "the failed start is no longer reported: {health}"
+    );
     server.stop();
 }
 

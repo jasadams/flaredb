@@ -224,7 +224,7 @@ impl TableMetadata {
     }
 
     /// The ingestion config of a table whose ingestion is not stopped: the one
-    /// startup recovery starts and that gates recovery status.
+    /// `resume` starts.
     pub fn running_ingestion_config(&self) -> Option<&IngestionConfig> {
         self.settings
             .ingestion

@@ -60,13 +60,10 @@ async fn main() -> Result<()> {
 
     let engine = Engine::open(engine_options(&cli, kafka_read_ahead_bytes)?).await?;
 
-    // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
-    // listener bound — so the whole DB was connection-refused for the entire
-    // recovery window (the upsert PK-index rebuild streams every S3 segment,
-    // which scales with data). The listener is now bound first and recovery
-    // runs afterwards: in server mode it runs in a background task
-    // (serve-during-recovery), at the prompt it stays synchronous but after the
-    // listener spawns.
+    // `Engine::open` has rebuilt every table's saved state, so all of it is
+    // queryable once served. The streams start after the listeners are served
+    // (FLA-121), since each waits for its brokers: in server mode in a background
+    // task, at the prompt before it appears.
     let listeners = Listeners::bind(&cli).await?;
 
     #[cfg(feature = "repl")]
@@ -147,7 +144,7 @@ async fn run_prompt(mut engine: Engine, cli: &Cli) -> Result<()> {
 /// does not abort the others), then awaits Ctrl+C or SIGTERM and performs the
 /// orderly shutdown.
 async fn run_server(mut engine: Engine, shutdown: impl Future<Output = ()> + Send + 'static) {
-    let recovery_handle = tokio::spawn(async move {
+    let engine_task = tokio::spawn(async move {
         engine.resume();
 
         shutdown.await;
@@ -155,8 +152,8 @@ async fn run_server(mut engine: Engine, shutdown: impl Future<Output = ()> + Sen
         engine.shutdown().await;
     });
 
-    if let Err(e) = recovery_handle.await {
-        eprintln!("background recovery/shutdown task failed: {e}");
+    if let Err(e) = engine_task.await {
+        eprintln!("ingestion/shutdown task failed: {e}");
     }
 }
 
@@ -1612,7 +1609,7 @@ mod tests {
         let client = reqwest::Client::new();
         wait_for_server_ready(&client, addr).await;
 
-        // AC1/AC4: /health responds 200 immediately and reports the recovering
+        // AC1/AC4: /health responds 200 immediately and reports the unavailable
         // table with overall status "degraded".
         let health = client
             .get(format!("http://{addr}/health"))

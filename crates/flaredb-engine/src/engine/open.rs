@@ -215,8 +215,9 @@ impl Engine {
     /// Open the database in `options.data_dir`: apply its table configs, then
     /// rebuild every table's saved state from Iceberg. It returns once that is
     /// done, and every table that could be rebuilt is then queryable. No
-    /// ingestion is started: an upsert table that was ingesting refuses
-    /// [`Engine::open_writer`] until [`Engine::resume`] is called.
+    /// ingestion is started: an upsert table with a stream that is not stopped
+    /// (one created since opening included) refuses [`Engine::open_writer`]
+    /// until [`Engine::resume`] is called.
     ///
     /// # Errors
     /// The data directory, the Iceberg catalog or the memory settings cannot be
@@ -724,8 +725,9 @@ impl Engine {
     /// acted on by a write.
     ///
     /// # Errors
-    /// The table does not exist, is being written, is unavailable or does not
-    /// fit the memory limit.
+    /// The table does not exist, is being written, is unavailable, has a stream
+    /// still to be started by [`Engine::resume`] or does not fit the memory
+    /// limit.
     pub async fn open_writer(
         &mut self,
         table: &str,

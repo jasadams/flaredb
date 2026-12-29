@@ -88,8 +88,7 @@ appears as another DataFusion catalog (section 8).
 
 `OlapSchema` (`src/schema_provider.rs`) is the `SchemaProvider`. `table(name)`:
 
-1. rejects a table still being recovered (upsert tables are not served until their primary-key
-   index is rebuilt);
+1. rejects a table whose committed state could not be rebuilt (`Unavailable`);
 2. for a table that is ingesting, returns the registered provider over its live state;
 3. otherwise captures the table's sealed segments from the catalog and returns a provider
    over that capture.
