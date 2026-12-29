@@ -138,25 +138,19 @@ pub struct BackgroundTaskHealth {
 /// read by the health endpoint.
 pub type TaskHealthRegistry = Arc<RwLock<HashMap<String, BackgroundTaskHealth>>>;
 
-/// Per-table recovery status, tracked during the startup recovery window so the
-/// HTTP listener can serve degraded (FLA-121).
+/// Per-table recovery status (FLA-121).
 ///
-/// On restart the upsert PK-index rebuild streams every S3 segment, which scales
-/// with data. Append-only tables (and config-less tables) carry no
-/// recovery-dependent state and are seeded [`RecoveryStatus::Ready`] immediately;
-/// only upsert tables whose PK index has not finished rebuilding are gated as
-/// [`RecoveryStatus::Recovering`].
+/// Every table's committed state, and an upsert table's key index, is rebuilt
+/// before [`crate::engine::Engine::open`] returns, so a table is queryable from
+/// then on unless its rebuild failed. Whether its ingestion has connected is in
+/// the ingestion health, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecoveryStatus {
-    /// The table's recovery (PK-index rebuild) is still in progress. Queries
-    /// against it must be rejected with a clear "recovering" error rather than
-    /// served a silently-wrong (un-deduplicated) result.
-    Recovering,
     /// The table is fully recovered and safe to query.
     Ready,
-    /// The table's recovery failed. It is no longer gated (queries proceed and
-    /// surface the underlying fault) but the failure is recorded for `/health`.
+    /// The table's ingestion could not be started. Its saved rows are queryable;
+    /// the failure is recorded for `/health`.
     Failed,
     /// The table's committed state could not be rebuilt from Iceberg (at startup,
     /// or after a failed stop), so its data is not known. Queries against it are refused with the cause
@@ -220,27 +214,6 @@ pub fn remove(registry: &RecoveryRegistry, table: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Mark a table's recovery status only when the registry has none for it,
-/// preserving an explicit earlier status.
-///
-/// # Errors
-/// Returns an error if the registry `RwLock` is poisoned.
-pub fn mark_if_absent(
-    registry: &RecoveryRegistry,
-    table: &str,
-    status: RecoveryStatus,
-) -> anyhow::Result<()> {
-    registry
-        .write()
-        .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
-        .entry(table.to_owned())
-        .or_insert(RecoveryEntry {
-            status,
-            cause: None,
-        });
-    Ok(())
-}
-
 /// Mark a table [`RecoveryStatus::Unavailable`], keeping the cause queries are
 /// refused with.
 ///
@@ -287,8 +260,6 @@ pub fn status_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<Re
 pub enum QueryGate {
     /// Queries proceed.
     Open,
-    /// The table's key index is being rebuilt; retry shortly.
-    Recovering,
     /// The table's committed state could not be rebuilt; the cause.
     Unavailable(String),
     /// The registry could not be read right now. The answer is unknown, so the
@@ -306,7 +277,6 @@ pub fn query_gate_nonblocking(registry: &RecoveryRegistry, table: &str) -> Query
     guard
         .get(table)
         .map_or(QueryGate::Open, |entry| match entry.status {
-            RecoveryStatus::Recovering => QueryGate::Recovering,
             RecoveryStatus::Unavailable => QueryGate::Unavailable(
                 entry
                     .cause

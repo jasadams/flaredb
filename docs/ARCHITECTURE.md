@@ -438,7 +438,10 @@ files are removed. The segment is then published without the star-tree and retri
   wins; a `.load` segment takes part by its place in the commit order). A segment's
   index state is read from its `indexes.json` while the file describes the committed data file and
   the index files are there; otherwise its indexes are rebuilt (the bloom filters are inside the
-  data file). Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
+  data file). All of this is done before `Engine::open` returns (`prepare_committed_state`,
+  `src/engine/recovery.rs`), and so before the server serves a listener: a table is queryable from the
+  first request. Ingestion starts afterwards (`Engine::resume`), one table at a time, and does not
+  gate queries; `/health` shows each table's stream as `connecting` until its brokers answer. A table
   whose committed state cannot be read is `Unavailable`: it serves no segments, queries are
   refused with the table and the cause, `/health` is degraded, and no ingestion starts.
 - **A failed stop** (`handle_stop`, `src/engine/streaming.rs`): a successful `.stop` seals

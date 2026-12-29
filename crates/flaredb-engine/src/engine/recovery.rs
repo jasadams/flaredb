@@ -287,20 +287,22 @@ pub async fn recover_committed_tables(
     Ok(())
 }
 
-/// Recover ingestions, flipping each table's recovery status in the registry as
-/// its pipeline resumes (FLA-121).
+/// Start the ingestion of every table that has one running, marking each
+/// table's recovery status as its pipeline resumes (FLA-121).
 ///
-/// After a table's `start_ingestion_pipeline` returns `Ok` (its PK index is
-/// rebuilt), the table is marked [`RecoveryStatus::Ready`] so the query gate
-/// lifts. A per-table failure marks it [`RecoveryStatus::Failed`] and logs, but
-/// never aborts the remaining tables or process startup. Tables without an
-/// ingestion config are left as the registry seeded them (Ready).
-pub(crate) fn recover_ingestions_tracked(
+/// A table that starts is marked [`RecoveryStatus::Ready`]; one that fails is
+/// marked [`RecoveryStatus::Failed`] and logged, without aborting the remaining
+/// tables or process startup. Tables without an ingestion config are left as
+/// they were.
+pub(crate) fn recover_ingestions(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     state: &mut EngineState,
 ) -> Result<()> {
+    // Set before anything can return: from here on a program's writer is no
+    // longer in the way of a stream that has yet to start.
+    state.resumed = true;
     let mut tables_to_recover: Vec<(String, IngestionConfig)> = {
         let cat = catalog
             .read()
@@ -474,18 +476,6 @@ pub(crate) fn record_ingestion_failure(
     Ok(())
 }
 
-/// Recover ingestions for callers that have no listener to gate (the REPL),
-/// against the recovery registry the state carries so an `Unavailable` table is
-/// still skipped.
-pub(crate) fn recover_ingestions(
-    ctx: &SessionContext,
-    data_dir: &Path,
-    catalog: &Arc<RwLock<Catalog>>,
-    state: &mut EngineState,
-) -> Result<()> {
-    recover_ingestions_tracked(ctx, data_dir, catalog, state)
-}
-
 fn resume_ingestion(
     ctx: &SessionContext,
     data_dir: &Path,
@@ -605,13 +595,12 @@ pub(crate) fn open_table_writer(
         reservation,
     )?;
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
-    // its immutable snapshot has been refreshed in `live_provider`. The HTTP
-    // server serves during background recovery, and `seed_recovery_registry`
-    // gates ONLY ingestion+upsert tables as `Recovering` — an append-only
-    // S3-backed table is `Ready` immediately, so any window between registration
+    // its immutable snapshot has been refreshed in `live_provider`. The server
+    // answers queries while ingestion starts, so any window between registration
     // and refresh would let a query hit a snapshot without its object-store
     // identity (FLA-108) and (for an upsert table) serve without validity
-    // (FLA-127).
+    // (FLA-127). Between the deregister and the register below a query resolves
+    // the catalog's provider, over the same segments and validity.
     let table_ref = format!("public.{table_name}");
     let registered = (|| -> Result<()> {
         if let Err(e) = ctx.deregister_table(&table_ref) {

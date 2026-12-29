@@ -13,7 +13,7 @@ use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use flaredb_engine::engine::streaming::{IngestionRequest, ReadAheadArg};
 use flaredb_engine::engine::{Engine, EngineOptions};
-use flaredb_engine::health::{RecoveryStatus, mark, status_nonblocking};
+use flaredb_engine::health::{RecoveryStatus, status_nonblocking};
 use flaredb_engine::iceberg_file_catalog::FileCatalog;
 use flaredb_engine::iceberg_sink::IcebergSink;
 use flaredb_engine::ingestion::config::IngestionConfig;
@@ -458,19 +458,6 @@ async fn open_writer_checks_its_source_limits_and_table() {
         );
     }
 
-    mark(
-        database.engine.recovery_status(),
-        "t",
-        RecoveryStatus::Recovering,
-    )
-    .unwrap();
-    let error = database
-        .engine
-        .open_writer("t", SOURCE, default)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("resume"), "{error:#}");
-    database.engine.resume();
     database
         .engine
         .open_writer("t", SOURCE, default)
@@ -874,4 +861,57 @@ async fn wait_for_rows(partition: &PartitionWriter, rows: u64) {
     })
     .await
     .unwrap();
+}
+
+/// FLA-281: a reopened upsert table that had a stream is queryable at once, one
+/// row per key. A program's writer waits for `resume`, which starts the stream;
+/// here there is no stream connector, so `resume` has none to start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopened_upsert_table_with_a_stream_is_queryable_before_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut engine = open(&data_dir).await;
+    let settings = TableSettings {
+        ingestion: Some(IngestionConfig::new(
+            "localhost:9092".to_owned(),
+            "cities".to_owned(),
+            "cities".to_owned(),
+            "flaredb".to_owned(),
+        )),
+        ..keyed_on_city()
+    };
+    engine
+        .create_table("cities", &schema(), settings)
+        .await
+        .unwrap();
+    let writer = engine
+        .open_writer("cities", SOURCE, SegmentLimits::default())
+        .await
+        .unwrap();
+    let partition = partitions(&writer, 1).remove(0);
+    partition
+        .write(&batch(&[("a", 1), ("b", 2)]), 0)
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    partition.write(&batch(&[("a", 3)]), 1).await.unwrap();
+    engine.shutdown().await;
+    // The writer's handles keep the data directory open.
+    drop((partition, writer, engine));
+
+    let mut engine = Engine::open(EngineOptions::new(&data_dir)).await.unwrap();
+    assert_eq!(rows(&engine, "cities").await, ["a,3", "b,2"]);
+    let refused = engine
+        .open_writer("cities", SOURCE, SegmentLimits::default())
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("resume"), "{refused:#}");
+
+    engine.resume();
+    engine
+        .open_writer("cities", SOURCE, SegmentLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(rows(&engine, "cities").await, ["a,3", "b,2"]);
+    engine.shutdown().await;
 }

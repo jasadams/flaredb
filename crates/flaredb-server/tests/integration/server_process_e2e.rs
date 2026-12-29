@@ -455,26 +455,6 @@ impl Server {
             .unwrap()
     }
 
-    /// Wait until no table is still recovering, and return `/health`.
-    async fn recovered(&self) -> Value {
-        let started = tokio::time::Instant::now();
-        loop {
-            let health = self.health().await;
-            let recovering = health["recovery"]
-                .as_object()
-                .is_some_and(|tables| tables.values().any(|status| status == "recovering"));
-            if !recovering {
-                return health;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(120),
-                "recovery never finished:\n{}",
-                self.log_text()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
     /// One statement: the HTTP status and the JSON body.
     async fn sql(&self, sql: &str) -> (u16, Value) {
         let response = self
@@ -599,8 +579,6 @@ async fn startup_deletes_local_table_directories_iceberg_does_not_hold() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.recovered().await;
-
     assert!(
         !tables.join("stray").exists(),
         "a local directory whose table Iceberg does not hold must be deleted"
@@ -645,7 +623,6 @@ async fn startup_deletes_local_state_left_by_a_drop_that_crashed_before_the_loca
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.recovered().await;
     assert!(
         !table_dir.exists(),
         "startup finishes a DROP that crashed before deleting the local directory"
@@ -668,7 +645,7 @@ async fn a_table_whose_committed_file_is_gone_is_unavailable_and_keeps_its_local
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    let health = server.recovered().await;
+    let health = server.health().await;
     assert_eq!(health["recovery"]["events"], "unavailable", "{health}");
     assert_eq!(
         health["total_segments"], 0,
@@ -784,7 +761,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    let health = server.recovered().await;
+    let health = server.health().await;
     assert_eq!(health["recovery"]["events"], "ready", "{health}");
     assert_eq!(
         server.column("SELECT COUNT(*) FROM events").await,
@@ -863,7 +840,7 @@ async fn startup_keeps_local_state_of_a_table_whose_definition_fails() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    let health = server.recovered().await;
+    let health = server.health().await;
     assert_eq!(health["recovery"]["events"], "unavailable", "{health}");
     assert_eq!(
         health["tables"], 0,
@@ -1303,7 +1280,7 @@ async fn a_committed_watermark_of_another_topic_cannot_set_the_resume_point() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.recovered().await;
+    server.health().await;
     let started = tokio::time::Instant::now();
     while !server
         .log_text()
@@ -1429,6 +1406,49 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
     server.stop();
 }
 
+/// FLA-281: with no broker listening, an upsert table answers from its saved
+/// rows while its stream and the ones ahead of it are still connecting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_table_is_queryable_while_its_stream_is_still_connecting() {
+    let warehouse = Warehouse::new().await;
+    for table in ["events", "profiles", "sessions"] {
+        warehouse
+            .create_ingesting_table_as(
+                table,
+                "127.0.0.1:1",
+                "topic",
+                Some(SEGMENT_LIMIT),
+                table == "profiles",
+            )
+            .await;
+    }
+    warehouse
+        .commit_from_topic("profiles", "topic", 0, 1, &[1, 2])
+        .await;
+    warehouse
+        .commit_from_topic("profiles", "topic", 0, 2, &[1])
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &[]).await;
+    wait_for_health(&server, "every stream listed", |health| {
+        !health["ingestion"]["profiles"].is_null()
+    })
+    .await;
+    assert_eq!(
+        server.column("SELECT id FROM profiles ORDER BY id").await,
+        ["1", "2"],
+        "one row per key"
+    );
+    let health = server.health().await;
+    assert_eq!(
+        health["ingestion"]["profiles"]["status"], "connecting",
+        "answered before its stream connected: {health}"
+    );
+    assert_eq!(health["recovery"]["profiles"], "ready", "{health}");
+    server.stop();
+}
+
 /// A schema ingestion cannot buffer is refused before the table reserves memory
 /// or probes its topic; it does not panic the start path or the watcher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1457,7 +1477,7 @@ async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.recovered().await;
+    server.health().await;
     let started = tokio::time::Instant::now();
     while !server.log_text().contains("cannot be ingested") {
         assert!(
@@ -1674,7 +1694,7 @@ async fn startup_rebuilds_a_missing_range_index_and_leaves_a_current_one_alone()
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.recovered().await;
+    server.health().await;
     tokio::time::timeout(Duration::from_secs(60), async {
         while range_files(&cleared_dir).is_empty() || range_files(&lost_dir).is_empty() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1766,7 +1786,7 @@ async fn a_restart_serves_commit_order_winners_and_each_table_replays_from_its_o
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    let health = server.recovered().await;
+    let health = server.health().await;
     for table in ["events", "mirror"] {
         assert_eq!(health["recovery"][table], "ready", "{health}");
     }
@@ -1815,7 +1835,7 @@ async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &[]).await;
-    server.recovered().await;
+    server.health().await;
     assert_eq!(
         server.column("SELECT id FROM events ORDER BY id").await,
         ["20"],
@@ -1855,7 +1875,7 @@ async fn tables_registered_by_config_files_start_together_and_ingest() {
     let (_tmp, dir) = warehouse.close();
 
     let server = Server::start(&dir, &["--load-tables", configs.to_str().unwrap()]).await;
-    let health = server.recovered().await;
+    let health = server.health().await;
     for name in ["events", "profiles", "sessions"] {
         assert_eq!(health["recovery"][name], "ready", "{health}");
     }

@@ -437,8 +437,7 @@ struct HealthResponse {
     total_segments: usize,
     ingestion: HashMap<String, TableHealth>,
     background_tasks: HashMap<String, BackgroundTaskHealth>,
-    /// Per-table recovery status during the startup recovery window (FLA-121).
-    /// Empty once all tables are recovered.
+    /// Per-table recovery status (FLA-121).
     recovery: HashMap<String, RecoveryStatus>,
 }
 
@@ -478,18 +477,17 @@ async fn health_check(
     let recovery_snapshot =
         flaredb_engine::health::snapshot_nonblocking(&state.recovery).unwrap_or_default();
 
-    // Derive overall status: "degraded" if any table is still recovering or
-    // unavailable, any
+    // Derive overall status: "degraded" if any table is unavailable, any
     // ingestion has failed (`TableHealth::is_failure`), OR any background task
     // has panicked/errored; "healthy" otherwise. The HTTP status stays 200.
-    let has_recovering = recovery_snapshot
+    let has_unavailable = recovery_snapshot
         .values()
-        .any(|s| matches!(s, RecoveryStatus::Recovering | RecoveryStatus::Unavailable));
+        .any(|s| matches!(s, RecoveryStatus::Unavailable));
     let has_ingestion_error = ingestion_snapshot.values().any(TableHealth::is_failure);
     let has_task_error = task_health_snapshot
         .values()
         .any(|h| h.status == "panicked" || h.status == "error");
-    let status = if has_recovering || has_ingestion_error || has_task_error {
+    let status = if has_unavailable || has_ingestion_error || has_task_error {
         "degraded".to_owned()
     } else {
         "healthy".to_owned()

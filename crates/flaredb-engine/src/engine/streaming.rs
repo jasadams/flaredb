@@ -148,8 +148,8 @@ pub async fn start_ingestion(
 ///
 /// # Errors
 /// The source name or a limit is not allowed, or the table does not exist, is
-/// being written, is recovering or unavailable, or does not fit the memory
-/// limit.
+/// being written, has a stream still to be resumed, is unavailable, or does not
+/// fit the memory limit.
 pub async fn open_writer(
     ctx: &SessionContext,
     data_dir: &Path,
@@ -166,9 +166,8 @@ pub async fn open_writer(
     );
     validate_segment_limits(limits.max_rows, limits.max_duration, limits.max_bytes)?;
     anyhow::ensure!(
-        crate::health::status_nonblocking(&state.recovery, table_name)
-            != Some(crate::health::RecoveryStatus::Recovering),
-        "table '{table_name}' is still recovering: call `resume` or `resume_tracked` first"
+        state.resumed || !has_stream_to_resume(table_name, catalog, state)?,
+        "table '{table_name}' has a stream still to be resumed: call `resume` first"
     );
     release_closed_writer(table_name, data_dir, catalog, state).await?;
     anyhow::ensure!(
@@ -182,6 +181,28 @@ pub async fn open_writer(
         .active_ingestions
         .insert(table_name.to_owned(), active);
     Ok(writer)
+}
+
+/// Whether `table_name` is an upsert table with a stream that `resume` starts.
+/// A writer opened first would take the table's slot, and the stream would
+/// never start. An unavailable table starts no stream.
+fn has_stream_to_resume(
+    table_name: &str,
+    catalog: &Arc<RwLock<Catalog>>,
+    state: &EngineState,
+) -> Result<bool> {
+    if crate::health::status_nonblocking(&state.recovery, table_name)
+        == Some(crate::health::RecoveryStatus::Unavailable)
+    {
+        return Ok(false);
+    }
+    Ok(catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .is_some_and(|table| {
+            table.running_ingestion_config().is_some() && table.upsert_config().is_some()
+        }))
 }
 
 /// Forget a writer its holder has closed, so the table can be opened again.

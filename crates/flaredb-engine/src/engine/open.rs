@@ -213,10 +213,10 @@ impl std::fmt::Debug for SessionContextDebug {
 
 impl Engine {
     /// Open the database in `options.data_dir`: apply its table configs, then
-    /// rebuild every table's saved state from Iceberg. No ingestion is started:
-    /// an upsert table that was ingesting refuses queries and
-    /// [`Engine::open_writer`] until [`Engine::resume`] or
-    /// [`Engine::resume_tracked`] is called.
+    /// rebuild every table's saved state from Iceberg. It returns once that is
+    /// done, and every table that could be rebuilt is then queryable. No
+    /// ingestion is started: an upsert table that was ingesting refuses
+    /// [`Engine::open_writer`] until [`Engine::resume`] is called.
     ///
     /// # Errors
     /// The data directory, the Iceberg catalog or the memory settings cannot be
@@ -259,9 +259,7 @@ impl Engine {
         let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
         let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
-        // Seeded once the catalog has been built from Iceberg (FLA-121): a
-        // table whose PK index must be rebuilt is `Recovering` until its
-        // pipeline resumes; every other table is `Ready`.
+        // Seeded once the catalog has been built from Iceberg (FLA-121).
         let recovery_registry = crate::health::new_recovery_registry();
 
         let inverted_cache = Arc::new(crate::index_cache::InvertedIndexCache::new(
@@ -484,7 +482,7 @@ impl Engine {
         &self.state.task_health
     }
 
-    /// Whether each table is ready, still recovering or unavailable.
+    /// Whether each table is ready, failed to start ingesting or unavailable.
     #[must_use]
     pub const fn recovery_status(&self) -> &RecoveryRegistry {
         &self.state.recovery
@@ -504,9 +502,10 @@ impl Engine {
     }
 
     /// Restart the ingestion and index builds that were running when the
-    /// database was last used. Every table is queryable while this runs, so an
-    /// upsert table may still show rows its key index has yet to replace. A
-    /// failure is recorded in [`Engine::task_health`] and reported.
+    /// database was last used. Saved rows are queryable before, during and after
+    /// this. It returns once every stream has been started, which waits for the
+    /// brokers of each in turn; a failure is recorded in [`Engine::task_health`]
+    /// or the table's ingestion health, and reported.
     pub fn resume(&mut self) {
         let Self {
             ctx,
@@ -514,7 +513,6 @@ impl Engine {
             catalog,
             state,
         } = self;
-        startup::mark_all_ready(&state.notices, &state.recovery, catalog);
         if let Err(e) = recovery::recover_ingestions(&ctx.0, data_dir, catalog, state) {
             startup::record_startup_error(
                 &state.notices,
@@ -528,21 +526,6 @@ impl Engine {
                 .notices
                 .warn(format_args!("Index recovery error (continuing): {e:#}"));
         }
-        startup::mark_all_ready(&state.notices, &state.recovery, catalog);
-    }
-
-    /// [`Engine::resume`] for a program that is already answering queries: each
-    /// table stays [`Recovering`](crate::health::RecoveryStatus) until its
-    /// ingestion has resumed.
-    pub fn resume_tracked(&mut self) {
-        let recovery_registry = Arc::clone(&self.state.recovery);
-        startup::run_background_recovery(
-            &self.ctx.0,
-            &self.data_dir,
-            &self.catalog,
-            &mut self.state,
-            &recovery_registry,
-        );
     }
 
     /// Create an empty table.
