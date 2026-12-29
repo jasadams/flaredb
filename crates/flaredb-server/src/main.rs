@@ -60,13 +60,10 @@ async fn main() -> Result<()> {
 
     let engine = Engine::open(engine_options(&cli, kafka_read_ahead_bytes)?).await?;
 
-    // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
-    // listener bound — so the whole DB was connection-refused for the entire
-    // recovery window (the upsert PK-index rebuild streams every S3 segment,
-    // which scales with data). The listener is now bound first and recovery
-    // runs afterwards: in server mode it runs in a background task
-    // (serve-during-recovery), at the prompt it stays synchronous but after the
-    // listener spawns.
+    // `Engine::open` has rebuilt every table's saved state, so all of it is
+    // queryable once served. The streams start after the listeners are served
+    // (FLA-121), since each waits for its brokers: in server mode in a background
+    // task, at the prompt before it appears.
     let listeners = Listeners::bind(&cli).await?;
 
     #[cfg(feature = "repl")]
@@ -117,11 +114,9 @@ fn process_stats() -> listeners::ProcessStats {
 }
 
 /// The interactive prompt. REPL branch asymmetry (FLA-121): the prompt borrows
-/// the engine, so recovery cannot be moved into a task that owns it. It stays
-/// synchronous here, but the listeners are already served, so `/health` and the
-/// HTTP API are reachable during recovery. Every table is `Ready`, so the prompt
-/// is never gated; the production serve-during-recovery target is
-/// [`run_server`].
+/// the engine, so the streams cannot be started in a task that owns it. They are
+/// started before the prompt appears; the listeners are already served, so
+/// `/health` and the HTTP API answer meanwhile. See also [`run_server`].
 #[cfg(feature = "repl")]
 async fn run_prompt(mut engine: Engine, cli: &Cli) -> Result<()> {
     engine.resume();
@@ -143,23 +138,22 @@ async fn run_prompt(mut engine: Engine, cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// Serve-during-recovery (FLA-121): the listeners are already bound. Recovery
-/// runs in a background task that owns the engine, which also keeps its
-/// ingestion tasks alive for the lifetime of the process. The task marks each
-/// table `Ready` as its pipeline resumes (`Failed` on a per-table error, without
-/// aborting the others), then awaits Ctrl+C or SIGTERM and performs the orderly
-/// shutdown.
+/// The listeners are already served and every table is queryable (FLA-121). A
+/// background task owns the engine, which also keeps its ingestion tasks alive
+/// for the lifetime of the process: it starts the streams (a per-table failure
+/// does not abort the others), then awaits Ctrl+C or SIGTERM and performs the
+/// orderly shutdown.
 async fn run_server(mut engine: Engine, shutdown: impl Future<Output = ()> + Send + 'static) {
-    let recovery_handle = tokio::spawn(async move {
-        engine.resume_tracked();
+    let engine_task = tokio::spawn(async move {
+        engine.resume();
 
         shutdown.await;
         println!("Shutting down...");
         engine.shutdown().await;
     });
 
-    if let Err(e) = recovery_handle.await {
-        eprintln!("background recovery/shutdown task failed: {e}");
+    if let Err(e) = engine_task.await {
+        eprintln!("ingestion/shutdown task failed: {e}");
     }
 }
 
@@ -309,7 +303,7 @@ mod tests {
     use flaredb_engine::engine::recovery::{
         TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs, recover_indexes,
     };
-    use flaredb_engine::engine::startup::{record_startup_error, seed_unstarted_tables};
+    use flaredb_engine::engine::startup::record_startup_error;
     use flaredb_engine::engine::{EngineState, IndexCaches, StorageWiring};
     use flaredb_engine::indexer::BackgroundIndexer;
     use flaredb_engine::schema_provider::OlapSchema;
@@ -1494,23 +1488,23 @@ mod tests {
         repl_state.indexer.shutdown().await;
     }
 
-    /// FLA-121: the HTTP listener binds and serves degraded *during* recovery.
+    /// FLA-121: the HTTP listener serves degraded while a table is refused.
     ///
     /// Drives the real `AppState` / `OlapSchema` / `start_http_server` path with
     /// two catalog-backed tables: a `ready_table` (seeded Ready) and a
-    /// `recovering_table` (seeded `Recovering`, simulating an upsert table whose
-    /// PK-index rebuild has not finished). Asserts:
-    ///   - AC1/AC4: `/health` returns 200 immediately (before any recovery) and
-    ///     reports the recovering table with overall status `degraded`.
+    /// `broken_table` (`Unavailable`: its committed state could not be rebuilt).
+    /// Asserts:
+    ///   - AC1/AC4: `/health` returns 200 and reports the table with overall
+    ///     status `degraded`.
     ///   - AC2: a query against the ready table returns 200 with correct rows
-    ///     while the other table is still recovering.
-    ///   - AC3: a query against the recovering table returns a clear error
-    ///     (HTTP 4xx/5xx with a "recovering" message) — not connection-refused,
-    ///     not a silently-wrong result.
-    ///   - AC5: after flipping the recovering table to Ready, the same query
-    ///     returns 200 with complete rows.
+    ///     while the other table is refused.
+    ///   - AC3: a query against the unavailable table returns a clear error
+    ///     (HTTP 4xx/5xx with the cause) — not connection-refused, not a
+    ///     silently-wrong result.
+    ///   - AC5: after the table is marked `Ready`, the same query returns 200
+    ///     with complete rows.
     #[tokio::test]
-    async fn serves_degraded_during_recovery() {
+    async fn serves_degraded_while_a_table_is_refused() {
         use crate::http_api;
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
@@ -1536,22 +1530,22 @@ mod tests {
         .await
         .expect("load ready_table");
 
-        let recovering_csv = write_csv(&csv_dir, "recovering.csv", "id,name\n10,dave\n20,erin\n");
+        let broken_csv = write_csv(&csv_dir, "broken.csv", "id,name\n10,dave\n20,erin\n");
         handle_load(
             &catalog_arc,
             &data_dir,
-            recovering_csv.to_str().unwrap(),
-            "recovering_table",
+            broken_csv.to_str().unwrap(),
+            "broken_table",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries("recovering_table"),
+            &repl_state.load_registries("broken_table"),
         )
         .await
-        .expect("load recovering_table");
+        .expect("load broken_table");
 
         repl_state.indexer.shutdown().await;
 
-        // Recovery registry seeded BEFORE the server binds: ready_table is Ready
-        // (serve immediately), recovering_table is Recovering (gate it).
+        // Recovery registry filled BEFORE the server binds: ready_table is Ready,
+        // broken_table is Unavailable.
         let recovery = flaredb_engine::health::new_recovery_registry();
         flaredb_engine::health::mark(
             &recovery,
@@ -1559,12 +1553,8 @@ mod tests {
             flaredb_engine::health::RecoveryStatus::Ready,
         )
         .expect("mark ready");
-        flaredb_engine::health::mark(
-            &recovery,
-            "recovering_table",
-            flaredb_engine::health::RecoveryStatus::Recovering,
-        )
-        .expect("mark recovering");
+        flaredb_engine::health::mark_unavailable(&recovery, "broken_table", "a file is missing")
+            .expect("mark unavailable");
 
         // Build the real OlapSchema (with the recovery gate) + SessionContext.
         let inverted_cache = Arc::new(flaredb_engine::index_cache::InvertedIndexCache::new(
@@ -1596,9 +1586,7 @@ mod tests {
             .register_schema("public", Arc::new(olap_schema))
             .expect("register schema");
 
-        // Bind the server on an ephemeral port and serve — recovery is NOT
-        // complete (recovering_table is still gated), proving the listener
-        // serves during recovery (AC1).
+        // Bind the server on an ephemeral port and serve (AC1).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port");
@@ -1621,22 +1609,22 @@ mod tests {
         let client = reqwest::Client::new();
         wait_for_server_ready(&client, addr).await;
 
-        // AC1/AC4: /health responds 200 immediately and reports the recovering
+        // AC1/AC4: /health responds 200 immediately and reports the unavailable
         // table with overall status "degraded".
         let health = client
             .get(format!("http://{addr}/health"))
             .send()
             .await
             .expect("health request should succeed");
-        assert_eq!(health.status(), 200, "AC1: /health serves during recovery");
+        assert_eq!(health.status(), 200, "AC1: /health serves");
         let health_body: serde_json::Value = health.json().await.expect("parse health JSON");
         assert_eq!(
             health_body["status"], "degraded",
-            "AC4: overall status degraded while a table recovers"
+            "AC4: overall status degraded while a table is refused"
         );
         assert_eq!(
-            health_body["recovery"]["recovering_table"], "recovering",
-            "AC4: /health reports recovering_table as recovering"
+            health_body["recovery"]["broken_table"], "unavailable",
+            "AC4: /health reports broken_table as unavailable"
         );
 
         // AC2: query the ready table — 200 with correct rows.
@@ -1656,60 +1644,55 @@ mod tests {
             "AC2: ready_table returns its 3 rows"
         );
 
-        // AC3: query the recovering table — clear error (not 200, not refused).
-        let recovering_resp = client
+        // AC3: query the unavailable table — clear error (not 200, not refused).
+        let broken_resp = client
             .post(format!("http://{addr}/query/sql"))
             .json(&serde_json::json!({
-                "sql": "SELECT COUNT(*) AS cnt FROM recovering_table"
+                "sql": "SELECT COUNT(*) AS cnt FROM broken_table"
             }))
             .send()
             .await
-            .expect("recovering query request should reach the server (not refused)");
+            .expect("broken table query request should reach the server (not refused)");
         assert!(
-            !recovering_resp.status().is_success(),
-            "AC3: recovering table must NOT return a (silently-wrong) 200"
+            !broken_resp.status().is_success(),
+            "AC3: unavailable table must NOT return a (silently-wrong) 200"
         );
-        let recovering_status = recovering_resp.status();
-        let recovering_body = recovering_resp.text().await.expect("read error body");
+        let broken_status = broken_resp.status();
+        let broken_body = broken_resp.text().await.expect("read error body");
         assert!(
-            recovering_status.is_client_error() || recovering_status.is_server_error(),
-            "AC3: recovering table returns a 4xx/5xx, got {recovering_status}"
+            broken_status.is_client_error() || broken_status.is_server_error(),
+            "AC3: unavailable table returns a 4xx/5xx, got {broken_status}"
         );
         assert!(
-            recovering_body.contains("recovering"),
-            "AC3: error message should mention recovering, got: {recovering_body}"
+            broken_body.contains("a file is missing"),
+            "AC3: error message should name the cause, got: {broken_body}"
         );
 
-        // AC5: flip recovering_table to Ready (recovery completed) — same query
+        // AC5: flip broken_table to Ready — same query
         // now returns 200 with complete results.
         flaredb_engine::health::mark(
             &recovery,
-            "recovering_table",
+            "broken_table",
             flaredb_engine::health::RecoveryStatus::Ready,
         )
-        .expect("mark ready after recovery");
-        let recovered_resp = client
+        .expect("mark ready");
+        let served_resp = client
             .post(format!("http://{addr}/query/sql"))
             .json(&serde_json::json!({
-                "sql": "SELECT COUNT(*) AS cnt FROM recovering_table"
+                "sql": "SELECT COUNT(*) AS cnt FROM broken_table"
             }))
             .send()
             .await
-            .expect("post-recovery query request should succeed");
+            .expect("second query request should succeed");
+        assert_eq!(served_resp.status(), 200, "AC5: table serves once ready");
+        let served_json: serde_json::Value = served_resp.json().await.expect("parse served JSON");
         assert_eq!(
-            recovered_resp.status(),
-            200,
-            "AC5: table serves after recovery"
-        );
-        let recovered_json: serde_json::Value =
-            recovered_resp.json().await.expect("parse recovered JSON");
-        assert_eq!(
-            recovered_json["result_table"]["rows"][0][0],
+            served_json["result_table"]["rows"][0][0],
             serde_json::json!(2),
-            "AC5: recovering_table returns its 2 rows after recovery completes"
+            "AC5: broken_table returns its 2 rows once ready"
         );
 
-        // /health should now report healthy (no table recovering).
+        // /health should now report healthy.
         let health2 = client
             .get(format!("http://{addr}/health"))
             .send()
@@ -1718,7 +1701,7 @@ mod tests {
         let health2_body: serde_json::Value = health2.json().await.expect("parse health2 JSON");
         assert_eq!(
             health2_body["status"], "healthy",
-            "AC5: status healthy once all tables recovered"
+            "AC5: status healthy once all tables are ready"
         );
 
         server_handle.abort();
@@ -1770,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_failure_health_and_failed_recovery_status_are_preserved() {
+    fn a_startup_error_is_recorded_in_task_health() {
         let task_health = Arc::new(RwLock::new(HashMap::new()));
         record_startup_error(
             &Default::default(),
@@ -1781,29 +1764,6 @@ mod tests {
         assert_eq!(
             task_health.read().unwrap()["table-config-loader"].status,
             "error"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let mut cat = Catalog::new(dir.path());
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new(
-                "id",
-                datafusion::arrow::datatypes::DataType::Int64,
-                false,
-            ),
-        ]));
-        cat.create_table("failed", schema).unwrap();
-        let cat = Arc::new(RwLock::new(cat));
-        let registry = flaredb_engine::health::new_recovery_registry();
-        flaredb_engine::health::mark(
-            &registry,
-            "failed",
-            flaredb_engine::health::RecoveryStatus::Failed,
-        )
-        .unwrap();
-        seed_unstarted_tables(&registry, &cat).unwrap();
-        assert_eq!(
-            flaredb_engine::health::status_nonblocking(&registry, "failed"),
-            Some(flaredb_engine::health::RecoveryStatus::Failed)
         );
     }
 

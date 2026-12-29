@@ -56,10 +56,8 @@ pub struct OlapSchema {
     /// `data.parquet` that was removed after flush (FLA-108 bug #2).
     object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
     /// Per-table recovery status, consulted (non-blocking) at the start of
-    /// [`SchemaProvider::table`] so a query against an upsert table whose
-    /// PK-index rebuild has not finished returns a clear "recovering" error
-    /// instead of a silently-wrong (un-deduplicated) result (FLA-121). `None`
-    /// when no recovery is in flight — every table serves immediately.
+    /// [`SchemaProvider::table`] so a query against an `Unavailable` table is
+    /// refused with the cause (FLA-121). `None` when nothing can be refused.
     recovery_registry: Option<RecoveryRegistry>,
     /// Per-segment upsert validity bitmaps, so the native (`SELECT *`) scan path
     /// excludes upsert-invalidated (dead) rows — including a bare `SELECT *` with
@@ -97,7 +95,6 @@ fn query_gate_refusal(registry: &RecoveryRegistry, name: &str) -> Option<String>
     use crate::health::QueryGate;
     match crate::health::query_gate_nonblocking(registry, name) {
         QueryGate::Open => None,
-        QueryGate::Recovering => Some(format!("table '{name}' is recovering; retry shortly")),
         QueryGate::Unavailable(cause) => Some(format!(
             "table '{name}' is unavailable: it could not be rebuilt from Iceberg: {cause}"
         )),
@@ -167,8 +164,8 @@ impl OlapSchema {
         self
     }
 
-    /// Attach a per-table recovery registry so the query path gates queries
-    /// against not-yet-recovered upsert tables with a clear error (FLA-121).
+    /// Attach a per-table recovery registry so the query path refuses queries
+    /// against unavailable tables with a clear error (FLA-121).
     #[must_use]
     pub fn with_recovery_registry(mut self, registry: RecoveryRegistry) -> Self {
         self.recovery_registry = Some(registry);
@@ -215,13 +212,10 @@ impl SchemaProvider for OlapSchema {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
-        // Recovery gate (FLA-121): an upsert table whose PK-index rebuild has
-        // not finished must NOT serve a query — without the rebuilt index the
-        // dead-row dedup is incomplete, so the result would be silently wrong.
-        // Reject with a clear, retryable error. The read is non-blocking and
-        // holds the lock only long enough to copy one entry, so a query can
-        // never wedge behind the recovery writer. Absent / Ready / Failed tables
-        // proceed as normal (append/config-less tables are seeded Ready).
+        // Recovery gate (FLA-121): a table whose committed state could not be
+        // rebuilt must NOT serve a query. The read is non-blocking and holds the
+        // lock only long enough to copy one entry, so a query can never wedge
+        // behind the registry's writer. Absent / Ready / Failed tables proceed.
         if let Some(ref registry) = self.recovery_registry
             && let Some(refusal) = query_gate_refusal(registry, name)
         {
@@ -733,39 +727,6 @@ mod tests {
             message.contains("table 'orders' is unavailable")
                 && message.contains("the data file is missing"),
             "names the table and the cause, got: {message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn table_error_when_recovering() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::new(tmp.path());
-        catalog
-            .create_table("orders", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("orders", test_segment("seg001"))
-            .expect("should add segment");
-
-        let registry = crate::health::new_recovery_registry();
-        crate::health::mark(&registry, "orders", RecoveryStatus::Recovering)
-            .expect("mark recovering");
-
-        let schema = OlapSchema::new(
-            Arc::new(RwLock::new(catalog)),
-            test_inverted_cache(),
-            test_bloom_cache(),
-            None,
-        )
-        .with_recovery_registry(registry);
-
-        let err = schema
-            .table("orders")
-            .await
-            .expect_err("recovering table must be gated with an error");
-        assert!(
-            err.to_string().contains("recovering"),
-            "gate error should mention recovering, got: {err}"
         );
     }
 

@@ -169,6 +169,9 @@ pub struct EngineState {
     /// Tables whose rebuild after a failed stop did not finish: `.stop` or
     /// `.ingest` retries it.
     pub stop_recovery_pending: HashSet<String>,
+    /// Whether the streams that were running have been restarted. Until then
+    /// no program writer is opened on an upsert table that has one.
+    pub(crate) resumed: bool,
     /// Shared startup and background-task failures exposed by `AppState`.
     pub task_health: TaskHealthRegistry,
     /// Shared PK index registry for upsert tables. Ingestion tasks register
@@ -301,6 +304,7 @@ impl EngineState {
             stream_connector: None,
             active_ingestions: HashMap::new(),
             stop_recovery_pending: HashSet::new(),
+            resumed: false,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone())
