@@ -14,7 +14,7 @@ use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use testcontainers::core::{ContainerPort, WaitFor};
+use testcontainers::core::{CmdWaitFor, ContainerPort, ExecCommand, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
@@ -55,8 +55,11 @@ impl Broker {
                     "--reserve-memory=0M".to_owned(),
                     "--node-id=0".to_owned(),
                     "--check=false".to_owned(),
-                    "--kafka-addr=0.0.0.0:9092".to_owned(),
-                    format!("--advertise-kafka-addr=127.0.0.1:{port}"),
+                    "--kafka-addr=external://0.0.0.0:9092,internal://0.0.0.0:9093"
+                        .to_owned(),
+                    format!(
+                        "--advertise-kafka-addr=external://127.0.0.1:{port},internal://127.0.0.1:9093"
+                    ),
                     "--set".to_owned(),
                     "redpanda.kafka_batch_max_bytes=134217728".to_owned(),
                 ])
@@ -178,6 +181,58 @@ impl Broker {
             .set("queue.buffering.max.messages", "1000000")
             .create()
             .expect("producer")
+    }
+
+    /// Run a shell command in the broker container and return its stdout.
+    async fn exec(&self, script: &str) -> Vec<u8> {
+        let mut result = self
+            .container
+            .exec(
+                ExecCommand::new(["sh", "-c", script])
+                    .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("broker command `{script}` failed: {error}"));
+        result.stdout_to_vec().await.expect("broker command stdout")
+    }
+
+    /// Produce `payloads` to `partition` of `topic` in one batch with `rpk`,
+    /// using `compression` (`none`, `lz4`, `zstd`, ...). The broker's internal
+    /// listener is used so the client runs inside its container, independent
+    /// of the FlareDB client's enabled codecs.
+    pub async fn produce_with_rpk(
+        &self,
+        topic: &str,
+        partition: i32,
+        compression: &str,
+        payloads: &[String],
+    ) {
+        let script = format!(
+            "printf '%s\\n' \"$@\" | rpk topic produce {topic} -p {partition} -z {compression} \
+             --brokers 127.0.0.1:9093 >/dev/null"
+        );
+        let mut result = self
+            .container
+            .exec(
+                ExecCommand::new(
+                    ["sh", "-c", &script, "sh"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .chain(payloads.iter().cloned()),
+                )
+                .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("rpk produce with {compression} failed: {error}"));
+        result.stdout_to_vec().await.expect("rpk produce stdout");
+    }
+
+    /// The start of `topic`'s partition log file from inside the broker.
+    pub async fn topic_log(&self, topic: &str) -> Vec<u8> {
+        let script = format!(
+            "head -c 1048576 $(find /var/lib/redpanda/data/kafka/{topic} -name '*.log' -print -quit)"
+        );
+        self.exec(&script).await
     }
 }
 
