@@ -110,6 +110,11 @@ pub async fn start_ingestion(
         crate::health::RecoveryStatus::Ready,
     )?;
 
+    report_started(state, topic, table_name)
+}
+
+/// Say what a started stream is doing: consuming, or why not yet.
+fn report_started(state: &EngineState, topic: &str, table_name: &str) -> Result<()> {
     let partition_count = state
         .active_ingestions
         .get(table_name)
