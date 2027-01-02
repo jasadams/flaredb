@@ -1,0 +1,11 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT COUNT(*) FROM t WHERE user = 'u2' AND latency < 50"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=user@2 = u2 AND latency@4 < 50, pruning_predicate=user_null_count@2 != row_count@3 AND user_min@0 <= u2 AND u2 <= user_max@1 AND latency_null_count@5 != row_count@3 AND latency_min@4 < 50, required_guarantees=[user in (u2)]

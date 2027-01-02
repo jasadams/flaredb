@@ -128,6 +128,7 @@ pub struct SealSpec<'a> {
     offset: i64,
     indexes: crate::ingestion::flush::SealIndexConfig<'a>,
     write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
+    part_limits: crate::index_parts::PartLimits,
 }
 
 impl<'a> SealSpec<'a> {
@@ -150,7 +151,15 @@ impl<'a> SealSpec<'a> {
             offset,
             indexes: crate::ingestion::flush::SealIndexConfig::default(),
             write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+            part_limits: node_limits(),
         }
+    }
+
+    /// The most of the rows an index is built over at once.
+    #[must_use]
+    pub const fn part_limits(mut self, part_limits: crate::index_parts::PartLimits) -> Self {
+        self.part_limits = part_limits;
+        self
     }
 
     /// The sidecar indexes to build.
@@ -169,6 +178,14 @@ impl<'a> SealSpec<'a> {
         self.write_config = write_config;
         self
     }
+}
+
+/// The save limits of a table that sets none.
+///
+/// # Panics
+/// If a save limit environment variable is not a number.
+pub fn node_limits() -> crate::index_parts::PartLimits {
+    crate::index_parts::PartLimits::node_default().expect("save limits")
 }
 
 /// The Iceberg table a fixture seals into, created plain when the test has not
@@ -228,6 +245,7 @@ pub async fn seal_with(
             deletes: &[],
             memory_pool: unbounded_pool(),
             key_columns: None,
+            part_limits: spec.part_limits,
         },
     )
     .await
@@ -293,6 +311,7 @@ pub async fn seal_test_segment(
             memory_pool: unbounded_pool(),
             deletes: &[],
             key_columns: None,
+            part_limits: node_limits(),
         },
     )
     .await

@@ -1,0 +1,10 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT SUM(clicks) FROM t WHERE country = 'US' AND browser = 'Chrome'"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.clicks)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.clicks)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+        DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[clicks], file_type=parquet, predicate=country@0 = US AND browser@1 = Chrome, pruning_predicate=country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 AND browser_null_count@6 != row_count@3 AND browser_min@4 <= Chrome AND Chrome <= browser_max@5, required_guarantees=[browser in (Chrome), country in (US)]

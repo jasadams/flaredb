@@ -1,0 +1,11 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: SELECT COUNT(*) FROM t WHERE latency >= 55
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=latency@4 >= 55, pruning_predicate=latency_null_count@1 != row_count@2 AND latency_max@0 >= 55, required_guarantees=[]

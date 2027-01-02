@@ -28,13 +28,12 @@ use crate::catalog::SegmentMetadata;
 use crate::iceberg_sink::{
     IcebergSink, OffsetWatermark, PositionDeletes, SegmentCommit, SegmentWriteConfig,
 };
+use crate::index_build::IndexBuild;
+use crate::index_memory::BuildMemory;
+use crate::index_parts::{PartLimits, SegmentRows};
 use crate::index_staging::INDEX_BUILD_DIR;
 use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind};
-use crate::inverted_index;
-use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
-use crate::star_tree::builder::StarTreeBuilder;
-use crate::star_tree::memory::BuildMemory;
 
 /// Rows gathered and converted per output chunk while sorting a seal.
 const SORT_CHUNK_ROWS: usize = 10_000;
@@ -125,6 +124,8 @@ pub struct SealInput<'a> {
     /// instead: a replayed segment id returns a file committed earlier, whose
     /// rows may not be this capture's.
     pub key_columns: Option<&'a [String]>,
+    /// The most rows and bytes of one part of an index build.
+    pub part_limits: PartLimits,
 }
 
 /// What one seal made.
@@ -183,6 +184,7 @@ pub async fn seal_segment(
         deletes,
         memory_pool,
         key_columns,
+        part_limits,
     } = input;
 
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -237,6 +239,7 @@ pub async fn seal_segment(
         parquet_location: &data_file.url,
         row_count,
         native_uuid,
+        part_limits,
     };
     let (built, index_failures) = write_sidecars(
         prepared.unwrap_or(batches),
@@ -327,6 +330,7 @@ struct SidecarTarget<'a> {
     parquet_location: &'a str,
     row_count: usize,
     native_uuid: Option<&'a str>,
+    part_limits: PartLimits,
 }
 
 /// Build the configured sidecars of a committed segment and record them. The
@@ -375,26 +379,16 @@ async fn write_sidecars(
     let mut outcome = if kinds.is_empty() {
         (SegmentIndexes::default(), Vec::new())
     } else {
-        // Only sidecars need plain strings. Convert one batch at a time and
-        // drop each dictionary batch as its copy is built.
-        let converted = batches
-            .into_iter()
-            .map(|batch| crate::ingestion::mutable_segment::cast_to_table_schema(&batch, schema))
-            .collect::<Result<Vec<_>>>();
-        let built = match converted {
-            Ok(converted) => {
-                build_sidecars(
-                    converted,
-                    indexes,
-                    segment_dir.clone(),
-                    target.data_dir.join(INDEX_BUILD_DIR),
-                    BuildMemory::counted(memory_pool),
-                    Arc::clone(schema),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let built = build_sidecars(
+            batches,
+            indexes,
+            segment_dir.clone(),
+            target.data_dir.join(INDEX_BUILD_DIR),
+            BuildMemory::counted(memory_pool),
+            Arc::clone(schema),
+            target.part_limits,
+        )
+        .await;
         match built {
             Ok(outcome) => outcome,
             Err(error) => return failed(error),
@@ -457,16 +451,18 @@ fn remove_sidecar_files(segment_dir: &Path, files: &[String]) {
     }
 }
 
-/// Build the star-tree, inverted and range sidecars from the in-memory batch on
-/// a blocking thread (they are CPU-bound and must not starve the runtime). Each
-/// kind is built on its own: one that fails leaves the others.
+/// Build the star-tree, inverted and range sidecars from the saved rows on a
+/// blocking thread (they are CPU-bound and must not starve the runtime). Each
+/// kind is built on its own, from the columns it reads and a part at a time:
+/// one that fails leaves the others.
 async fn build_sidecars(
-    merged: Vec<RecordBatch>,
+    batches: Vec<RecordBatch>,
     indexes: SealIndexConfig<'_>,
     segment_dir: PathBuf,
     scratch: PathBuf,
     memory: BuildMemory,
     schema: SchemaRef,
+    limits: PartLimits,
 ) -> Result<(SegmentIndexes, Vec<IndexFailure>)> {
     let star_tree = indexes.star_tree.cloned();
     let inverted = indexes
@@ -500,30 +496,35 @@ async fn build_sidecars(
                 });
             }
         };
+        let builder = IndexBuild {
+            rows: SegmentRows::Captured(&batches),
+            schema: &schema,
+            // A capture holds its derived columns.
+            transforms: None,
+            limits,
+            scratch: &scratch,
+            memory: &memory,
+        };
         if let Some(config) = &star_tree {
             let config_hash = config.config_hash(&schema).unwrap_or_default();
             let filename = SidecarKind::StarTree.file_name(None, generation);
-            let built = StarTreeBuilder::build_file(
-                &merged,
-                config,
-                &segment_dir.join(&filename),
-                &scratch,
-                &memory,
-            )
-            .context("failed to build star-tree index")
-            .map(|size| {
-                IndexState::built_now(
-                    config_hash.clone(),
-                    Some(size),
-                    generation,
-                    vec![filename.clone()],
-                )
-            });
+            let built = builder
+                .star_tree(config, &segment_dir.join(&filename))
+                .context("failed to build star-tree index")
+                .map(|size| {
+                    IndexState::built_now(
+                        config_hash.clone(),
+                        Some(size),
+                        generation,
+                        vec![filename.clone()],
+                    )
+                });
             keep(SidecarKind::StarTree, config_hash, &[filename], built);
         }
         if let Some(columns) = &inverted {
             let filename = SidecarKind::Inverted.file_name(None, generation);
-            let built = inverted_index::build_and_write(&segment_dir, &merged, columns, &filename)
+            let built = builder
+                .inverted(columns, &segment_dir.join(&filename))
                 .context("failed to build inverted index")
                 .map(|()| {
                     IndexState::built_now(
@@ -542,17 +543,17 @@ async fn build_sidecars(
         }
         if let Some(columns) = &range {
             let files = SidecarKind::Range.file_names(columns, generation);
-            let built =
-                build_range_indexes_from_batches(&merged, &segment_dir, columns, generation)
-                    .context("failed to build range index")
-                    .map(|()| {
-                        IndexState::built_now(
-                            crate::catalog::compute_range_index_hash(columns),
-                            None,
-                            generation,
-                            files.clone(),
-                        )
-                    });
+            let built = builder
+                .range(columns, &segment_dir, generation)
+                .context("failed to build range index")
+                .map(|()| {
+                    IndexState::built_now(
+                        crate::catalog::compute_range_index_hash(columns),
+                        None,
+                        generation,
+                        files.clone(),
+                    )
+                });
             keep(
                 SidecarKind::Range,
                 crate::catalog::compute_range_index_hash(columns),
@@ -664,9 +665,8 @@ fn sorted_chunk(
 }
 
 /// Sort dictionary-encoded batches by `column` and return sorted chunks that
-/// stay dictionary-encoded. The writer casts each chunk as it writes it; only
-/// sidecars need a plain-text copy, which the caller builds one chunk at a
-/// time. Only the sort key is merged; the segment's other columns are taken
+/// stay dictionary-encoded. The writer casts each chunk as it writes it, and an
+/// index build converts the columns it reads, a part at a time. Only the sort key is merged; the segment's other columns are taken
 /// row by row from their original batches.
 fn sorted_table_batches(batches: &[RecordBatch], column: &str) -> Result<Vec<RecordBatch>> {
     if batches.is_empty() {
@@ -755,94 +755,6 @@ fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool
     Ok(true)
 }
 
-/// Build range indexes from in-memory record batches (no file read).
-///
-/// Used by the seal and by the background indexer, whose Parquet is streamed
-/// from object storage into memory rather than copied to local disk.
-pub fn build_range_indexes_from_batches(
-    all_batches: &[RecordBatch],
-    segment_dir: &std::path::Path,
-    columns: &[String],
-    generation: u64,
-) -> Result<()> {
-    use datafusion::arrow::array::Int64Array;
-    use std::io::Write as _;
-
-    if all_batches.is_empty() {
-        return Ok(());
-    }
-
-    for col_name in columns {
-        let col_idx = all_batches[0]
-            .schema()
-            .index_of(col_name)
-            .with_context(|| format!("range index column '{col_name}' not in batch schema"))?;
-
-        let arrays = all_batches
-            .iter()
-            .map(|batch| {
-                batch
-                    .column(col_idx)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .with_context(|| format!("range index column '{col_name}' is not Int64"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        // The bounds fix the base and the slice count.
-        let (min, max) = arrays
-            .iter()
-            .flat_map(|array| array.iter().flatten())
-            .fold(None, |bounds: Option<(i64, i64)>, value| {
-                Some(bounds.map_or((value, value), |(min, max)| {
-                    (min.min(value), max.max(value))
-                }))
-            })
-            .unwrap_or_default();
-
-        // Build the range bitmap.
-        let mut builder = RangeBitmapBuilder::for_values(min, max);
-        for value in arrays.iter().flat_map(|array| array.iter()) {
-            match value {
-                Some(value) => builder.add_value(value),
-                None => builder.add_null(),
-            }
-        }
-        let bitmap = builder.build();
-
-        // Write atomically: tmp + fsync + rename.
-        let filename = crate::index_state::SidecarKind::Range.file_name(Some(col_name), generation);
-        let tmp_path = segment_dir.join(format!("{filename}.tmp"));
-        let final_path = segment_dir.join(&filename);
-
-        {
-            let tmp_file = std::fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temp range index: {}", tmp_path.display())
-            })?;
-            let mut writer = std::io::BufWriter::new(tmp_file);
-            bitmap
-                .serialize(&mut writer)
-                .context("failed to serialize range index")?;
-            writer
-                .flush()
-                .context("failed to flush range index writer")?;
-            let file = writer.into_inner().context("failed to unwrap BufWriter")?;
-            file.sync_all()
-                .context("failed to fsync range index temp file")?;
-        }
-
-        std::fs::rename(&tmp_path, &final_path).with_context(|| {
-            format!(
-                "failed to rename range index: {} -> {}",
-                tmp_path.display(),
-                final_path.display()
-            )
-        })?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
@@ -913,6 +825,7 @@ mod tests {
             deletes: &[],
             memory_pool: crate::test_utils::unbounded_pool(),
             key_columns: None,
+            part_limits: crate::test_utils::node_limits(),
         }
     }
 

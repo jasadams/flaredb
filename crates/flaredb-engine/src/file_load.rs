@@ -26,6 +26,7 @@ use roaring::RoaringBitmap;
 
 use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata, TableMetadata};
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
+use crate::index_parts::PartLimits;
 use crate::indexer::IndexQueue;
 use crate::ingestion::flush::{
     IndexFailure, SealIndexConfig, SealInput, SealedSegment, row_key_hashes, seal_segment,
@@ -100,6 +101,7 @@ struct TableIndexConfig {
     star_tree: Option<StarTreeConfig>,
     inverted_index_columns: Option<Vec<String>>,
     range_index_columns: Option<Vec<String>>,
+    part_limits: PartLimits,
     bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
     sorted_column: Option<String>,
     no_dictionary_columns: Option<Vec<String>>,
@@ -118,6 +120,9 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
         star_tree: table.and_then(|t| t.star_tree_config().cloned()),
         inverted_index_columns: table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
         range_index_columns: table.and_then(|t| t.range_index_columns().map(<[_]>::to_vec)),
+        part_limits: table.map_or_else(PartLimits::node_default, |t| {
+            PartLimits::for_table(t.settings())
+        })?,
         bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
         sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
         no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
@@ -495,6 +500,7 @@ impl FileLoad<'_> {
                     no_dictionary_columns: config.no_dictionary_columns.as_deref(),
                 },
                 memory_pool: &registries.memory_pool,
+                part_limits: config.part_limits,
                 deletes: &replaced.deletes,
                 key_columns: previous
                     .upsert_config()
@@ -1063,6 +1069,8 @@ pub struct LoadedSegment<'a> {
     pub deletes: &'a [PositionDeletes],
     /// As [`SealInput::key_columns`]; a loaded segment's id is never replayed.
     pub key_columns: Option<&'a [String]>,
+    /// As [`SealInput::part_limits`].
+    pub part_limits: PartLimits,
 }
 
 /// Seal `segment` through [`seal_segment`] as a segment with a ULID id and an
@@ -1086,6 +1094,7 @@ pub async fn seal_loaded(
         memory_pool,
         deletes,
         key_columns,
+        part_limits,
     } = segment;
     seal_segment(
         sink,
@@ -1102,6 +1111,7 @@ pub async fn seal_loaded(
             deletes,
             memory_pool,
             key_columns,
+            part_limits,
         },
     )
     .await

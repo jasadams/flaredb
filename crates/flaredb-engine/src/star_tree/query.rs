@@ -2676,7 +2676,7 @@ mod tests {
             &config,
             &path,
             path.parent().unwrap(),
-            &crate::star_tree::memory::BuildMemory::unbounded(),
+            &crate::index_memory::BuildMemory::unbounded(),
         )
         .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
@@ -2797,7 +2797,7 @@ mod tests {
             &config,
             &path,
             path.parent().unwrap(),
-            &crate::star_tree::memory::BuildMemory::unbounded(),
+            &crate::index_memory::BuildMemory::unbounded(),
         )
         .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
@@ -2968,7 +2968,7 @@ mod tests {
             &config,
             &path,
             path.parent().unwrap(),
-            &crate::star_tree::memory::BuildMemory::unbounded(),
+            &crate::index_memory::BuildMemory::unbounded(),
         )
         .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");

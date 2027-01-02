@@ -1,0 +1,10 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT COUNT(*) FROM t WHERE user = 'u2' AND latency < 50"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    StarTreeStatsExec
+      CooperativeExec
+        StarTreeStateExec: table=t, segments=1, indexed=1

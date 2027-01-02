@@ -1,5 +1,6 @@
-//! What a star-tree build holds in memory, counted in the shared memory pool.
+//! What an index build holds in memory, counted in the shared memory pool.
 //!
+//! Every index kind (star-tree, inverted, range) is built under one account.
 //! Nothing is set aside for a build: it is charged for each buffer while it has
 //! it, under one consumer name per running build.
 
@@ -11,7 +12,7 @@ use datafusion::execution::memory_pool::{
 };
 
 /// Consumer name of a running build's buffers.
-pub const BUILD_CONSUMER: &str = "star-tree-build";
+pub const BUILD_CONSUMER: &str = "index-build";
 
 /// One build's account with the shared pool.
 #[derive(Debug)]
@@ -51,7 +52,7 @@ impl BuildMemory {
     }
 
     /// An account for one buffer, empty. Dropping it gives the memory back.
-    pub(super) fn buffer(&self) -> Held {
+    pub(crate) fn buffer(&self) -> Held {
         Held {
             reservation: self.consumer.new_empty(),
             refusable: self.refusable,
@@ -61,7 +62,7 @@ impl BuildMemory {
 
 /// The bytes counted for one buffer.
 #[derive(Debug)]
-pub(super) struct Held {
+pub(crate) struct Held {
     reservation: MemoryReservation,
     refusable: bool,
 }
@@ -73,11 +74,11 @@ impl Held {
     /// # Errors
     ///
     /// The build may be refused and the pool cannot give `bytes`.
-    pub(super) fn set(&self, bytes: usize) -> Result<()> {
+    pub(crate) fn set(&self, bytes: usize) -> Result<()> {
         if self.refusable {
             self.reservation
                 .try_resize(bytes)
-                .context("not enough memory to build the star-tree index")?;
+                .context("not enough memory to build the index")?;
         } else {
             self.reservation.resize(bytes);
         }

@@ -442,8 +442,8 @@ async fn late_validity_publication_does_not_change_the_started_plan() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
+    use crate::common::write_inverted_index;
     use flaredb_engine::index_cache::InvertedIndexCache;
-    use flaredb_engine::inverted_index::build_and_write;
     use object_store::ObjectStoreExt as _;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
@@ -468,7 +468,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     let bytes = writer.into_inner().unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
     let filename = flaredb_engine::index_state::SidecarKind::Inverted.file_name(None, 1);
-    build_and_write(&directory, &[original], &["id".to_owned()], &filename).unwrap();
+    write_inverted_index(&directory, &[original], &["id".to_owned()], &filename);
     let indexes = flaredb_engine::index_state::SegmentIndexes {
         inverted: Some(flaredb_engine::index_state::IndexState::built_now(
             "legacy".to_owned(),
@@ -515,13 +515,12 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     // The replacement is built under its own generation, as every index is.
     let replacement = flaredb_engine::index_state::SidecarKind::Inverted
         .file_name(None, flaredb_engine::index_state::fresh_generation());
-    build_and_write(
+    write_inverted_index(
         &directory,
         &[batch(vec![2, 1], vec![200, 100])],
         &["id".to_owned()],
         &replacement,
-    )
-    .unwrap();
+    );
     ctx.register_table("events", segment.scan_provider())
         .unwrap();
     let rows = ctx

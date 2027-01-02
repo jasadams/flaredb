@@ -1,0 +1,10 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT country, SUM(clicks), COUNT(*) FROM t GROUP BY country"
+expression: text
+---
+ProjectionExec: expr=[country@0 as country, sum(t.clicks)@1 as sum(t.clicks), count(Int64(1))@2 as count(*)]
+  AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(t.clicks), count(Int64(1))]
+    RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
+      AggregateExec: mode=Partial, gby=[country@0 as country], aggr=[sum(t.clicks), count(Int64(1))]
+        DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, clicks], file_type=parquet

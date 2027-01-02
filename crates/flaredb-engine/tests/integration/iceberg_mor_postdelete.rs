@@ -10,7 +10,7 @@
 //!
 //! Phase 2b builds a star-tree over a foreign Iceberg snapshot by reading
 //! POST-DELETE rows from [`iceberg::scan::TableScan::to_arrow`] (the engine
-//! behind `read_postdelete_batches`). The load-bearing assumption is that the
+//! behind `postdelete_batches`). The load-bearing assumption is that the
 //! reader actually removes deleted rows — if it did not, the index would carry a
 //! deleted row and return a silently-wrong aggregate. The three layers of
 //! coverage:

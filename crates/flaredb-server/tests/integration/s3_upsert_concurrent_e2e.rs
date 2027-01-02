@@ -42,6 +42,7 @@ use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlann
 use flaredb_engine::star_tree::planner::StarTreePlanner;
 use flaredb_engine::upsert::manager::PartitionUpsertManager;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
+use futures::StreamExt as _;
 
 use crate::common;
 
@@ -195,9 +196,14 @@ async fn flush_segment_to_s3(
             let guard = mgr.lock().expect("upsert manager lock");
             guard.primary_key_columns().to_vec()
         };
-        let (_, batches) =
-            object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
+        let batches: Vec<_> =
+            object_storage::record_batch_stream(config, &parquet_location, |_| pk_cols.clone())
                 .await
+                .expect("stream S3 segment for PK rebuild")
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<anyhow::Result<_>>()
                 .expect("stream S3 segment for PK rebuild");
         let mut guard = mgr.lock().expect("upsert manager lock");
         guard

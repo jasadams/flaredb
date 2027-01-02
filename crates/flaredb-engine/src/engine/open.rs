@@ -375,7 +375,7 @@ impl Engine {
         state.stream_connector = stream_connector;
         state.ingestion_memory_pool = Some(Arc::clone(&memory_pool));
         tracing::info!(
-            "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; what the upsert primary-key store holds (limited by --upsert-key-memory) and the validity bitmaps are counted as they grow; segments kept alive by readers' snapshots after a seal, the inverted/range index builders' working memory and the plain-text copy built for the indexes are unaccounted; a star-tree build counts what it holds while it runs"
+            "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; what the upsert primary-key store holds (limited by --upsert-key-memory) and the validity bitmaps are counted as they grow; segments kept alive by readers' snapshots after a seal are unaccounted; an index build counts what it holds while it runs"
         );
         if column_cache_bytes > 0 {
             state.set_decoded_column_cache(Arc::clone(&column_cache));

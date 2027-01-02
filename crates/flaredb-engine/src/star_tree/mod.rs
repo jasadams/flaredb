@@ -2,7 +2,7 @@ pub mod builder;
 pub mod config;
 pub(crate) mod dictionary;
 pub mod format;
-pub mod memory;
+pub mod merge;
 pub mod optimizer;
 pub mod planner;
 pub mod query;

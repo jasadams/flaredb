@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -13,10 +13,10 @@ use datafusion::arrow::record_batch::RecordBatch;
 use super::config::{AggregationFunction, StarTreeConfig};
 use super::dictionary::{DimensionDictionary, STAR_VALUE, encode_dimension_ids};
 use super::format::{IndexParts, unpack_bits, write_index};
-use super::memory::{BuildMemory, Held};
+use super::merge::StarTreeParts;
 use super::records::{BUFFER_BYTES, Extent, RecordFile, RecordLayout};
 use super::state::{self, Accumulators, Metric};
-use crate::index_staging::IndexStaging;
+use crate::index_memory::{BuildMemory, Held};
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -29,7 +29,7 @@ const CHUNK_CACHE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Rows handed to the accumulators at a time, and groups they hold before
 /// their states are written.
-const BLOCK_ROWS: usize = 8192;
+pub(super) const BLOCK_ROWS: usize = 8192;
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -541,6 +541,157 @@ fn aggregate_sorted(
     held.set(0)
 }
 
+// ─── Base rows ──────────────────────────────────────────────────────────
+
+/// The base rows of a tree, one per combination of dimension values in
+/// dimension order, in a file of their own: what the tree is built from.
+#[derive(Debug)]
+pub(super) struct BaseFile {
+    pub records: RecordFile,
+    pub rows: Extent,
+    pub num_docs: i32,
+    pub dictionaries: Vec<DimensionDictionary>,
+}
+
+/// The aggregates a tree stores.
+#[derive(Debug)]
+pub(super) struct TreeShape {
+    pub metrics: Vec<Metric>,
+    pub state_schema: SchemaRef,
+}
+
+impl TreeShape {
+    pub(super) fn new(metrics: Vec<Metric>) -> Self {
+        let state_schema = state::state_schema(&metrics);
+        Self {
+            metrics,
+            state_schema,
+        }
+    }
+
+    pub(super) fn metric_specs(&self) -> Vec<(String, AggregationFunction, usize)> {
+        self.metrics
+            .iter()
+            .map(|metric| (metric.column.clone(), metric.function, metric.fields.len()))
+            .collect()
+    }
+}
+
+/// Phase 1: sort `batches` by dimension and write one row per unique
+/// combination to a new file at `path`.
+pub(super) fn aggregate_part(
+    batches: &[RecordBatch],
+    config: &StarTreeConfig,
+    path: &Path,
+    memory: &BuildMemory,
+) -> Result<(BaseFile, TreeShape)> {
+    let segment_held = memory.buffer();
+    let segment = SortedSegment::new(batches, config, |bytes| segment_held.set(bytes))?;
+    let shape = TreeShape::new(segment.metrics.clone());
+    let layout = RecordLayout::new(segment.dictionaries.len(), &shape.state_schema)?;
+    let mut accumulators = Accumulators::new(&segment.metrics)?;
+    let accumulators_held = memory.buffer();
+    let write_buffer = memory.buffer();
+    write_buffer.set(BUFFER_BYTES)?;
+    let mut records = RecordFile::create(path)?;
+    let mut rows = Extent::default();
+    let mut num_docs = 0;
+    let block = memory.buffer();
+    let mut record = Vec::new();
+    aggregate_sorted(
+        &segment.order,
+        |a, b| segment.key(a) == segment.key(b),
+        &mut accumulators,
+        &accumulators_held,
+        |accumulators, rows, groups, total| {
+            let arguments = segment.arguments(rows)?;
+            block.set(
+                arguments
+                    .iter()
+                    .flatten()
+                    .map(|array| array.get_array_memory_size())
+                    .sum(),
+            )?;
+            accumulators.update(&arguments, groups, total)
+        },
+        |states, firsts| {
+            layout.encode(
+                &states,
+                |group| segment.key(firsts[group]),
+                &mut record,
+                |row| {
+                    rows.end = append(&mut records, &mut num_docs, row)?.1.end;
+                    Ok(())
+                },
+            )
+        },
+    )?;
+    let base = BaseFile {
+        records,
+        rows,
+        num_docs,
+        dictionaries: segment.dictionaries,
+    };
+    Ok((base, shape))
+}
+
+/// Phases 2 and 3 over the base rows of `base`, then the index file at
+/// `output`. `scratch` is where the file is assembled.
+pub(super) fn build_from_base(
+    base: BaseFile,
+    shape: &TreeShape,
+    config: &StarTreeConfig,
+    output: &Path,
+    scratch: &Path,
+    memory: &BuildMemory,
+) -> Result<()> {
+    let dictionaries_held = memory.buffer();
+    dictionaries_held.set(
+        base.dictionaries
+            .iter()
+            .map(DimensionDictionary::estimated_byte_size)
+            .sum(),
+    )?;
+    let records_held = memory.buffer();
+    // The write buffer, and the window rows are streamed back through.
+    records_held.set(3 * BUFFER_BYTES)?;
+    let mut builder = StarTreeBuilder {
+        records: base.records,
+        layout: RecordLayout::new(base.dictionaries.len(), &shape.state_schema)?,
+        accumulators: Accumulators::new(&shape.metrics)?,
+        max_leaf_records: config.max_leaf_records,
+        nodes: Vec::new(),
+        node_rows: Vec::new(),
+        agg_rows: Vec::new(),
+        num_docs: base.num_docs,
+        nodes_held: memory.buffer(),
+        accumulators_held: memory.buffer(),
+        memory,
+    };
+
+    let root_end = builder.num_docs;
+    builder.push_node(-1, -1, (0, root_end), base.rows)?;
+    builder.build_tree(0, 0)?;
+
+    // Phase 3: create aggregated docs, bottom-up.
+    builder.create_aggregated_docs(0)?;
+
+    write_index(
+        output,
+        scratch,
+        &IndexParts {
+            dictionaries: &base.dictionaries,
+            metric_specs: &shape.metric_specs(),
+            state_schema: &shape.state_schema,
+            nodes: &builder.nodes,
+            num_docs: builder.num_docs,
+            layout: &builder.layout,
+        },
+        &mut builder.records,
+        memory,
+    )
+}
+
 // ─── Builder ─────────────────────────────────────────────────────────────
 
 /// Builds a star-tree index from raw `RecordBatch`es and a [`StarTreeConfig`],
@@ -581,11 +732,11 @@ impl<'a> StarTreeBuilder<'a> {
     /// Build an index and read it back, in a private temporary directory.
     ///
     /// For tests and tools: it builds in the system temporary directory and
-    /// counts no memory. The server uses [`Self::build_file`] or [`Self::build_to`].
+    /// counts no memory. The server builds with [`StarTreeParts`].
     ///
     /// # Errors
     ///
-    /// As [`Self::build_to`].
+    /// The input cannot be indexed with `config`, or a file operation fails.
     pub fn build(batches: &[RecordBatch], config: &StarTreeConfig) -> Result<StarTreeIndex> {
         let directory = tempfile::tempdir().context("create a directory to build in")?;
         let path = directory.path().join("star-tree.idx");
@@ -600,56 +751,8 @@ impl<'a> StarTreeBuilder<'a> {
         StarTreeIndex::read_from(&path)
     }
 
-    /// [`Self::build_to`] published at `path` in one step: the index is built
-    /// beside it, synced and renamed into place. Returns the file's size. A
-    /// failure leaves no file behind.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::build_to`], and if the file cannot be synced or renamed.
-    pub fn build_file(
-        batches: &[RecordBatch],
-        config: &StarTreeConfig,
-        path: &Path,
-        scratch: &Path,
-        memory: &'a BuildMemory,
-    ) -> Result<u64> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".tmp");
-        let temporary = PathBuf::from(name);
-        let published =
-            Self::build_to(batches, config, &temporary, scratch, memory).and_then(|()| {
-                let file =
-                    std::fs::File::open(&temporary).context("open the built star-tree index")?;
-                file.sync_all()
-                    .context("failed to fsync star-tree index temp file")?;
-                let size = file
-                    .metadata()
-                    .context("size of the star-tree index")?
-                    .len();
-                std::fs::rename(&temporary, path).with_context(|| {
-                    format!(
-                        "failed to rename star-tree index: {} -> {}",
-                        temporary.display(),
-                        path.display()
-                    )
-                })?;
-                Ok(size)
-            });
-        if published.is_err()
-            && let Err(error) = std::fs::remove_file(&temporary)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %temporary.display(),
-                %error,
-                "could not remove a failed star-tree build's file; startup removes it"
-            );
-        }
-        published
-    }
-
-    /// Build the index of `batches` into the file `output`.
+    /// Build the index of `batches` into the file `output`, as one part
+    /// ([`StarTreeParts`]).
     ///
     /// Temporary files go in a private directory under `scratch`, removed when
     /// this returns. What the build holds in memory is counted in `memory`.
@@ -658,7 +761,7 @@ impl<'a> StarTreeBuilder<'a> {
     ///
     /// The input cannot be indexed with `config`, a file operation fails, or
     /// `memory` refuses.
-    pub fn build_to(
+    pub(crate) fn build_to(
         batches: &[RecordBatch],
         config: &StarTreeConfig,
         output: &Path,
@@ -668,107 +771,9 @@ impl<'a> StarTreeBuilder<'a> {
         if batches.is_empty() {
             bail!("batches must not be empty");
         }
-        let staging = IndexStaging::new_in(scratch)?;
-
-        // Phase 1: sort and aggregate the raw records into the file.
-        let segment_held = memory.buffer();
-        let segment = SortedSegment::new(batches, config, |bytes| segment_held.set(bytes))?;
-        let state_schema = state::state_schema(&segment.metrics);
-        let metric_specs: Vec<(String, AggregationFunction, usize)> = segment
-            .metrics
-            .iter()
-            .map(|metric| (metric.column.clone(), metric.function, metric.fields.len()))
-            .collect();
-
-        let records_held = memory.buffer();
-        // The write buffer, and the window rows are streamed back through.
-        records_held.set(3 * BUFFER_BYTES)?;
-        let mut builder = StarTreeBuilder {
-            records: RecordFile::create(&staging.path().join("records"))?,
-            layout: RecordLayout::new(segment.dictionaries.len(), &state_schema)?,
-            accumulators: Accumulators::new(&segment.metrics)?,
-            max_leaf_records: config.max_leaf_records,
-            nodes: Vec::new(),
-            node_rows: Vec::new(),
-            agg_rows: Vec::new(),
-            num_docs: 0,
-            nodes_held: memory.buffer(),
-            accumulators_held: memory.buffer(),
-            memory,
-        };
-
-        let root_rows = builder.aggregate_input(&segment)?;
-        let dictionaries = segment.dictionaries;
-        // Only the dictionaries are needed from here.
-        segment_held.set(
-            dictionaries
-                .iter()
-                .map(DimensionDictionary::estimated_byte_size)
-                .sum(),
-        )?;
-
-        // Phase 2: build the tree.
-        let root_end = builder.num_docs;
-        builder.push_node(-1, -1, (0, root_end), root_rows)?;
-        builder.build_tree(0, 0)?;
-
-        // Phase 3: create aggregated docs, bottom-up.
-        builder.create_aggregated_docs(0)?;
-
-        write_index(
-            output,
-            staging.path(),
-            &IndexParts {
-                dictionaries: &dictionaries,
-                metric_specs: &metric_specs,
-                state_schema: &state_schema,
-                nodes: &builder.nodes,
-                num_docs: builder.num_docs,
-                layout: &builder.layout,
-            },
-            &mut builder.records,
-            memory,
-        )
-    }
-
-    /// Append one row per unique dimension combination of the input, in order.
-    /// Returns where they are.
-    fn aggregate_input(&mut self, segment: &SortedSegment<'_>) -> Result<Extent> {
-        let mut extent = Extent::default();
-        let block = self.memory.buffer();
-        let layout = &self.layout;
-        let records = &mut self.records;
-        let num_docs = &mut self.num_docs;
-        let mut record = Vec::new();
-        aggregate_sorted(
-            &segment.order,
-            |a, b| segment.key(a) == segment.key(b),
-            &mut self.accumulators,
-            &self.accumulators_held,
-            |accumulators, rows, groups, total| {
-                let arguments = segment.arguments(rows)?;
-                block.set(
-                    arguments
-                        .iter()
-                        .flatten()
-                        .map(|array| array.get_array_memory_size())
-                        .sum(),
-                )?;
-                accumulators.update(&arguments, groups, total)
-            },
-            |states, firsts| {
-                layout.encode(
-                    &states,
-                    |group| segment.key(firsts[group]),
-                    &mut record,
-                    |row| {
-                        extent.end = append(records, num_docs, row)?.1.end;
-                        Ok(())
-                    },
-                )
-            },
-        )?;
-        Ok(extent)
+        let mut parts = StarTreeParts::new(config, scratch, memory)?;
+        parts.add(batches)?;
+        parts.finish(output)
     }
 
     fn push_node(
@@ -1049,13 +1054,29 @@ fn merge_one_group(
     states: &[u8],
     ends: &[usize],
 ) -> Result<()> {
+    merge_states(layout, accumulators, states, ends, &vec![0; ends.len()], 1)?;
+    Ok(())
+}
+
+/// Merge the states in `states`, ending at each of `ends`, into the groups
+/// `groups` names, of `total`. Returns the states as the columns that were
+/// merged, for the caller to count.
+pub(super) fn merge_states(
+    layout: &RecordLayout,
+    accumulators: &mut Accumulators,
+    states: &[u8],
+    ends: &[usize],
+    groups: &[usize],
+    total: usize,
+) -> Result<Vec<ArrayRef>> {
     let mut start = 0;
     let arrays = layout.decode(ends.iter().map(|&end| {
         let state = &states[start..end];
         start = end;
         state
     }))?;
-    accumulators.merge(&arrays, &vec![0; ends.len()], 1)
+    accumulators.merge(&arrays, groups, total)?;
+    Ok(arrays)
 }
 
 fn read_dimensions(row: &[u8], ids: &mut [i32]) {
@@ -1069,7 +1090,11 @@ fn node_id(index: usize) -> Result<i32> {
 }
 
 /// Append one row as the next document. Returns its ID and where it is.
-fn append(records: &mut RecordFile, num_docs: &mut i32, row: &[u8]) -> Result<(i32, Extent)> {
+pub(super) fn append(
+    records: &mut RecordFile,
+    num_docs: &mut i32,
+    row: &[u8],
+) -> Result<(i32, Extent)> {
     let doc = *num_docs;
     *num_docs = num_docs
         .checked_add(1)
@@ -1929,14 +1954,14 @@ mod tests {
         // A directory in the way makes the last step, the rename, fail.
         std::fs::create_dir(&output).expect("create");
 
-        let error = StarTreeBuilder::build_file(
-            &[wide_batch(100)],
-            &simple_config(),
-            &output,
-            &directory.path().join("scratch"),
-            &BuildMemory::unbounded(),
-        )
-        .expect_err("cannot rename over a directory");
+        let scratch = directory.path().join("scratch");
+        let memory = BuildMemory::unbounded();
+        let config = simple_config();
+        let mut parts = StarTreeParts::new(&config, &scratch, &memory).expect("start");
+        parts.add(&[wide_batch(100)]).expect("index the rows");
+        let error = parts
+            .publish(&output)
+            .expect_err("cannot rename over a directory");
 
         assert!(format!("{error:#}").contains("rename"), "{error:#}");
         assert!(!directory.path().join("st.idx.tmp").exists());

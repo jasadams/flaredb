@@ -219,9 +219,28 @@ Where they are built:
   an index is added or its config changes on an existing table (`.index <table> set ...`,
   `.inverted <table> set ...`). No command sets range columns on an existing table.
 - At startup `src/engine/recovery.rs` rebuilds missing or stale indexes.
+- For an attached Iceberg table, by `CREATE STARTREE INDEX` (`src/iceberg_startree/build.rs`).
 
-A rebuild reads the segment's data file, casts it to the table's schema (Iceberg stores some
-types wider) and runs the same builders as the seal.
+All of them build the same way (`src/index_build.rs`, `src/index_parts.rs`), and never hold a
+whole file:
+
+- **Only the indexed columns are read**: from the save's batches, by projection from the data
+  file (on disk or in object storage) or by column selection in an Iceberg scan. A derived column
+  an older file lacks is computed from its source column, and each column is given the table's
+  type (Iceberg stores some types wider).
+- **A part at a time.** The rows are cut, in the data file's order, into parts no larger than one
+  of the table's saves (`max_rows_per_segment` and `max_segment_bytes`) and no larger than the
+  default save limits (500,000 rows, 128 MiB): a table with large save limits would otherwise need
+  memory in proportion to its files. There is no separate setting. Each part is indexed into a
+  temporary file and dropped before the next is read.
+- **The parts are merged without reading rows.** Star-trees (`src/star_tree/merge.rs`) merge
+  their base rows and dictionaries and build the tree over the result; inverted files
+  (`merge_inverted_indexes`) merge value by value, shifting each part's row numbers by the rows
+  before it. A file of one part is used as it is. A merged index gives what a build from all the
+  rows gives.
+- **The range index is built one column at a time**, without the other columns: one read for the
+  column's bounds and one to add its rows. Its builder holds the whole column's bit slices, so it
+  grows with the file's rows, at about 12 bytes a row.
 
 **An index that cannot be built never holds back data.** Once the Iceberg commit succeeds the
 segment is published, with whichever indexes were built (each kind is built on its own; a
@@ -255,34 +274,34 @@ form, used by the index and by `DISTINCTCOUNTHLL`'s partial state: the non-zero 
 The builder (`src/star_tree/builder.rs`) follows Apache Pinot's `OffHeapSingleTreeBuilder`: the
 tree's rows live in an append-only temporary file, not in memory.
 
-1. The segment's rows are dictionary-encoded and a row order by dimension is sorted; one row per
-   dimension combination is merged and appended to the file.
+1. A part's rows are dictionary-encoded and a row order by dimension is sorted; one row per
+   dimension combination is merged and appended to the file. With several parts, their files are
+   then merged into one in dimension order, under the union of their dictionaries.
 2. A node's rows are one contiguous range of the file. The node reads its own range, and the range
    only, splits it by the next dimension and, for the star child, sorts the range's row numbers by
    the remaining dimensions and appends the merged rows.
 3. Each node gets an aggregated row, bottom-up, and the index file is written by reading the
    temporary file once, one column chunk at a time.
 
-So a build holds, above the segment's own rows: the dictionaries, one `i32` per row and dimension
-plus a row order (during step 1), the range being split (never more than the first step's output),
-the tree's nodes, and fixed-size buffers. The temporary files are in `{data_dir}/.index-builds/`,
-removed when the build ends, successfully or not; startup removes what a killed server left.
+So a build holds, above the part's own rows: the dictionaries, one `i32` per row and dimension
+plus a row order (during step 1), the range being split (never more than the merged first step's
+output), the tree's nodes, and fixed-size buffers. The temporary files are in
+`{data_dir}/.index-builds/`, removed when the build ends, successfully or not; startup removes
+what a killed server left.
 
-All of it is counted in the shared memory pool under the consumer `star-tree-build`
-(`src/star_tree/memory.rs`), charged as buffers are allocated and released when they are dropped;
-nothing is set aside. A seal, a `.load` and the background rebuild are never refused (the segment
-is already committed to Iceberg): a full pool is over-committed and queries spill or fail until it
-fits. That over-commit is at most the number of builds running at once times
-the peak of one. A streaming table saves one segment at a time (its seal lock), and tables save
-side by side, so the server can run one seal build for each ingesting table, plus one background
-rebuild and one `.load` (only the REPL issues it, and it runs one command at a time). A program
-that writes its own rows adds one for each table it is saving at once. The pool's peak for one build is 21 MB for a 262,145-row segment
-with 4.8 million tree rows, equal to the live heap it adds; process memory rose by about 50 MB,
-the difference being freed pages the allocator keeps. A 1,000,000-row `.load` adds about 140 MB of
-process memory. Not counted
-are the rows themselves where a build has to read them first: a background rebuild loads the
-segment, and a foreign `CREATE STARTREE INDEX` loads the whole table before its build starts.
-The dictionaries are charged once built; the rest before it is allocated where its size is known, otherwise as it grows. A foreign build the pool
+Every index build counts what it holds in the shared memory pool under the consumer `index-build`
+(`src/index_memory.rs`): the columns read for a part, and the builders' working memory, charged
+as buffers are allocated and released when they are dropped; nothing is set aside. A seal's own
+rows are already charged by ingestion, so only what the index build adds to them is charged. A
+seal, a `.load` and the background rebuild are never refused (the segment is already committed to
+Iceberg): a full pool is over-committed and queries spill or fail until it fits. That over-commit
+is at most the number of builds running at once times the peak of one. A streaming table saves
+one segment at a time (its seal lock), and tables save side by side, so the server can run one
+seal build for each ingesting table, plus one background rebuild and one `.load` (only the REPL
+issues it, and it runs one command at a time). A program that writes its own rows adds one for
+each table it is saving at once. The dictionaries are charged once built; the rest before it is
+allocated where its size is known, otherwise as it grows. Not counted are the Parquet reader's
+decode buffers and what the file or object reader holds of a row group. A foreign build the pool
 cannot cover is refused, but the statement has already returned: it builds in the background, so
 the refusal is an error in the server log, queries keep scanning, and running the statement again
 retries.
@@ -477,7 +496,8 @@ files are removed. The segment is then published without the star-tree and retri
   closed, so reading ahead splits no file that fits. A row group whose compressed size is over the
   share is refused before anything is saved, as is a batch that does not fit (beside its row group)
   when it is the first one. Not charged: a batch waiting for room, the page and dictionaries being
-  decoded, the footer, what the encoder holds beyond one copy, and index builds.
+  decoded, the footer and what the encoder holds beyond one copy. Index builds count their own
+  memory (section 6).
 
 ## 8. Sealed storage: the in-memory catalog and Iceberg
 
@@ -685,9 +705,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   The Kafka client's own buffers are not counted here; they are covered by the headroom
   `--memory-limit` leaves.
   The upsert key store is charged separately, as it is used (below). Segments kept alive by readers'
-  snapshots after a seal, the inverted and range index
-  builders' working memory and the plain-text copy built for the indexes are not part of this
-  reservation. A star-tree build counts its own memory in the pool as it runs (section 6).
+  snapshots after a seal are not part of this reservation.
+  Index builds count their own memory in the pool as they run (section 6).
 - **Upsert key store** (`--upsert-key-memory`): one limit shared by all upsert tables, charged to
   the pool as it is used. Nothing is reserved at startup or per table. The default is 10% of
   `--memory-limit`, at least 64 MiB and never more than 60% of `--memory-limit`; an explicit value
