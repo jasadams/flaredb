@@ -2385,7 +2385,7 @@ async fn a_resumed_partition_shows_its_committed_offsets_before_any_new_record()
 
 impl Source {
     /// What `.load` into this table updates, as the REPL gives it.
-    fn load_registries(&self, table: &str) -> LoadRegistries {
+    fn load_registries(&self, warehouse: &Warehouse, table: &str) -> LoadRegistries {
         let registries = LoadRegistries {
             bitmaps: Arc::clone(&self.bitmaps),
             writer: Some(self.writer.clone()),
@@ -2395,7 +2395,13 @@ impl Source {
             .pk_index
             .restore(table, self.manager.clone())
             .unwrap();
-        register_live_table(&registries.providers, table, Arc::clone(&self.provider)).unwrap();
+        register_live_table(
+            &registries.providers,
+            &warehouse.catalog,
+            table,
+            Arc::clone(&self.provider),
+        )
+        .unwrap();
         registries
     }
 }
@@ -2514,7 +2520,7 @@ async fn a_load_over_unsaved_rows_saves_the_stream_position_of_every_partition()
     )
     .await;
 
-    let registries = source.load_registries("positions");
+    let registries = source.load_registries(&warehouse, "positions");
     load_cities(&warehouse, &registries, "positions", &[("a", 9), ("b", 9)])
         .await
         .unwrap();
@@ -2538,7 +2544,7 @@ async fn a_record_between_a_load_and_its_save_wins_and_is_saved() {
     let source = unsaved_cities(&broker, &runtime, &warehouse, "between", &[(0, "a")], &[0]).await;
 
     // The load without its save, so the record surely arrives in between.
-    let mut registries = source.load_registries("between");
+    let mut registries = source.load_registries(&warehouse, "between");
     let writer = registries.writer.take().unwrap();
     load_cities(&warehouse, &registries, "between", &[("a", 9)])
         .await
@@ -2565,7 +2571,7 @@ async fn a_load_whose_stream_cannot_be_saved_says_so() {
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let source = unsaved_cities(&broker, &runtime, &warehouse, "unsaved", &[(0, "a")], &[0]).await;
-    let registries = source.load_registries("unsaved");
+    let registries = source.load_registries(&warehouse, "unsaved");
     // The partition gives up, leaving its row unsaved.
     source
         .writer
@@ -2598,7 +2604,7 @@ async fn a_load_saves_the_stream_only_when_it_replaced_unsaved_rows() {
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let source = unsaved_cities(&broker, &runtime, &warehouse, "only", &[(0, "a")], &[0]).await;
-    let mut registries = source.load_registries("only");
+    let mut registries = source.load_registries(&warehouse, "only");
 
     load_cities(&warehouse, &registries, "only", &[("z", 9)])
         .await
@@ -2626,7 +2632,7 @@ async fn a_load_saves_a_partition_that_started_after_the_load_began() {
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let source = unsaved_cities(&broker, &runtime, &warehouse, "late", &[(0, "a")], &[0]).await;
-    let registries = source.load_registries("late");
+    let registries = source.load_registries(&warehouse, "late");
 
     // The load waits for this lock, so the partition opens while it runs.
     let seal = source.provider.seal_lock().lock_owned().await;
@@ -2690,7 +2696,7 @@ async fn a_load_whose_key_write_fails_still_saves_the_stream() {
         &[0],
     )
     .await;
-    let registries = source.load_registries("unwritten");
+    let registries = source.load_registries(&warehouse, "unwritten");
     fail_key_writes(&source).await;
 
     let error = load_cities(&warehouse, &registries, "unwritten", &[("a", 9)])
@@ -2718,7 +2724,7 @@ async fn a_load_that_fails_in_a_later_piece_still_saves_the_stream() {
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let source = unsaved_cities(&broker, &runtime, &warehouse, "partial", &[(0, "a")], &[0]).await;
-    let mut registries = source.load_registries("partial");
+    let mut registries = source.load_registries(&warehouse, "partial");
     // A share of about 1 MiB, so the file is several pieces.
     registries.memory_pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
     let mut text = String::from("city,country,population\na,US,9\n");
@@ -2756,7 +2762,7 @@ async fn a_position_commit_that_fails_once_is_retried() {
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let source = unsaved_cities(&broker, &runtime, &warehouse, "retried", &[(0, "a")], &[0]).await;
-    let mut registries = source.load_registries("retried");
+    let mut registries = source.load_registries(&warehouse, "retried");
     // The load without its save, so the save below commits the position alone.
     registries.writer = None;
     load_cities(&warehouse, &registries, "retried", &[("a", 9)])
