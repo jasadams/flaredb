@@ -630,7 +630,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
 
 - **Index caches** (`src/index_cache.rs`): byte-bounded LRUs for star-tree, inverted, bloom
   and range indexes (`--index-cache-size`, `--inverted-index-cache-size`,
-  `--bloom-filter-cache-size`). The inverted entry of a segment is its block lists, not its
+  `--bloom-filter-cache-size`). Each keeps its entries in order of last use, so that a hit,
+  an insert, a removal or an eviction costs the same kind of work however many are cached: all
+  queries share one lock per cache, and a query looks up one index per file. The inverted entry of a segment is its block lists, not its
   bitmaps or values; repeated reads of those come from the operating system's file cache. The bloom cache also holds the filters read from data files in
   object storage, one entry per file and column.
 - **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
@@ -779,6 +781,10 @@ The read replica was removed in Phase 2 (FLA-225) and is to be restored after Ph
   catalog with MinIO (`iceberg_attach_e2e`, `iceberg_startree_e2e`), real MinIO
   (`s3_upsert_concurrent_e2e`), two Kafka tests that move a lot of data (`crates/flaredb-kafka/tests/integration/kafka_ingest_e2e.rs`), and one case blocked upstream
   (`startree_refuses_deletion_vector_table`).
+- `tests/integration/scale_check.rs` times each kind of query per file at 100 and 1,000 files,
+  one at a time and 16 at once, and fails when a file costs more than twice as much at 1,000.
+  It is `#[ignore]`d because timings depend on the machine; run it in a release build (its
+  module docs give the command).
 - `tests/integration/query_path_e2e.rs` (index use), `tests/integration/plan_baseline.rs` and `tests/integration/snapshots/`
   (plan snapshots, `cargo insta test --unreferenced=reject`).
 - Benchmarks use ClickBench: `benchmarks/clickbench_benchmark.sh`, table and star-tree

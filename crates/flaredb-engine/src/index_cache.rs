@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufReader;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
@@ -104,15 +104,12 @@ struct LruCacheInner<T> {
     /// Cached indexes keyed by the absolute path of the index file.
     entries: HashMap<PathBuf, LruEntry<T>>,
 
-    /// LRU ordering: the back of the deque is the most-recently-used entry.
-    /// On access, the entry is moved to the back. On eviction, entries are
-    /// removed from the front via `pop_front()` (O(1) with `VecDeque`).
-    ///
-    /// Note: `touch_access_order` still does a linear scan to find and
-    /// remove the existing position before pushing to the back. A
-    /// `LinkedHashMap` would make this O(1), but at typical cache sizes
-    /// (tens of segments) the linear scan is acceptable.
-    access_order: VecDeque<PathBuf>,
+    /// LRU ordering: every entry's path under the number of its latest use, so
+    /// the first is the least recently used. No operation walks the entries.
+    access_order: BTreeMap<u64, PathBuf>,
+
+    /// The number the next use takes. Never reused.
+    next_use: u64,
 
     /// Sum of `byte_size` across all cached entries.
     current_bytes: usize,
@@ -127,6 +124,8 @@ struct LruEntry<T> {
     /// The local file the value was decoded from. `None` for a value read from
     /// an immutable object, whose key names its one version.
     generation: Option<IndexFileGeneration>,
+    /// This entry's place in `access_order`.
+    last_use: u64,
 }
 
 /// Identity of the immutable file backing a decoded index. Path reuse after
@@ -170,7 +169,8 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         Self {
             inner: Mutex::new(LruCacheInner {
                 entries: HashMap::new(),
-                access_order: VecDeque::new(),
+                access_order: BTreeMap::new(),
+                next_use: 0,
                 current_bytes: 0,
                 max_bytes,
             }),
@@ -212,7 +212,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                     "{cache_name} index generation changed during cache lookup: {}",
                     idx_path.display()
                 );
-                remove_cached_entry(&mut inner, idx_path);
+                inner.remove(idx_path);
             }
         } // Lock dropped here.
 
@@ -242,11 +242,9 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         admit(
             &mut *self.lock()?,
             idx_path,
-            LruEntry {
-                value: Arc::clone(&value),
-                byte_size,
-                generation: Some(generation),
-            },
+            Arc::clone(&value),
+            byte_size,
+            Some(generation),
         );
         Ok(value)
     }
@@ -280,14 +278,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         let t_lock = std::time::Instant::now();
         let mut inner = self.lock()?;
         let lock_wait_us = t_lock.elapsed().as_micros();
-        let value = inner
-            .entries
-            .get(key)
-            .filter(|entry| entry.generation.as_ref() == Some(generation))
-            .map(|entry| Arc::clone(&entry.value));
-        if value.is_some() {
-            touch_access_order(&mut inner.access_order, key);
-        }
+        let value = inner.use_entry(key, |entry| entry.generation.as_ref() == Some(generation));
         drop(inner);
         if value.is_some() {
             tracing::debug!(
@@ -335,22 +326,18 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             idx_path.display()
         );
         // Another thread may have loaded this exact generation while we read.
-        if let Some(entry) = inner.entries.get(idx_path)
-            && entry.generation.as_ref() == Some(&generation)
-        {
-            let existing = Arc::clone(&entry.value);
-            touch_access_order(&mut inner.access_order, idx_path);
+        if let Some(existing) = inner.use_entry(idx_path, |entry| {
+            entry.generation.as_ref() == Some(&generation)
+        }) {
             drop(inner);
             return Ok(existing);
         }
         admit(
             &mut inner,
             idx_path,
-            LruEntry {
-                value: Arc::clone(&arc),
-                byte_size,
-                generation: Some(generation),
-            },
+            Arc::clone(&arc),
+            byte_size,
+            Some(generation),
         );
         drop(inner);
 
@@ -359,11 +346,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
 
     /// The value resident under `key`, which names one immutable object.
     pub(crate) fn get_immutable(&self, key: &Path) -> Option<Arc<T>> {
-        let mut inner = self.inner.lock().ok()?;
-        let value = Arc::clone(&inner.entries.get(key)?.value);
-        touch_access_order(&mut inner.access_order, key);
-        drop(inner);
-        Some(value)
+        self.inner.lock().ok()?.use_entry(key, |_| true)
     }
 
     /// Keep a value just read from the immutable object `key` names.
@@ -372,11 +355,9 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             admit(
                 &mut inner,
                 key,
-                LruEntry {
-                    value: Arc::clone(value),
-                    byte_size: value.estimated_byte_size(),
-                    generation: None,
-                },
+                Arc::clone(value),
+                value.estimated_byte_size(),
+                None,
             );
         }
     }
@@ -387,7 +368,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     /// to ensure queries pick up the new version.
     pub fn invalidate(&self, idx_path: &Path) {
         if let Ok(mut inner) = self.inner.lock() {
-            remove_cached_entry(&mut inner, idx_path);
+            inner.remove(idx_path);
         }
     }
 
@@ -413,15 +394,49 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     }
 }
 
+impl<T> LruCacheInner<T> {
+    /// The value under `key` if `wanted` accepts its entry, which becomes the
+    /// most recently used.
+    fn use_entry(
+        &mut self,
+        key: &Path,
+        wanted: impl FnOnce(&LruEntry<T>) -> bool,
+    ) -> Option<Arc<T>> {
+        let entry = self.entries.get_mut(key).filter(|entry| wanted(entry))?;
+        // The path moves to its new place: nothing is copied on a hit.
+        let path = self
+            .access_order
+            .remove(&entry.last_use)
+            .expect("every cached entry has its place in the access order");
+        entry.last_use = self.next_use;
+        self.access_order.insert(self.next_use, path);
+        self.next_use += 1;
+        Some(Arc::clone(&entry.value))
+    }
+
+    /// Retire one generation while preserving resident-byte and LRU accounting.
+    fn remove(&mut self, path: &Path) {
+        if let Some(entry) = self.entries.remove(path) {
+            self.current_bytes -= entry.byte_size;
+            self.access_order.remove(&entry.last_use);
+        }
+    }
+}
+
 /// Replace the entry under `key`, evicting least recently used entries until the
 /// new one fits. A value larger than the whole budget is not kept.
-fn admit<T: CacheableIndex>(inner: &mut LruCacheInner<T>, key: &Path, entry: LruEntry<T>) {
-    remove_cached_entry(inner, key);
-    while inner.current_bytes + entry.byte_size > inner.max_bytes && !inner.access_order.is_empty()
+fn admit<T: CacheableIndex>(
+    inner: &mut LruCacheInner<T>,
+    key: &Path,
+    value: Arc<T>,
+    byte_size: usize,
+    generation: Option<IndexFileGeneration>,
+) {
+    inner.remove(key);
+    while inner.current_bytes + byte_size > inner.max_bytes
+        && let Some((_, evict_key)) = inner.access_order.pop_first()
     {
-        if let Some(evict_key) = inner.access_order.pop_front()
-            && let Some(evicted) = inner.entries.remove(&evict_key)
-        {
+        if let Some(evicted) = inner.entries.remove(&evict_key) {
             inner.current_bytes -= evicted.byte_size;
             tracing::debug!(
                 path = %evict_key.display(),
@@ -431,33 +446,21 @@ fn admit<T: CacheableIndex>(inner: &mut LruCacheInner<T>, key: &Path, entry: Lru
             );
         }
     }
-    if inner.current_bytes + entry.byte_size <= inner.max_bytes {
-        inner.current_bytes += entry.byte_size;
-        inner.access_order.push_back(key.to_path_buf());
-        inner.entries.insert(key.to_path_buf(), entry);
+    if inner.current_bytes + byte_size <= inner.max_bytes {
+        let last_use = inner.next_use;
+        inner.next_use += 1;
+        inner.current_bytes += byte_size;
+        inner.access_order.insert(last_use, key.to_path_buf());
+        inner.entries.insert(
+            key.to_path_buf(),
+            LruEntry {
+                value,
+                byte_size,
+                generation,
+                last_use,
+            },
+        );
     }
-}
-
-/// Retire one generation while preserving resident-byte and LRU accounting.
-fn remove_cached_entry<T>(inner: &mut LruCacheInner<T>, path: &Path) {
-    if let Some(entry) = inner.entries.remove(path) {
-        inner.current_bytes -= entry.byte_size;
-        if let Some(position) = inner.access_order.iter().position(|key| key == path) {
-            inner.access_order.remove(position);
-        }
-    }
-}
-
-/// Move `key` to the back of the access order deque (most recently used).
-///
-/// The linear scan via `position()` is O(n) but acceptable at typical cache
-/// sizes (tens of segments). A `LinkedHashMap` would make this O(1) if
-/// cache sizes grow significantly.
-fn touch_access_order(order: &mut VecDeque<PathBuf>, key: &Path) {
-    if let Some(pos) = order.iter().position(|p| p == key) {
-        order.remove(pos);
-    }
-    order.push_back(key.to_path_buf());
 }
 
 impl<T: CacheableIndex> std::fmt::Debug for IndexLruCache<T> {
@@ -619,6 +622,68 @@ mod tests {
         );
         std::fs::remove_file(retired).expect("unlink original file");
         (original, current)
+    }
+
+    /// An index of a chosen size, for tests of the cache's own bookkeeping.
+    struct Blob(usize);
+
+    impl CacheableIndex for Blob {
+        fn load_from_path(_: &Path) -> Result<Self> {
+            anyhow::bail!("a blob is only inserted")
+        }
+
+        fn estimated_byte_size(&self) -> usize {
+            self.0
+        }
+
+        fn cache_name() -> &'static str {
+            "blob"
+        }
+    }
+
+    /// The cached keys, least recently used first, without using any of them.
+    fn eviction_order(cache: &IndexLruCache<Blob>) -> Vec<String> {
+        let inner = cache.inner.lock().expect("cache lock");
+        assert_eq!(inner.access_order.len(), inner.entries.len());
+        inner
+            .access_order
+            .values()
+            .map(|path| path.display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn eviction_order_follows_hits_inserts_replacements_and_removals() {
+        let cache = IndexLruCache::<Blob>::new(3);
+        let insert =
+            |key: &str, size| cache.insert_immutable(Path::new(key), &Arc::new(Blob(size)));
+        let hit = |key: &str| assert!(cache.get_immutable(Path::new(key)).is_some());
+
+        insert("a", 1);
+        insert("b", 1);
+        insert("c", 1);
+        assert_eq!(eviction_order(&cache), ["a", "b", "c"]);
+        hit("a");
+        assert_eq!(eviction_order(&cache), ["b", "c", "a"]);
+        insert("d", 1);
+        assert_eq!(eviction_order(&cache), ["c", "a", "d"]);
+        // Replacing makes an entry the most recent and counts its new size.
+        insert("c", 1);
+        assert_eq!(eviction_order(&cache), ["a", "d", "c"]);
+        insert("d", 2);
+        assert_eq!(eviction_order(&cache), ["c", "d"]);
+        assert_eq!(cache.current_bytes(), 3);
+        cache.invalidate(Path::new("c"));
+        assert_eq!(eviction_order(&cache), ["d"]);
+        assert_eq!(cache.current_bytes(), 2);
+        insert("e", 1);
+        assert_eq!(eviction_order(&cache), ["d", "e"]);
+        insert("f", 1);
+        assert_eq!(eviction_order(&cache), ["e", "f"]);
+        // Larger than the whole budget: not kept, after making all the room.
+        insert("g", 4);
+        assert!(eviction_order(&cache).is_empty());
+        assert_eq!(cache.current_bytes(), 0);
     }
 
     #[cfg(unix)]

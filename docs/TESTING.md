@@ -97,6 +97,12 @@ rows per minute and CPU for one single-partition topic. Its method and committed
 in `benchmarks/baselines/2026-12-ingest-throughput.md`; re-run it after any change to the
 ingestion loop, the consumer settings or the mutable segment.
 
+### Scale check
+
+`tests/integration/scale_check.rs` times each kind of query per file at 100 and 1,000 files. It is
+`#[ignore]`d because timings depend on the machine, and it is a measurement to run on its own, in
+a release build, not with the tests below; its module docs give the commands.
+
 ### Ignored tests (need an external service)
 
 These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service exists.
