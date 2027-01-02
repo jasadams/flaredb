@@ -100,7 +100,7 @@ pub async fn drop_table_command(
     }
     drop(merges_blocked);
     // A refused DROP leaves a table that may have files to merge.
-    state.indexer.queue().request_merge(table_name);
+    state.indexer.queue().request_maintenance(table_name);
     dropped
 }
 
@@ -138,6 +138,7 @@ async fn restore_after_refused_drop(
     if restore.written.is_none() && !unresolved {
         restore_captured_provider(
             restore.ctx,
+            restore.catalog,
             restore.table_name,
             restore.session_provider,
             restore.provider_handle,
@@ -202,6 +203,7 @@ async fn restore_after_refused_drop(
     }
     restore_captured_provider(
         restore.ctx,
+        restore.catalog,
         restore.table_name,
         restore.session_provider,
         restore.provider_handle,
@@ -238,6 +240,7 @@ async fn restart_refused_drop(
         );
         let restore = restore_captured_provider(
             ctx,
+            catalog,
             table_name,
             session_provider,
             provider_handle,
@@ -284,6 +287,7 @@ async fn restart_refused_drop(
             let undo = undo_started_source(ctx, table_name, state).await;
             let restore = restore_captured_provider(
                 ctx,
+                catalog,
                 table_name,
                 session_provider,
                 provider_handle,
@@ -378,6 +382,7 @@ pub(crate) fn all_partitions_registered(
 /// the registries, so they agree with what queries and the planner see.
 pub(crate) fn restore_captured_provider(
     ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
     session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
     provider_handle: Option<Arc<crate::ingestion::live_table::LiveTable>>,
@@ -389,6 +394,7 @@ pub(crate) fn restore_captured_provider(
     if let Some(provider) = provider_handle {
         crate::ingestion::live_table::register_live_table(
             &state.table_provider_registry,
+            catalog,
             table_name,
             Arc::clone(&provider),
         )?;

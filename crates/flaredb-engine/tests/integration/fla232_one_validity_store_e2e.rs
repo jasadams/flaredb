@@ -205,7 +205,7 @@ fn live_session(
             as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .unwrap();
-    register_live_table(&providers, "accounts", provider).unwrap();
+    register_live_table(&providers, &server.catalog, "accounts", provider).unwrap();
     (ctx, providers)
 }
 

@@ -82,3 +82,44 @@ async fn a_table_without_columns_is_refused() {
     );
     engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_returns_after_the_queued_index_builds() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let csv = dir.path().join("cities.csv");
+    let mut rows = "city,population\n".to_owned();
+    for row in 0..100_000 {
+        rows.push_str(&format!("city-{row},{row}\n"));
+    }
+    std::fs::write(&csv, rows).expect("write the file");
+    let mut engine = Engine::open(EngineOptions::new(dir.path().join("data")))
+        .await
+        .expect("open");
+    engine
+        .create_table("cities", &schema(), TableSettings::default())
+        .await
+        .expect("create the table");
+    // Three equal files: too few to be merged.
+    for _ in 0..3 {
+        engine
+            .load(csv.to_str().expect("utf-8 path"), "cities", |_| {})
+            .await
+            .expect("load");
+    }
+    let queued = engine
+        .set_inverted("cities", &["city".to_owned()])
+        .await
+        .expect("set the index");
+    assert_eq!(queued, 3);
+
+    engine.shutdown().await;
+
+    let catalog = engine.catalog().read().expect("catalog");
+    let table = catalog.get_table("cities").expect("the table");
+    let built = table
+        .segments()
+        .iter()
+        .filter(|segment| segment.indexes.inverted.is_some())
+        .count();
+    assert_eq!(built, 3, "every queued build has run");
+}

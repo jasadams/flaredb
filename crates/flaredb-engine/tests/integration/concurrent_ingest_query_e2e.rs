@@ -193,7 +193,7 @@ impl Rig {
                 as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .expect("register mutable table provider");
-        register_live_table(&table_providers, TABLE, Arc::clone(&provider))
+        register_live_table(&table_providers, &catalog, TABLE, Arc::clone(&provider))
             .expect("register provider in the planner registry");
         Self {
             _tmp: tmp,

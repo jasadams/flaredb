@@ -55,6 +55,7 @@ reqwest = { workspace = true }
 crc32fast = { workspace = true }
 testcontainers = { workspace = true }
 insta = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

@@ -237,20 +237,27 @@ impl Storage for ObjectStoreStorage {
 
 impl ObjectStoreStorage {
     /// Delete every key in `keys`; a key that is already gone is not an error.
+    /// A key that cannot be deleted does not stop the others: the first such
+    /// failure is returned after all were tried.
     async fn delete_keys(
         &self,
         keys: BoxStream<'static, object_store::Result<ObjPath>>,
         what: &str,
     ) -> Result<()> {
         let mut deleted = self.store.delete_stream(keys);
+        let mut failed = None;
         while let Some(result) = deleted.next().await {
             match result {
                 Ok(_) => {}
                 Err(e) if is_not_found(&e) => {}
-                Err(e) => return Err(unexpected(format!("delete {what}"), e)),
+                Err(e) => {
+                    // The store's error names the key.
+                    tracing::warn!("failed to delete an object: {e}");
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), |e| Err(unexpected(format!("delete {what}"), e)))
     }
 }
 
@@ -1014,7 +1021,20 @@ mod tests {
             &self,
             locations: BoxStream<'static, object_store::Result<ObjPath>>,
         ) -> BoxStream<'static, object_store::Result<ObjPath>> {
-            self.0.inner.delete_stream(locations)
+            let store = Arc::clone(&self.0.inner);
+            locations
+                .then(move |location| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let location = location?;
+                        if location.as_ref().ends_with("locked") {
+                            return Err(injected("delete"));
+                        }
+                        store.delete(&location).await?;
+                        Ok(location)
+                    }
+                })
+                .boxed()
         }
 
         fn list(
@@ -1215,5 +1235,24 @@ mod tests {
             storage.metadata(&path).await.unwrap().size,
             (WRITER_MULTIPART_THRESHOLD * 3 + 1) as u64
         );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_cannot_be_deleted_does_not_stop_the_others() {
+        let (storage, faults) = faulty_storage();
+        let urls: Vec<String> = ["a", "b-locked", "c"]
+            .map(|key| url("ios-faulty", key))
+            .to_vec();
+        for url in &urls {
+            storage.write(url, Bytes::from_static(b"x")).await.unwrap();
+        }
+
+        let error = storage
+            .delete_stream(futures::stream::iter(urls).boxed())
+            .await
+            .expect_err("one key cannot be deleted");
+
+        assert!(error.to_string().contains("delete"), "{error}");
+        assert_eq!(keys_in(&faults.inner).await, ["b-locked"]);
     }
 }

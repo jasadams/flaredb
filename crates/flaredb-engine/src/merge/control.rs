@@ -1,4 +1,5 @@
-//! Stopping a merge: a DROP waits for its table's, shutdown for any.
+//! Stopping a merge: a DROP waits for its table's, shutdown for any. The removal
+//! of old history (`crate::expiry`) runs in the same slot and stops the same way.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

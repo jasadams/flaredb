@@ -34,6 +34,7 @@ pub mod column_cache;
 pub mod committed_recovery;
 mod durable_file;
 pub mod engine;
+pub mod expiry;
 pub mod file_load;
 pub mod health;
 pub mod hll;

@@ -220,8 +220,13 @@ impl Rig {
                 as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .expect("register mutable table provider");
-        register_live_table(&table_providers, TABLE, Arc::clone(&provider))
-            .expect("register provider in the planner registry");
+        register_live_table(
+            &table_providers,
+            &recovered.catalog,
+            TABLE,
+            Arc::clone(&provider),
+        )
+        .expect("register provider in the planner registry");
         Self {
             data_dir: data_dir.to_owned(),
             sink,
@@ -854,6 +859,7 @@ impl Rig {
         };
         flaredb_engine::ingestion::live_table::register_live_table(
             &registries.providers,
+            &self.catalog,
             TABLE,
             Arc::clone(&self.provider),
         )

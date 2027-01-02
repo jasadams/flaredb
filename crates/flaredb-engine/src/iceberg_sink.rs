@@ -40,6 +40,7 @@ use futures::StreamExt;
 use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{
     DataContentType, DataFileFormat, ManifestContentType, Schema as IcebergSchema, Struct,
+    TableProperties,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -56,6 +57,7 @@ use iceberg_catalog_rest::{
 };
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::Catalog as OlapCatalog;
 use crate::catalog::SortedFile;
@@ -129,6 +131,9 @@ pub struct PositionDeletes {
 
 /// Rows of a position delete file built and handed to the Parquet writer at once.
 pub(crate) const DELETE_CHUNK_ROWS: usize = 8_192;
+
+/// The most keys one batch delete request takes (S3's `DeleteObjects`).
+const OBJECT_DELETE_BATCH: usize = 1_000;
 
 /// One immutable Iceberg metadata generation captured for recovery.
 ///
@@ -954,6 +959,10 @@ impl IcebergSink {
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
         let mut table_props = HashMap::new();
         table_props.insert(
+            TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED.to_owned(),
+            "true".to_owned(),
+        );
+        table_props.insert(
             PROP_DECLARED_SCHEMA.to_owned(),
             crate::iceberg_schema::encode_declared_schema(arrow_schema)?,
         );
@@ -1437,27 +1446,35 @@ impl IcebergSink {
         Ok(file)
     }
 
-    /// Remove the snapshots `snapshot_ids` from `table`'s metadata, never the
-    /// current one, writing every stream position the table holds to its
-    /// `flaredb.kafka.offsets` property in the same commit, also when there is
-    /// none: a history cut short without the property is refused at startup.
-    /// Files are not deleted.
+    /// Remove the snapshots `snapshot_ids`, the oldest of the table's history,
+    /// from `table`'s metadata, never the current one, writing every stream
+    /// position the table holds to its `flaredb.kafka.offsets` property in the
+    /// same commit, also when there is none: a history cut short without the
+    /// property is refused at startup. The commit also has the catalog delete
+    /// old metadata versions as they leave its log. Files are not deleted.
     ///
     /// # Errors
-    /// A snapshot is the current one, the history cannot be read, or the commit
-    /// fails.
+    /// A snapshot is the current one, the named snapshots are not the oldest of
+    /// the history (it is no longer what they were chosen from), the history
+    /// cannot be read, or the commit fails.
     pub async fn remove_snapshots(&self, table: &str, snapshot_ids: &[i64]) -> Result<()> {
         // Held from reading the positions to the commit: every writer of the
         // property holds it, so a commit retried on a newer table cannot write an
         // older position over a newer one.
         let _maintenance = self.maintenance.lock().await;
         let tbl = self.load_required_table(table).await?;
+        ensure_oldest(&tbl, snapshot_ids)?;
         let position =
             committed_ancestry(&tbl)?.unwrap_or_else(|| OffsetWatermark::new(table, Vec::new()));
         let tx = Transaction::new(&tbl);
         let applied = tx
             .update_table_properties()
             .set(PROP_KAFKA_OFFSETS.to_owned(), position.encode())
+            // Also here, for a table created without it.
+            .set(
+                TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED.to_owned(),
+                "true".to_owned(),
+            )
             .apply(tx)
             .context("build update-properties action")?;
         // Only the named snapshots: no age or count rule of Iceberg's own.
@@ -1472,6 +1489,39 @@ impl IcebergSink {
             .await
             .with_context(|| format!("remove snapshots of '{table}'"))?;
         Ok(())
+    }
+
+    /// Delete `files` of `table`, which no snapshot uses, as many at a time as
+    /// the store takes. A file that cannot be deleted is logged and left; the
+    /// others are still deleted. `cancel` stops between batches.
+    pub(crate) async fn delete_files(
+        &self,
+        table: &Table,
+        files: &[String],
+        cancel: &CancellationToken,
+    ) {
+        // An object store deletes many keys in one request; a local disk has no
+        // such call, and each file is then a batch of its own.
+        let batch = if files.first().is_some_and(|url| url.starts_with("s3://")) {
+            OBJECT_DELETE_BATCH
+        } else {
+            1
+        };
+        for chunk in files.chunks(batch) {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let paths = futures::stream::iter(chunk.to_vec()).boxed();
+            if let Err(error) = table.file_io().delete_stream(paths).await {
+                // The store reports one error for a batch, so every file in
+                // it is named.
+                tracing::warn!(
+                    table = %table.identifier().name(),
+                    files = ?chunk,
+                    "failed to delete files no snapshot uses: {error}"
+                );
+            }
+        }
     }
 
     async fn commit_segment_internal(
@@ -1683,6 +1733,44 @@ impl IcebergSink {
             .context("list owned Iceberg tables")?;
         Ok(idents.into_iter().map(|t| t.name).collect())
     }
+}
+
+/// The current snapshot and each one it came from, newest first, as far as the
+/// table still holds them.
+pub(crate) fn snapshot_chain(table: &Table) -> Vec<iceberg::spec::SnapshotRef> {
+    let metadata = table.metadata_ref();
+    metadata
+        .current_snapshot_id()
+        .map(|id| iceberg::util::snapshot::ancestors_of(&metadata, id).collect())
+        .unwrap_or_default()
+}
+
+/// Refuse `snapshot_ids` unless they are the oldest snapshots of the current
+/// one's history: removing them then leaves one unbroken chain.
+fn ensure_oldest(table: &Table, snapshot_ids: &[i64]) -> Result<()> {
+    let wanted: HashSet<i64> = snapshot_ids.iter().copied().collect();
+    anyhow::ensure!(
+        table
+            .metadata()
+            .current_snapshot_id()
+            .is_none_or(|current| !wanted.contains(&current)),
+        "the current snapshot cannot be removed"
+    );
+    let chain: Vec<i64> = snapshot_chain(table)
+        .iter()
+        .map(|snapshot| snapshot.snapshot_id())
+        .collect();
+    anyhow::ensure!(
+        wanted.iter().all(|id| chain.contains(id)),
+        "a snapshot to remove is not in the history"
+    );
+    anyhow::ensure!(
+        chain[chain.len() - wanted.len()..]
+            .iter()
+            .all(|id| wanted.contains(id)),
+        "the snapshots to remove are not the oldest of the history"
+    );
+    Ok(())
 }
 
 /// Check the history of this captured snapshot's ancestry, excluding detached
@@ -2585,6 +2673,161 @@ mod tests {
             .expect("commit the raw snapshot");
     }
 
+    /// The metadata versions of `events` on disk.
+    fn metadata_versions(directory: &std::path::Path) -> usize {
+        let mut pending = vec![directory.to_path_buf()];
+        let mut versions = 0;
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.to_str().unwrap().ends_with(".metadata.json") {
+                    versions += 1;
+                }
+            }
+        }
+        versions
+    }
+
+    /// Commit a property change, and wait for the versions that left the log to
+    /// be deleted.
+    async fn set_property(sink: &IcebergSink, name: &str, value: Option<&str>) {
+        let table = sink.load_owned_table("events").await.unwrap();
+        let tx = Transaction::new(&table);
+        let action = tx.update_table_properties();
+        let action = match value {
+            Some(value) => action.set(name.to_owned(), value.to_owned()),
+            None => action.remove(name.to_owned()),
+        };
+        action
+            .apply(tx)
+            .unwrap()
+            .commit(sink.catalog.as_ref())
+            .await
+            .unwrap();
+    }
+
+    async fn settles_at(directory: &std::path::Path, versions: usize) {
+        for _ in 0..500 {
+            if metadata_versions(directory) == versions {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(metadata_versions(directory), versions);
+    }
+
+    /// The log keeps Iceberg's 100 previous versions, and what leaves it is
+    /// deleted, also for a table created without the property.
+    #[tokio::test]
+    async fn old_metadata_versions_are_deleted_as_they_leave_the_log() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        for number in 0..110 {
+            set_property(&sink, "test.number", Some(&number.to_string())).await;
+        }
+        settles_at(directory.path(), 101).await;
+
+        // A table from before the property: versions pile up unnoticed.
+        set_property(
+            &sink,
+            TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED,
+            None,
+        )
+        .await;
+        set_property(&sink, "test.number", Some("again")).await;
+        settles_at(directory.path(), 103).await;
+        // The removal's commit turns it on, and drops one version itself.
+        sink.remove_snapshots("events", &[]).await.unwrap();
+        settles_at(directory.path(), 103).await;
+        set_property(&sink, "test.number", Some("once more")).await;
+        settles_at(directory.path(), 103).await;
+    }
+
+    #[tokio::test]
+    async fn only_the_oldest_snapshots_can_be_removed() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        let mut ids = Vec::new();
+        for offset in 0..3 {
+            append_raw_snapshot(
+                &sink,
+                &schema,
+                std::collections::HashMap::from([
+                    (
+                        PROP_KAFKA_OFFSETS.to_owned(),
+                        OffsetWatermark::new("events", vec![(0, offset)]).encode(),
+                    ),
+                    (PROP_SEGMENT_ID.to_owned(), format!("save-{offset}")),
+                ]),
+            )
+            .await;
+            ids.push(sink.current_snapshot_id("events").await.unwrap());
+        }
+
+        for refused in [vec![ids[1]], vec![ids[2], ids[1], ids[0]], vec![ids[0], 7]] {
+            sink.remove_snapshots("events", &refused)
+                .await
+                .expect_err("not the oldest snapshots");
+        }
+        sink.remove_snapshots("events", &ids[..2]).await.unwrap();
+        let table = sink.load_owned_table("events").await.unwrap();
+        assert_eq!(table.metadata().snapshots().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_deleted_does_not_stop_the_others() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        let table = sink.load_owned_table("events").await.unwrap();
+        let paths: Vec<std::path::PathBuf> = ["a", "b", "c"]
+            .map(|name| directory.path().join(name))
+            .to_vec();
+        std::fs::write(&paths[0], "x").unwrap();
+        // Removing a file fails on a directory.
+        std::fs::create_dir(&paths[1]).unwrap();
+        std::fs::write(&paths[2], "x").unwrap();
+        let urls: Vec<String> = paths
+            .iter()
+            .map(|path| path.to_str().unwrap().to_owned())
+            .collect();
+
+        sink.delete_files(&table, &urls, &CancellationToken::new())
+            .await;
+
+        assert_eq!(
+            paths.iter().map(|p| p.exists()).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        std::fs::write(&paths[0], "x").unwrap();
+        sink.delete_files(&table, &urls, &cancelled).await;
+        assert!(paths[0].exists(), "a cancelled removal deletes no more");
+    }
+
     /// A snapshot without `flaredb.segment_id` is another tool's commit; the
     /// history is refused.
     #[tokio::test]
@@ -2702,7 +2945,7 @@ mod tests {
             .await
             .expect_err("the current snapshot is never removed");
         assert!(
-            format!("{error:#}").contains("remove snapshots"),
+            format!("{error:#}").contains("the current snapshot cannot be removed"),
             "{error:#}"
         );
 

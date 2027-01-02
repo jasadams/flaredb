@@ -16,9 +16,11 @@ use super::{MergeConfig, MergeControl, MergeOutcome, Merger};
 use crate::catalog::{Catalog, SegmentMetadata};
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use crate::index_state::SegmentIndexes;
-use crate::indexer::{IndexQueue, run_merge};
+use crate::indexer::{IndexQueue, run_merge, run_removal};
+use crate::ingestion::live_table::{LiveTable, new_live_table_registry, register_live_table};
 use crate::table_settings::TableSettings;
 use crate::test_utils::CommitFaultCatalog;
+use tokio_util::sync::CancellationToken;
 
 const TABLE: &str = "events";
 
@@ -282,6 +284,38 @@ async fn a_cancelled_commit_of_unknown_outcome_keeps_its_file_and_folder() {
     }
 }
 
+/// A merge called off while its commit is sent, which did not land: no snapshot
+/// names its file, so the removal of old history cannot find it. It is left, as
+/// after a kill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_called_off_before_it_lands_leaves_a_file_no_removal_finds() {
+    let setup = setup().await;
+    let inputs = setup.data_files();
+    let control = Arc::clone(&setup.merger.control);
+    setup.fault.on_next_update(move || control.cancel_current());
+    setup.fault.fail_next_update(iceberg::ErrorKind::Unexpected);
+    assert_eq!(setup.merge().await.unwrap(), None);
+    assert_eq!(setup.live_files().await, 3);
+    let left: Vec<_> = setup
+        .data_files()
+        .into_iter()
+        .filter(|file| !inputs.contains(file))
+        .collect();
+    assert_eq!(left.len(), 1);
+
+    crate::expiry::expire(
+        &setup.merger.sink,
+        setup.directory.path(),
+        TABLE,
+        much_later(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(left[0].exists());
+    assert_eq!(setup.data_files().len(), 4);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_that_cannot_read_an_input_leaves_no_file() {
     let setup = setup().await;
@@ -414,9 +448,9 @@ async fn a_stop_or_drop_while_a_merge_writes_leaves_no_trace() {
     }
 }
 
-/// The engine watches the indexer's task itself, so a shutdown does not wait for
-/// that task to end: it still has to give up the catalog the merges commit to,
-/// or the data directory cannot be opened again.
+/// The engine watches the indexer's task itself: a shutdown still has to give up
+/// the catalog the merges commit to, or the data directory cannot be opened
+/// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_gives_up_the_catalog_of_the_merges() {
     let setup = setup().await;
@@ -432,4 +466,146 @@ async fn a_shutdown_gives_up_the_catalog_of_the_merges() {
     // This test's own handle.
     assert_eq!(Arc::strong_count(&setup.merger.sink), 1);
     task.await.unwrap();
+}
+
+/// A day and more from now, when what a merge replaced has become old history.
+fn much_later() -> i64 {
+    chrono::Utc::now().timestamp_millis() + 2 * 24 * 60 * 60 * 1000
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_while_the_table_is_blocked() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    assert_eq!(setup.data_files().len(), 4);
+    let queue = IndexQueue::default();
+
+    let blocked = setup.merger.control.block(TABLE).await;
+    run_removal(&setup.merger, &queue, TABLE, much_later()).await;
+    assert_eq!(setup.data_files().len(), 4, "a DROP is not run over");
+    drop(blocked);
+
+    run_removal(&setup.merger, &queue, TABLE, much_later()).await;
+    assert_eq!(setup.data_files().len(), 1);
+    assert_eq!(setup.index_folders(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_called_off_before_its_commit_changes_nothing() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    crate::expiry::expire(
+        &setup.merger.sink,
+        &setup.merger.data_dir,
+        TABLE,
+        much_later(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(setup.data_files().len(), 4);
+    let table = setup.merger.sink.load_owned_table(TABLE).await.unwrap();
+    assert_eq!(table.metadata().snapshots().len(), 4);
+}
+
+/// A provider built before a merge and registered after it must not go on
+/// naming the files the merge replaced, which are deleted a day later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_registered_after_a_merge_reads_the_merged_file() {
+    let setup = setup().await;
+    let providers = new_live_table_registry();
+    let mut merger = setup.merger.clone();
+    merger.providers = Some(Arc::clone(&providers));
+    let provider =
+        Arc::new(LiveTable::new(schema(), Vec::new(), Arc::new(RwLock::new(Vec::new()))).unwrap());
+    provider
+        .refresh_from_catalog(&merger.catalog, TABLE)
+        .unwrap();
+
+    assert!(merge(&merger).await.unwrap().is_some());
+    assert_eq!(provider.snapshot().unwrap().sealed_metadata().len(), 3);
+    register_live_table(&providers, &merger.catalog, TABLE, Arc::clone(&provider)).unwrap();
+
+    assert_eq!(provider.snapshot().unwrap().sealed_metadata().len(), 1);
+}
+
+/// A removal whose commit landed but whose response was lost still deletes
+/// what it released: the next removal no longer sees those snapshots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_whose_commit_response_is_lost_still_deletes_the_files() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    setup.fault.lose_next_update_response();
+    crate::expiry::expire(
+        &setup.merger.sink,
+        setup.directory.path(),
+        TABLE,
+        much_later(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup.data_files().len(), 1);
+}
+
+/// A DROP or a shutdown does not wait for a catalog that never answers the
+/// removal's commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_called_off_while_its_commit_is_unanswered() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    setup.fault.stall_next_update();
+    let cancel = CancellationToken::new();
+    let call_off = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        call_off.cancel();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::expiry::expire(
+            &setup.merger.sink,
+            setup.directory.path(),
+            TABLE,
+            much_later(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("the removal was not called off")
+    .unwrap();
+    assert_eq!(setup.data_files().len(), 4);
+}
+
+/// A DROP or a shutdown does not wait for a catalog that never answers the
+/// removal's load of the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_called_off_while_its_table_load_is_unanswered() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    setup.fault.stall_next_load();
+    let cancel = CancellationToken::new();
+    let call_off = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        call_off.cancel();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::expiry::expire(
+            &setup.merger.sink,
+            setup.directory.path(),
+            TABLE,
+            much_later(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("the removal was not called off")
+    .unwrap();
+    assert_eq!(setup.data_files().len(), 4);
 }

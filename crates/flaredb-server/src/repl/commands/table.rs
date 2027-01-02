@@ -459,7 +459,7 @@ mod drop_tests {
         let providers = new_live_table_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
         let provider = LiveTable::new(schema(), Vec::new(), Arc::clone(&mutable_segments))?;
-        register_live_table(&providers, "t", Arc::new(provider))?;
+        register_live_table(&providers, &catalog, "t", Arc::new(provider))?;
         let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
             std::collections::HashMap::from([("t".to_owned(), mutable_segments)]),
         ));

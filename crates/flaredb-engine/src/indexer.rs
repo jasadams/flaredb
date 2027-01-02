@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
@@ -356,6 +357,29 @@ pub struct IndexQueue {
     total: Arc<AtomicUsize>,
     /// Tables to look at for files to merge, once no index job is due.
     merges: Arc<Mutex<BTreeMap<String, MergeLook>>>,
+    /// When each table's old history is next to be removed.
+    histories: Arc<Mutex<BTreeMap<String, History>>>,
+}
+
+/// The least time between two removals of a table's old history: each is a
+/// commit of its own, and commits of a table that saves often must not double.
+const REMOVAL_INTERVAL: Duration = Duration::from_hours(1);
+
+/// A table's place in the removal of old history.
+#[derive(Debug, Clone, Copy, Default)]
+struct History {
+    /// When to look next; `None` while nothing but the current snapshot is left.
+    due: Option<Instant>,
+    last_run: Option<Instant>,
+    failures: u32,
+}
+
+impl History {
+    /// `at`, or a removal interval after the last look if that is later.
+    fn paced(&self, at: Instant) -> Instant {
+        self.last_run
+            .map_or(at, |last| at.max(last + REMOVAL_INTERVAL))
+    }
 }
 
 /// A table waiting to be looked at for files to merge.
@@ -379,9 +403,72 @@ impl IndexQueue {
             .expect("indexer merge queue lock poisoned")
     }
 
-    /// Have `table` looked at for files to merge. A table waiting after a
-    /// failed merge keeps its wait.
-    pub(crate) fn request_merge(&self, table: &str) {
+    fn histories(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, History>> {
+        self.histories
+            .lock()
+            .expect("indexer history queue lock poisoned")
+    }
+
+    /// Have `table`, whose history may have grown, looked at for old snapshots
+    /// to remove. A look already scheduled stands: nothing newer becomes
+    /// removable sooner than what was there.
+    fn request_removal(&self, table: &str) {
+        let mut histories = self.histories();
+        let history = histories.entry(table.to_owned()).or_default();
+        if history.due.is_none() {
+            history.due = Some(history.paced(Instant::now()));
+        }
+        drop(histories);
+    }
+
+    /// Take the table that has waited longest among those whose history is due.
+    fn pop_due_removal(&self, now: Instant) -> Option<String> {
+        let mut histories = self.histories();
+        let (table, history) = histories
+            .iter_mut()
+            .filter(|(_, history)| history.due.is_some_and(|due| due <= now))
+            .min_by_key(|(_, history)| history.due)?;
+        history.due = None;
+        history.last_run = Some(now);
+        let table = table.clone();
+        drop(histories);
+        Some(table)
+    }
+
+    /// A look at `table` ended; its oldest snapshot can next be removed after
+    /// `wait`, if it has one to remove.
+    fn removed(&self, table: &str, wait: Option<Duration>) {
+        let mut histories = self.histories();
+        let history = histories.entry(table.to_owned()).or_default();
+        history.failures = 0;
+        if let Some(wait) = wait {
+            let at = history.paced(Instant::now() + wait);
+            history.due = Some(history.due.map_or(at, |due| due.min(at)));
+        }
+        drop(histories);
+    }
+
+    /// A look at `table` failed: try again after a growing wait.
+    fn retry_removal(&self, table: &str) -> u32 {
+        let mut histories = self.histories();
+        let history = histories.entry(table.to_owned()).or_default();
+        history.failures = history.failures.saturating_add(1);
+        history.due = Some(Instant::now() + retry_delay(history.failures));
+        let failures = history.failures;
+        drop(histories);
+        failures
+    }
+
+    /// `table` is gone.
+    fn forget_history(&self, table: &str) {
+        self.histories().remove(table);
+    }
+
+    /// `table` was saved to, merged, or read again: have it looked at for files
+    /// to merge and for old history to remove. A table waiting after a failed
+    /// merge keeps its wait.
+    pub(crate) fn request_maintenance(&self, table: &str) {
+        self.request_removal(table);
         self.merges()
             .entry(table.to_owned())
             .or_insert_with(|| MergeLook {
@@ -492,7 +579,7 @@ impl IndexQueue {
             })
             .collect();
         self.push(jobs);
-        self.request_merge(table_name);
+        self.request_maintenance(table_name);
         Ok(())
     }
 
@@ -509,7 +596,7 @@ impl IndexQueue {
         table_name: &str,
     ) -> anyhow::Result<()> {
         self.submit(missing_jobs(catalog, data_dir, table_name, |_| true)?);
-        self.request_merge(table_name);
+        self.request_maintenance(table_name);
         Ok(())
     }
 
@@ -622,6 +709,8 @@ pub struct BackgroundIndexer {
     queue: IndexQueue,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// Closed when the running task ends, whoever holds its `handle`.
+    ended: Option<oneshot::Receiver<()>>,
     completed: Arc<AtomicUsize>,
     /// S3 object storage config. When set, index jobs whose segment Parquet
     /// lives in object storage fetch it to the local read-through cache before
@@ -633,8 +722,8 @@ pub struct BackgroundIndexer {
     /// Where merges commit. Without it nothing is merged.
     sink: Option<Arc<IcebergSink>>,
     /// The running task's means to merge, lent to it for one merge at a time.
-    /// [`Self::shutdown`] takes it back: the task may go on building indexes
-    /// after that, and must not keep the catalog open.
+    /// [`Self::shutdown`] takes it back before the task has drained its index
+    /// jobs, so that nothing is merged meanwhile.
     merger: Arc<tokio::sync::Mutex<Option<Merger>>>,
     merging: Arc<MergeControl>,
 }
@@ -661,6 +750,7 @@ impl BackgroundIndexer {
             queue: IndexQueue::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
+            ended: None,
             completed: Arc::new(AtomicUsize::new(0)),
             object_store_config: None,
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
@@ -761,7 +851,12 @@ impl BackgroundIndexer {
         let merger = Arc::clone(&self.merger);
         let merging = Arc::clone(&self.merging);
 
+        let (ending, ended) = oneshot::channel::<()>();
+        self.ended = Some(ended);
+
         let handle = tokio::spawn(async move {
+            // Dropped with the task, however it ends.
+            let _ending = ending;
             loop {
                 let Some(mut queued) = queue.pop_due(shutdown.load(Ordering::SeqCst)) else {
                     // No job is due — check if we should shut down.
@@ -772,10 +867,16 @@ impl BackgroundIndexer {
                     // one waiting; index jobs go on.
                     if !merging.is_running()
                         && let Some(merger) = merger.lock().await.as_ref()
-                        && let Some((table, failures)) = queue.pop_due_merge()
                     {
-                        run_merge(merger, &queue, &table, failures).await;
-                        continue;
+                        if let Some(table) = queue.pop_due_removal(Instant::now()) {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            run_removal(merger, &queue, &table, now).await;
+                            continue;
+                        }
+                        if let Some((table, failures)) = queue.pop_due_merge() {
+                            run_merge(merger, &queue, &table, failures).await;
+                            continue;
+                        }
                     }
                     // Sleep briefly before polling again to avoid busy-waiting.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -803,7 +904,7 @@ impl BackgroundIndexer {
                         }
                         completed.fetch_add(1, Ordering::Relaxed);
                         // The segment may now be ready to merge.
-                        queue.request_merge(&queued.job.table_name);
+                        queue.request_maintenance(&queued.job.table_name);
                     }
                     Err(error) if job_is_current(&catalog, &queued.job) => {
                         queued.failed(format!("{error:#}"));
@@ -836,8 +937,12 @@ impl BackgroundIndexer {
         // After the merge the task was running has returned it.
         self.merger.lock().await.take();
 
+        if let Some(ended) = self.ended.take() {
+            // The sender is never used: this returns when it is dropped.
+            let _ = ended.await;
+        }
         if let Some(handle) = self.handle.take() {
-            // Await the background task. If it panicked, log but don't
+            // The task has ended. If it panicked, log but don't
             // propagate — shutdown should be best-effort.
             if let Err(e) = handle.await {
                 eprintln!("Warning: background indexer task panicked during shutdown: {e}");
@@ -848,9 +953,8 @@ impl BackgroundIndexer {
     /// Take ownership of the background task's `JoinHandle`, if running.
     ///
     /// After calling this, the caller is responsible for awaiting the handle
-    /// (e.g. for health monitoring). [`shutdown`] will no longer be able to
-    /// await the task, so the caller must ensure the task is monitored
-    /// externally.
+    /// (e.g. for health monitoring). [`Self::shutdown`] still waits for the
+    /// task to end.
     pub const fn take_handle(&mut self) -> Option<JoinHandle<()>> {
         self.handle.take()
     }
@@ -880,6 +984,51 @@ impl BackgroundIndexer {
     /// configuration.
     pub fn cancel_stale_jobs(&self) {
         self.queue.retain_current(&self.catalog);
+    }
+}
+
+/// Remove `table`'s history that was old at `now_ms`, and schedule the next
+/// look. It holds the right to merge, so a DROP or shutdown stops it and waits
+/// as it does for a merge.
+pub(crate) async fn run_removal(merger: &Merger, queue: &IndexQueue, table: &str, now_ms: i64) {
+    let exists = merger
+        .catalog
+        .read()
+        .is_ok_and(|catalog| catalog.get_table(table).is_some());
+    if !exists {
+        queue.forget_history(table);
+        return;
+    }
+    let Some(running) = merger.control.begin(table).await else {
+        // Being dropped, or a merge's commit is unsettled: look again later.
+        queue.removed(table, Some(REMOVAL_INTERVAL));
+        return;
+    };
+    match crate::expiry::expire(
+        &merger.sink,
+        &merger.data_dir,
+        table,
+        now_ms,
+        &running.cancel,
+    )
+    .await
+    {
+        Ok(next) => {
+            let wait = next.map(|at| {
+                Duration::from_millis(u64::try_from(at.saturating_sub(now_ms)).unwrap_or(0))
+            });
+            queue.removed(table, wait);
+        }
+        Err(error) => {
+            if queue.retry_removal(table) == 1 {
+                tracing::error!(
+                    table,
+                    "removing old history failed and will be tried again: {error:#}"
+                );
+            } else {
+                tracing::debug!(table, "removing old history failed again: {error:#}");
+            }
+        }
     }
 }
 
@@ -925,7 +1074,7 @@ fn after_merge(
         }
         // What the changed settings ask for is built before the next merge.
         Ok(MergeOutcome::Outdated) => {
-            queue.request_merge(table);
+            queue.request_maintenance(table);
             queue.submit_missing(catalog, data_dir, table)
         }
         Ok(MergeOutcome::Nothing | MergeOutcome::CommitUnknown(_)) => return,
@@ -1440,6 +1589,40 @@ fn attach_staged_index(
 
 #[cfg(test)]
 mod tests {
+    /// A table that saves often is looked at for old history once an interval,
+    /// and a table left with its current snapshot not again until it saves.
+    #[test]
+    fn a_table_is_looked_at_for_old_history_at_most_once_an_interval() {
+        let queue = super::IndexQueue::default();
+        let start = std::time::Instant::now();
+        queue.request_maintenance("t");
+        let later = start + std::time::Duration::from_secs(1);
+        assert_eq!(queue.pop_due_removal(later).as_deref(), Some("t"));
+
+        // Nothing left to remove: no look is scheduled.
+        queue.removed("t", None);
+        assert_eq!(
+            queue.pop_due_removal(later + super::REMOVAL_INTERVAL * 100),
+            None
+        );
+
+        // A save schedules one, but not within the interval of the last.
+        queue.request_maintenance("t");
+        let soon = later + super::REMOVAL_INTERVAL / 2;
+        assert_eq!(queue.pop_due_removal(soon), None);
+        let due = later + super::REMOVAL_INTERVAL * 2;
+        assert_eq!(queue.pop_due_removal(due).as_deref(), Some("t"));
+
+        // A removal due in a day is not brought forward by later saves.
+        queue.removed("t", Some(std::time::Duration::from_hours(24)));
+        queue.request_maintenance("t");
+        assert_eq!(
+            queue.pop_due_removal(due + super::REMOVAL_INTERVAL * 2),
+            None
+        );
+        let tomorrow = std::time::Instant::now() + std::time::Duration::from_hours(25);
+        assert_eq!(queue.pop_due_removal(tomorrow).as_deref(), Some("t"));
+    }
     use super::*;
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 

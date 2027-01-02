@@ -844,6 +844,7 @@ impl HarnessBuilder {
             // indexer) consult.
             flaredb_engine::ingestion::live_table::register_live_table(
                 &table_providers,
+                &catalog,
                 &self.table_name,
                 Arc::clone(&provider),
             )
@@ -1308,7 +1309,7 @@ pub async fn live_session(
             as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .expect("register");
-    register_live_table(&providers, "t", provider).expect("register for the planner");
+    register_live_table(&providers, &catalog, "t", provider).expect("register for the planner");
     (tmp, ctx)
 }
 
@@ -1830,6 +1831,7 @@ pub async fn build_sealed_fixture(
         .expect("register mutable table provider override");
         flaredb_engine::ingestion::live_table::register_live_table(
             &table_providers,
+            &catalog,
             table,
             provider,
         )
