@@ -633,8 +633,14 @@ to later merges. There is no node-wide setting and no switch.
   `--memory-limit`, and counts it in the shared pool. Footers are read one input at a time, and
   fewer inputs are taken when the next would not fit, never fewer than two. The Parquet writer
   holds about three times the row group it is writing, so a row group ends at an eighth of the
-  share when that is under 64 MiB. Two inputs of very wide rows (hundreds of long strings) need
-  more than a fifth of a small limit: they are charged what they need, and the pool decides.
+  share when that is under 64 MiB.
+  **On a small limit a merge of a wide table may go slightly over the fifth (owner's decision,
+  2027-01-02),** because a merge never takes fewer than two files: it is charged what it needs, and
+  the pool decides. Saving is unchanged. Measured at `--memory-limit 1G` (share 205 MiB), charged,
+  then held (freed pages returned at once) and resident (jemalloc as shipped): 19 columns 149,
+  91–98 and 141–149 MiB; 101 columns of about 1 KB a row 247, 199–211 and 282 MiB; 200 long
+  strings of about 40 KB a row 276, 243–258 and 389–421 MiB. The 1 KB table's charge fits from
+  about 1,364 MiB (calculated; measured over at 1300M and within at 1400M).
 - **Stopping** (`control.rs`): DROP and a shutdown cancel the merge, a repeated commit included, and wait
   for it. A DROP that Iceberg then refuses reads the table from Iceberg again if the merge was
   cancelled during its commit.
