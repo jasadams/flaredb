@@ -1,8 +1,7 @@
 # Merging small files
 
-Status: part 1 (indexes in bounded memory) approved by Jason 2027-01-02 (FLA-284). The rest is proposed and
-waiting for approval.
-Replaces open decision 2 of `2026-12-05-back-to-basics-design.md` once approved.
+Approved by Jason 2027-01-02. Replaces open decision 2 of `2026-12-05-back-to-basics-design.md`.
+Upsert tables (part 5) get a detailed design first.
 
 ## Why
 
@@ -172,6 +171,9 @@ the rest is for other Iceberg tools reading the table at an older snapshot. Then
 the snapshots older than a day (never the current one), and deletes files no remaining snapshot
 uses. iceberg-rust's `expire_snapshots` changes metadata only, so FlareDB deletes the files itself.
 
+Old metadata versions, manifests and manifest lists are deleted as well. Measured: 900 saves of
+11 MB of data left 350 MB of old metadata versions.
+
 This also stops the table's metadata growing with every save for ever. The cost is disk: a merge
 needs its inputs' space again for a day, and FlareDB tables can no longer be read at a snapshot
 older than a day.
@@ -193,13 +195,13 @@ Pinot also has a separate task for this. Until then upsert tables are not merged
 
 ## Order of work
 
-| | Part | Done when |
-|---|---|---|
-| 1 | Build indexes in parts, by merging indexes: saves, loads and rebuilds | The "done when" list of FLA-284 |
-| 2 | Vendored commit; startup understands merges and removed snapshots | A table with merged files and expired snapshots restarts with the same rows and Kafka positions |
-| 3 | The merging itself, with `mergeConfig` | The 247-file test table merges by itself while loading and under queries; results never change; queries still use the indexes; speed matches the table at the top |
-| 4 | Removing old snapshots and files | Disk returns to one copy after a day; a quiet partition keeps its place |
-| 5 | Upsert tables | Designed in detail first |
+| | Part | Ticket | Done when |
+|---|---|---|---|
+| 1 | Build indexes in parts, by merging indexes: saves, loads and rebuilds | FLA-284 | The "done when" list of FLA-284 |
+| 2 | Vendored commit; startup understands merges and removed snapshots | FLA-285 | A table with merged files and expired snapshots restarts with the same rows and Kafka positions |
+| 3 | The merging itself, with `mergeConfig` | FLA-286 | The 247-file test table merges by itself while loading and under queries; results never change; queries still use the indexes; speed matches the table at the top |
+| 4 | Removing old snapshots and files | FLA-287 | Disk returns to one copy after a day; a quiet partition keeps its place |
+| 5 | Upsert tables | FLA-288 | Designed in detail first |
 
 Parts 1 and 2 touch different code and can run in parallel. Arcstream benefits from part 3 on.
 
