@@ -334,15 +334,18 @@ impl IndexQueue {
 
     /// Take the table that has waited longest among those due.
     fn pop_due_merge(&self) -> Option<(String, u32)> {
-        let mut merges = self.merges();
         let now = Instant::now();
-        let table = merges
+        let mut merges = self.merges();
+        let due = merges
             .iter()
             .filter(|(_, look)| look.not_before <= now)
             .min_by_key(|(_, look)| look.not_before)
-            .map(|(table, _)| table.clone())?;
-        let look = merges.remove(&table)?;
-        Some((table, look.failures))
+            .map(|(table, look)| (table.clone(), look.failures));
+        if let Some((table, _)) = &due {
+            merges.remove(table);
+        }
+        drop(merges);
+        due
     }
 
     /// Add jobs to the queue and update the total counter.

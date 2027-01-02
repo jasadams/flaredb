@@ -8,6 +8,11 @@ use std::cmp::Ordering;
 /// not rewritten each time a few small ones arrive.
 const FACTOR: u64 = 5;
 
+/// A column's smallest value in a file: none when the file records none, which
+/// orders first, as nulls do.
+#[derive(Debug, Clone, PartialEq, PartialOrd)]
+pub(super) struct Lowest<K>(pub Option<K>);
+
 /// What selection knows of one live file.
 #[derive(Debug, Clone)]
 pub(super) struct Candidate<K> {
@@ -20,7 +25,7 @@ pub(super) struct Candidate<K> {
     /// column, holding the column's smallest value (`None` when the file
     /// records none: nulls sort first). Files in that order are neighbours by
     /// value; the others are neighbours by commit order.
-    pub order: Option<Option<K>>,
+    pub order: Option<Lowest<K>>,
 }
 
 /// Where a table's merged files stop.
@@ -218,7 +223,7 @@ mod tests {
     #[test]
     fn sorted_files_are_neighbours_by_value_and_the_others_apart() {
         let sorted = |rows, lower| Candidate {
-            order: Some(lower),
+            order: Some(Lowest(lower)),
             ..file(rows)
         };
         let candidates = vec![

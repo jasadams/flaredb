@@ -3,6 +3,7 @@
 
 mod config;
 mod control;
+mod indexes;
 mod plan;
 mod rows;
 mod run;

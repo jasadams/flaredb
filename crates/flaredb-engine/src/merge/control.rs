@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 /// The one merge that may be running, and who wants it not to.
 #[derive(Debug, Default)]
-pub(crate) struct MergeControl {
+pub struct MergeControl {
     /// Held by the merge that is running.
     running: tokio::sync::Mutex<()>,
     state: Mutex<State>,
@@ -27,12 +27,12 @@ struct State {
 
 /// The right to run a merge.
 #[derive(Debug)]
-pub(crate) struct Running<'a> {
+pub struct Running<'a> {
     control: &'a MergeControl,
     table: String,
     /// Cancelled when the merge has to end.
     pub cancel: CancellationToken,
-    _running: tokio::sync::MutexGuard<'a, ()>,
+    _slot: tokio::sync::MutexGuard<'a, ()>,
 }
 
 impl Running<'_> {
@@ -50,7 +50,7 @@ impl Drop for Running<'_> {
 
 /// No merge of a table starts while this is held.
 #[derive(Debug)]
-pub(crate) struct Blocked {
+pub struct Blocked {
     control: Arc<MergeControl>,
     table: String,
 }
@@ -92,7 +92,7 @@ impl MergeControl {
             control: self,
             table: table.to_owned(),
             cancel,
-            _running: running,
+            _slot: running,
         })
     }
 

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -15,31 +15,20 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use roaring::RoaringBitmap;
 use tokio_util::sync::CancellationToken;
 
 use super::control::{MergeControl, Running};
+use super::indexes::{IndexMerge, Wanted};
 use super::plan::{Input, InputCost, Plan, plan};
 use super::rows::{RowMap, merge_rows};
-use super::select::{Candidate, Limits, select};
-use crate::catalog::{
-    Catalog, SegmentMetadata, TableMetadata, compute_inverted_index_hash, compute_range_index_hash,
-};
+use super::select::{Candidate, Limits, Lowest, select};
+use crate::catalog::{Catalog, SegmentMetadata, TableMetadata};
 use crate::iceberg_sink::{CommittedDataFile, IcebergSink, MergeRefused, SegmentWriteConfig};
-use crate::index_build::IndexBuild;
-use crate::index_memory::BuildMemory;
-use crate::index_parts::PartLimits;
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
-use crate::index_state::{
-    INDEX_RECORD_VERSION, IndexRecord, IndexState, SegmentIndexes, SidecarKind,
-};
-use crate::indexer::{index_source_rows, needs_build};
+use crate::index_state::{INDEX_RECORD_VERSION, IndexRecord, SegmentIndexes};
+use crate::indexer::index_source_rows;
 use crate::ingestion::live_table::{LiveTableRegistry, get_live_table};
-use crate::inverted_index::{InvertedInput, merge_inverted_indexes};
 use crate::object_storage::ObjectStorageConfig;
-use crate::star_tree::StarTreeConfig;
-use crate::star_tree::builder::StarTreeIndex;
-use crate::star_tree::merge::merge_star_trees;
 
 /// The first and longest wait before a commit of unknown outcome is repeated.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -49,7 +38,7 @@ const COPY_BYTES: u64 = 8 * 1024 * 1024;
 
 /// What merging needs of the engine.
 #[derive(Debug, Clone)]
-pub(crate) struct Merger {
+pub struct Merger {
     pub catalog: Arc<RwLock<Catalog>>,
     pub data_dir: PathBuf,
     pub sink: Arc<IcebergSink>,
@@ -62,56 +51,9 @@ pub(crate) struct Merger {
     pub input_limits: Arc<Mutex<HashMap<String, usize>>>,
 }
 
-/// The indexes a table asks of each file, with the hash of each configuration.
-#[derive(Debug, Clone)]
-struct Wanted {
-    star_tree: Option<(StarTreeConfig, String)>,
-    inverted: Option<(Vec<String>, String)>,
-    range: Option<(Vec<String>, String)>,
-}
-
-impl Wanted {
-    fn of(table: &TableMetadata) -> Result<Self> {
-        let columns = |names: Option<&[String]>, hash: fn(&[String]) -> String| {
-            names
-                .filter(|names| !names.is_empty())
-                .map(|names| (names.to_vec(), hash(names)))
-        };
-        Ok(Self {
-            star_tree: table
-                .star_tree_config()
-                .map(|config| {
-                    let hash = config.config_hash(table.schema())?;
-                    anyhow::Ok((config.clone(), hash))
-                })
-                .transpose()?,
-            inverted: columns(table.inverted_index_columns(), compute_inverted_index_hash),
-            range: columns(table.range_index_columns(), compute_range_index_hash),
-        })
-    }
-
-    /// Whether every index is built for `segment` and matches the settings.
-    fn built(&self, segment: &SegmentMetadata, table_dir: &Path) -> bool {
-        let directory = table_dir.join(&segment.id);
-        let indexes = &segment.indexes;
-        [
-            (
-                self.star_tree.as_ref().map(|(_, hash)| hash),
-                &indexes.star_tree,
-            ),
-            (
-                self.inverted.as_ref().map(|(_, hash)| hash),
-                &indexes.inverted,
-            ),
-            (self.range.as_ref().map(|(_, hash)| hash), &indexes.range),
-        ]
-        .into_iter()
-        .all(|(hash, state)| hash.is_none_or(|hash| !needs_build(state.as_ref(), hash, &directory)))
-    }
-}
-
 /// A table as a merge of it started.
 struct View {
+    name: String,
     table: TableMetadata,
     wanted: Wanted,
     table_dir: PathBuf,
@@ -173,6 +115,7 @@ impl Merger {
             }
         };
         let view = View {
+            name: name.to_owned(),
             wanted: Wanted::of(&table)?,
             table_dir: self.data_dir.join("tables").join(name),
             table,
@@ -206,7 +149,7 @@ impl Merger {
             .map(|segment| segment.id.clone())
             .collect();
         let prepared = match self
-            .prepare(name, &view, chosen, file, maps, &memory, &running.cancel)
+            .prepare(&view, chosen, file, maps, &memory, &running.cancel)
             .await
         {
             Ok(prepared) => prepared,
@@ -262,7 +205,7 @@ impl Merger {
                     .sorted
                     .as_ref()
                     .filter(|sorted| Some(sorted.column.as_str()) == column)
-                    .map(|sorted| sorted.lower.clone()),
+                    .map(|sorted| Lowest(sorted.lower.clone())),
             })
             .collect();
         let share = match self.memory_pool.memory_limit() {
@@ -422,10 +365,8 @@ impl Merger {
 
     /// Merge the inputs' indexes and put the merged file's index folder in
     /// place.
-    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
-        name: &str,
         view: &View,
         chosen: Chosen,
         file: iceberg::spec::DataFile,
@@ -452,7 +393,7 @@ impl Merger {
             sorted,
         } = self
             .sink
-            .sorted_data_file(name, &file, sorted_column.as_deref())
+            .sorted_data_file(&view.name, &file, sorted_column.as_deref())
             .await?;
         let mut segment = SegmentMetadata {
             id,
@@ -466,110 +407,23 @@ impl Merger {
         let rows = index_source_rows(&segment, self.object_store_config.as_deref())?;
         let folder = view.table_dir.join(&segment.id);
         let scratch = self.data_dir.join(INDEX_BUILD_DIR);
-        let table = view.table.clone();
-        let wanted = view.wanted.clone();
-        let table_dir = view.table_dir.clone();
-        let pool = Arc::clone(&self.memory_pool);
-        let cancel = cancel.clone();
-        let destination = folder.clone();
-        let indexes = tokio::task::spawn_blocking(move || {
-            let build_memory = BuildMemory::limited(&pool);
-            let called_off = || {
-                anyhow::ensure!(!cancel.is_cancelled(), "the merge was called off");
-                anyhow::Ok(())
-            };
-            let mut indexes = SegmentIndexes::default();
-            called_off()?;
-            if let Some((config, hash)) = &wanted.star_tree {
-                let trees = segments
-                    .iter()
-                    .map(|input| {
-                        let file = input_index(&table_dir, input, SidecarKind::StarTree)?;
-                        StarTreeIndex::read_from(&file)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let file_name = SidecarKind::StarTree.file_name(None, 1);
-                let output = staging.path().join(&file_name);
-                merge_star_trees(
-                    &trees.iter().collect::<Vec<_>>(),
-                    config,
-                    table.schema(),
-                    &output,
-                    &scratch,
-                    &build_memory,
-                )?;
-                let size = sync(&output)?;
-                indexes.set(
-                    SidecarKind::StarTree,
-                    Some(IndexState::built_now(
-                        hash.clone(),
-                        Some(size),
-                        1,
-                        vec![file_name],
-                    )),
-                );
-            }
-            called_off()?;
-            if let Some((_, hash)) = &wanted.inverted {
-                let files = segments
-                    .iter()
-                    .map(|input| input_index(&table_dir, input, SidecarKind::Inverted))
-                    .collect::<Result<Vec<_>>>()?;
-                let moves: Vec<_> = maps
-                    .iter()
-                    .map(|map| move |rows: RoaringBitmap| moved(map, &rows))
-                    .collect();
-                let inputs: Vec<_> = files
-                    .iter()
-                    .zip(&moves)
-                    .map(|(path, rows)| InvertedInput { path, rows })
-                    .collect();
-                let file_name = SidecarKind::Inverted.file_name(None, 1);
-                let output = staging.path().join(&file_name);
-                let mut writer = BufWriter::new(File::create(&output)?);
-                merge_inverted_indexes(&inputs, &mut writer, &build_memory)?;
-                writer.flush()?;
-                drop(writer);
-                sync(&output)?;
-                indexes.set(
-                    SidecarKind::Inverted,
-                    Some(IndexState::built_now(
-                        hash.clone(),
-                        None,
-                        1,
-                        vec![file_name],
-                    )),
-                );
-            }
-            drop(maps);
-            called_off()?;
-            if let Some((columns, hash)) = &wanted.range {
-                // A range index is built from the merged file, a column at a
-                // time: it holds no more than merging would.
-                IndexBuild {
-                    rows,
-                    schema: table.schema(),
-                    transforms: table.transform_configs(),
-                    limits: PartLimits::for_table(table.settings())?,
-                    scratch: &scratch,
-                    memory: &build_memory,
-                }
-                .range(columns, staging.path(), 1)?;
-                indexes.set(
-                    SidecarKind::Range,
-                    Some(IndexState::built_now(
-                        hash.clone(),
-                        None,
-                        1,
-                        SidecarKind::Range.file_names(columns, 1),
-                    )),
-                );
-            }
-            Ok::<_, anyhow::Error>((staging, indexes))
+        let merging = IndexMerge {
+            segments,
+            maps,
+            wanted: view.wanted.clone(),
+            table: view.table.clone(),
+            table_dir: view.table_dir.clone(),
+            rows,
+            scratch,
+            pool: Arc::clone(&self.memory_pool),
+            cancel: cancel.clone(),
+        };
+        let (staging, indexes) = tokio::task::spawn_blocking(move || {
+            let indexes = merging.write(staging.path())?;
+            anyhow::Ok((staging, indexes))
         })
         .await
         .context("merging the indexes panicked")??;
-        let (staging, indexes) = indexes;
         segment.indexes = indexes;
         IndexRecord {
             version: INDEX_RECORD_VERSION,
@@ -580,8 +434,8 @@ impl Merger {
         }
         .write(staging.path())?;
         std::fs::create_dir_all(&view.table_dir)?;
-        std::fs::rename(staging.path(), &destination)
-            .with_context(|| format!("put the index folder at {}", destination.display()))?;
+        std::fs::rename(staging.path(), &folder)
+            .with_context(|| format!("put the index folder at {}", folder.display()))?;
         File::open(&view.table_dir).and_then(|directory| directory.sync_all())?;
         Ok(Prepared {
             file,
@@ -594,11 +448,13 @@ impl Merger {
     /// settings that shape a file and its indexes. New merge limits apply to
     /// later merges.
     fn unchanged(&self, name: &str, before: &TableMetadata) -> Result<bool> {
-        let catalog = self
+        let now = self
             .catalog
             .read()
-            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-        let Some(now) = catalog.get_table(name) else {
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?
+            .get_table(name)
+            .cloned();
+        let Some(now) = now else {
             return Ok(false);
         };
         let shaping = |table: &TableMetadata| {
@@ -606,7 +462,7 @@ impl Merger {
             settings.merge = None;
             settings.to_properties()
         };
-        Ok(now.table_uuid() == before.table_uuid() && shaping(now)? == shaping(before)?)
+        Ok(now.table_uuid() == before.table_uuid() && shaping(&now)? == shaping(before)?)
     }
 
     /// Remove a merge that will not be committed.
@@ -644,9 +500,8 @@ impl Merger {
                 outcome = commit => outcome,
                 () = running.cancel.cancelled() => break,
             };
-            let error = match outcome {
-                Ok(_) => return Ok(true),
-                Err(error) => error,
+            let Err(error) = outcome else {
+                return Ok(true);
             };
             if error.is::<MergeRefused>() {
                 // The file is already removed.
@@ -687,28 +542,6 @@ impl Merger {
             None => change(),
         }
     }
-}
-
-/// The index file of `kind` that `input` records.
-fn input_index(table_dir: &Path, input: &SegmentMetadata, kind: SidecarKind) -> Result<PathBuf> {
-    let file = input
-        .indexes
-        .get(kind)
-        .and_then(|state| state.files.first())
-        .with_context(|| format!("segment '{}' records no {kind:?} index file", input.id))?;
-    Ok(table_dir.join(&input.id).join(file))
-}
-
-/// An input's rows where they are in the merged file.
-fn moved(map: &RowMap, rows: &RoaringBitmap) -> RoaringBitmap {
-    rows.iter().map(|row| map.position(row)).collect()
-}
-
-/// Make `file` durable and return its size.
-fn sync(file: &Path) -> Result<u64> {
-    let file = File::open(file)?;
-    file.sync_all()?;
-    Ok(file.metadata()?.len())
 }
 
 /// Count `bytes` for a merge in the shared pool, or refuse it.

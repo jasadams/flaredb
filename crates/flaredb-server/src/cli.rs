@@ -209,7 +209,7 @@ pub fn http_address<'a>(
     http.or_else(|| default_http.filter(|_| flight.is_none()))
 }
 
-pub use flaredb_engine::byte_size::{SizeError, parse_memory_size};
+pub use flaredb_engine::byte_size::parse_memory_size;
 
 /// The shared memory pool's size: `--memory-limit` (or its environment
 /// variable), otherwise 75% of the detected memory.
@@ -269,6 +269,8 @@ pub fn resolve_upsert_key_memory(value: Option<&str>, memory_limit: usize) -> Re
 
 #[cfg(test)]
 mod tests {
+    use flaredb_engine::byte_size::SizeError;
+
     use super::*;
 
     #[test]

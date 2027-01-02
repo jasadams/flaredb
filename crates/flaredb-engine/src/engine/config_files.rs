@@ -300,8 +300,9 @@ async fn load_table_config_file<S: std::hash::BuildHasher + Sync>(
     Ok(FileOutcome::Created)
 }
 
-/// Make an existing table's inverted, bloom, star-tree and merge settings those
-/// of its config file, in one Iceberg commit. A file without an `indexConfig`
+/// Make an existing table's index and merge settings those of its config file.
+///
+/// They change in one Iceberg commit. A file without an `indexConfig`
 /// leaves the indexes as they are, and one without a `mergeConfig` the merge
 /// limits. Returns whether anything changed.
 pub async fn sync_index_config_from_file(
