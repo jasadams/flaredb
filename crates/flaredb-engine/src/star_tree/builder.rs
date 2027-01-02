@@ -732,11 +732,11 @@ impl<'a> StarTreeBuilder<'a> {
     /// Build an index and read it back, in a private temporary directory.
     ///
     /// For tests and tools: it builds in the system temporary directory and
-    /// counts no memory. The server uses [`Self::build_file`] or [`Self::build_to`].
+    /// counts no memory. The server builds with [`StarTreeParts`].
     ///
     /// # Errors
     ///
-    /// As [`Self::build_to`].
+    /// The input cannot be indexed with `config`, or a file operation fails.
     pub fn build(batches: &[RecordBatch], config: &StarTreeConfig) -> Result<StarTreeIndex> {
         let directory = tempfile::tempdir().context("create a directory to build in")?;
         let path = directory.path().join("star-tree.idx");
@@ -761,7 +761,7 @@ impl<'a> StarTreeBuilder<'a> {
     ///
     /// The input cannot be indexed with `config`, a file operation fails, or
     /// `memory` refuses.
-    pub fn build_to(
+    pub(crate) fn build_to(
         batches: &[RecordBatch],
         config: &StarTreeConfig,
         output: &Path,
@@ -1054,13 +1054,29 @@ fn merge_one_group(
     states: &[u8],
     ends: &[usize],
 ) -> Result<()> {
+    merge_states(layout, accumulators, states, ends, &vec![0; ends.len()], 1)?;
+    Ok(())
+}
+
+/// Merge the states in `states`, ending at each of `ends`, into the groups
+/// `groups` names, of `total`. Returns the states as the columns that were
+/// merged, for the caller to count.
+pub(super) fn merge_states(
+    layout: &RecordLayout,
+    accumulators: &mut Accumulators,
+    states: &[u8],
+    ends: &[usize],
+    groups: &[usize],
+    total: usize,
+) -> Result<Vec<ArrayRef>> {
     let mut start = 0;
     let arrays = layout.decode(ends.iter().map(|&end| {
         let state = &states[start..end];
         start = end;
         state
     }))?;
-    accumulators.merge(&arrays, &vec![0; ends.len()], 1)
+    accumulators.merge(&arrays, groups, total)?;
+    Ok(arrays)
 }
 
 fn read_dimensions(row: &[u8], ids: &mut [i32]) {

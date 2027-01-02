@@ -666,9 +666,8 @@ fn sorted_chunk(
 }
 
 /// Sort dictionary-encoded batches by `column` and return sorted chunks that
-/// stay dictionary-encoded. The writer casts each chunk as it writes it; only
-/// sidecars need a plain-text copy, which the caller builds one chunk at a
-/// time. Only the sort key is merged; the segment's other columns are taken
+/// stay dictionary-encoded. The writer casts each chunk as it writes it, and an
+/// index build converts the columns it reads, a part at a time. Only the sort key is merged; the segment's other columns are taken
 /// row by row from their original batches.
 fn sorted_table_batches(batches: &[RecordBatch], column: &str) -> Result<Vec<RecordBatch>> {
     if batches.is_empty() {

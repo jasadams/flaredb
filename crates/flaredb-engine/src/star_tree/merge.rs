@@ -8,21 +8,25 @@
 //! projections rather than rebuilding them from rows.
 //!
 //! [`StarTreeParts`] builds a tree from rows a part at a time: each part is
-//! sorted and aggregated into base rows on disk, and no more of a part stays in
-//! memory than its dictionaries. [`merge_star_trees`] does the same from
-//! finished trees, without reading any rows.
+//! sorted and aggregated into base rows on disk, and what stays in memory of a
+//! part is where its value IDs fall in the union of the parts' values.
+//! [`merge_star_trees`] does the same from finished trees, without reading any
+//! rows.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use datafusion::arrow::array::{Array, ArrayRef};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::row::Rows;
 
 use super::builder::{
     BLOCK_ROWS, BaseFile, DOCS_PER_CHUNK, StarTreeIndex, TreeShape, aggregate_part, append,
-    build_from_base,
+    build_from_base, merge_states,
 };
 use super::config::StarTreeConfig;
 use super::dictionary::DimensionDictionary;
@@ -30,6 +34,16 @@ use super::records::{BUFFER_BYTES, Extent, RecordFile, RecordLayout, RowCursor};
 use super::state::{self, Accumulators};
 use crate::index_memory::{BuildMemory, Held};
 use crate::index_staging::IndexStaging;
+
+/// One part's base rows, closed on disk until the merge.
+#[derive(Debug)]
+struct Part {
+    path: PathBuf,
+    rows: Extent,
+    num_docs: i32,
+    /// For each dimension, the [`DictionaryUnion`] number of each of its IDs.
+    ids: Vec<Vec<i32>>,
+}
 
 /// A star-tree being built from its rows a part at a time.
 ///
@@ -39,9 +53,8 @@ pub struct StarTreeParts<'a> {
     config: &'a StarTreeConfig,
     staging: IndexStaging,
     memory: &'a BuildMemory,
-    parts: Vec<BaseFile>,
-    /// The parts' dictionaries, which stay in memory until they are merged.
-    held: Held,
+    parts: Vec<Part>,
+    dictionaries: DictionaryUnion,
     shape: Option<TreeShape>,
 }
 
@@ -62,7 +75,7 @@ impl<'a> StarTreeParts<'a> {
             staging: IndexStaging::new_in(scratch)?,
             memory,
             parts: Vec::new(),
-            held: memory.buffer(),
+            dictionaries: DictionaryUnion::new(memory),
             shape: None,
         })
     }
@@ -82,7 +95,7 @@ impl<'a> StarTreeParts<'a> {
             .staging
             .path()
             .join(format!("part-{}", self.parts.len()));
-        let (mut part, shape) = aggregate_part(batches, self.config, &path, self.memory)?;
+        let (part, shape) = aggregate_part(batches, self.config, &path, self.memory)?;
         match &self.shape {
             None => self.shape = Some(shape),
             Some(first) => ensure!(
@@ -90,15 +103,16 @@ impl<'a> StarTreeParts<'a> {
                 "star-tree parts hold different metric types"
             ),
         }
-        part.records.release_buffer()?;
-        self.parts.push(part);
-        self.held.set(
-            self.parts
-                .iter()
-                .flat_map(|part| &part.dictionaries)
-                .map(DimensionDictionary::estimated_byte_size)
-                .sum(),
-        )
+        let ids = self.dictionaries.add(&part.dictionaries)?;
+        // Closed, so that a build of many parts holds no file or buffer of each.
+        part.records.close(part.rows)?;
+        self.parts.push(Part {
+            path,
+            rows: part.rows,
+            num_docs: part.num_docs,
+            ids,
+        });
+        Ok(())
     }
 
     /// Merge the parts and write the index file at `output`.
@@ -112,22 +126,32 @@ impl<'a> StarTreeParts<'a> {
             staging,
             memory,
             mut parts,
-            held,
+            dictionaries,
             shape,
         } = self;
         let shape = shape.context("no rows to aggregate")?;
+        let merged = dictionaries.finish()?;
         let base = if parts.len() == 1 {
-            parts.pop().context("no rows to aggregate")?
+            // A part's IDs are already the merged ones.
+            let part = parts.pop().context("no rows to aggregate")?;
+            BaseFile {
+                records: RecordFile::reopen(&part.path)?,
+                rows: part.rows,
+                num_docs: part.num_docs,
+                dictionaries: merged.dictionaries,
+            }
         } else {
             let layout =
                 RecordLayout::new(config.dimensions_split_order.len(), &shape.state_schema)?;
-            let sources = parts
-                .into_iter()
-                .map(|part| Ok(Box::new(FileRows::new(part, &layout)?) as Box<dyn BaseRows>))
-                .collect::<Result<Vec<_>>>()?;
-            merge_base_rows(sources, &shape, &staging.path().join("merged"), memory)?
+            let mut sources = Vec::with_capacity(parts.len());
+            let mut maps = Vec::with_capacity(parts.len());
+            for part in parts {
+                maps.push(merged.map(&part.ids)?);
+                sources.push(Box::new(FileRows::new(part, &layout)?) as Box<dyn BaseRows>);
+            }
+            let output = staging.path().join("merged");
+            merge_base_rows(sources, maps, merged.dictionaries, &shape, &output, memory)?
         };
-        drop(held);
         build_from_base(base, &shape, config, output, staging.path(), memory)
     }
 
@@ -217,11 +241,29 @@ pub fn merge_star_trees(
     let layout = RecordLayout::new(config.dimensions_split_order.len(), &shape.state_schema)?;
     let held = memory.buffer();
     held.set(inputs.iter().map(|i| i.estimated_byte_size()).sum())?;
+    let mut dictionaries = DictionaryUnion::new(memory);
+    let ids = inputs
+        .iter()
+        .map(|input| dictionaries.add(&input.dictionaries))
+        .collect::<Result<Vec<_>>>()?;
+    let merged = dictionaries.finish()?;
+    let maps = ids
+        .iter()
+        .map(|ids| merged.map(ids))
+        .collect::<Result<Vec<_>>>()?;
     let sources = inputs
         .iter()
         .map(|&input| Box::new(TreeRows::new(input, &layout)) as Box<dyn BaseRows + '_>)
         .collect();
-    let base = merge_base_rows(sources, &shape, &staging.path().join("merged"), memory)?;
+    let output_rows = staging.path().join("merged");
+    let base = merge_base_rows(
+        sources,
+        maps,
+        merged.dictionaries,
+        &shape,
+        &output_rows,
+        memory,
+    )?;
     build_from_base(base, &shape, config, output, staging.path(), memory)
 }
 
@@ -229,7 +271,6 @@ pub fn merge_star_trees(
 
 /// One input of a merge: base rows in dimension order.
 trait BaseRows {
-    fn dictionaries(&self) -> &[DimensionDictionary];
     /// Move to the next row. `false` once there is none.
     fn advance(&mut self) -> Result<bool>;
     /// The current row's dictionary ID for `dimension`.
@@ -238,33 +279,31 @@ trait BaseRows {
     fn state(&self) -> &[u8];
 }
 
-/// The base rows of a part, in its record file.
+/// The base rows of a part, in its record file, which is opened for each window
+/// read so that a merge of many parts holds no file of each.
 struct FileRows<'a> {
-    file: std::fs::File,
+    path: PathBuf,
     cursor: RowCursor,
     layout: &'a RecordLayout,
-    dictionaries: Vec<DimensionDictionary>,
 }
 
 impl<'a> FileRows<'a> {
-    fn new(part: BaseFile, layout: &'a RecordLayout) -> Result<Self> {
-        let (file, cursor) = part.records.into_rows(part.rows)?;
+    fn new(part: Part, layout: &'a RecordLayout) -> Result<Self> {
+        let cursor = RecordFile::reopen(&part.path)?.close(part.rows)?;
         Ok(Self {
-            file,
+            path: part.path,
             cursor,
             layout,
-            dictionaries: part.dictionaries,
         })
     }
 }
 
 impl BaseRows for FileRows<'_> {
-    fn dictionaries(&self) -> &[DimensionDictionary] {
-        &self.dictionaries
-    }
-
     fn advance(&mut self) -> Result<bool> {
-        self.cursor.advance(self.layout, &self.file)
+        let path = &self.path;
+        self.cursor.advance(self.layout, |bytes, at| {
+            File::open(path)?.read_exact_at(bytes, at)
+        })
     }
 
     fn id(&self, dimension: usize) -> i32 {
@@ -302,10 +341,6 @@ impl<'a> TreeRows<'a> {
 }
 
 impl BaseRows for TreeRows<'_> {
-    fn dictionaries(&self) -> &[DimensionDictionary] {
-        &self.tree.dictionaries
-    }
-
     fn advance(&mut self) -> Result<bool> {
         let end = usize::try_from(
             self.tree
@@ -345,79 +380,190 @@ impl BaseRows for TreeRows<'_> {
 
 // ─── Merge ──────────────────────────────────────────────────────────────
 
-/// The dictionary of each dimension, and for each input and dimension the new ID
-/// of each of its IDs.
-type MergedDictionaries = (Vec<DimensionDictionary>, Vec<Vec<Vec<i32>>>);
+/// Stands for NULL in the [`DictionaryUnion`] numbers of a dictionary's IDs.
+const NULL_NUMBER: i32 = -1;
 
-/// One dictionary per dimension holding every input's values, and for each
-/// input and dimension the new ID of each of its IDs (NULL's last).
-fn merge_dictionaries(sources: &[Box<dyn BaseRows + '_>]) -> Result<MergedDictionaries> {
-    let first = sources.first().context("nothing to merge")?.dictionaries();
-    let mut merged = Vec::with_capacity(first.len());
-    let mut maps = vec![Vec::with_capacity(first.len()); sources.len()];
-    for (dimension, kind) in first.iter().enumerate() {
-        let all = || {
-            sources
-                .iter()
-                .map(|source| &source.dictionaries()[dimension])
-        };
-        ensure!(
-            all().all(|d| d.data_type() == kind.data_type()),
-            "dimension '{}' differs in type between parts",
-            kind.column_name()
-        );
-        let has_null = all().any(DimensionDictionary::has_null);
-        let dictionary = if kind.utf8_values().is_some() {
-            DimensionDictionary::from_values(
-                kind.column_name(),
-                all()
-                    .filter_map(DimensionDictionary::utf8_values)
-                    .flatten()
-                    .cloned(),
-            )?
-        } else {
-            DimensionDictionary::from_keys(
-                kind.column_name(),
-                kind.data_type(),
-                all()
-                    .filter_map(DimensionDictionary::int_keys)
-                    .flatten()
-                    .copied(),
-            )?
-        }
-        .with_null(has_null);
-        for (map, old) in maps.iter_mut().zip(all()) {
-            let mut ids = Vec::with_capacity(old.cardinality());
-            if let (Some(values), Some(new)) = (old.utf8_values(), dictionary.utf8_values()) {
-                for value in values {
-                    let id = new
-                        .binary_search(value)
-                        .ok()
-                        .context("a merged dictionary lost a value")?;
-                    ids.push(i32::try_from(id)?);
-                }
-            } else {
-                let new = dictionary.int_keys().context("dictionary kinds differ")?;
-                for key in old.int_keys().context("dictionary kinds differ")? {
-                    let id = new
-                        .binary_search(key)
-                        .ok()
-                        .context("a merged dictionary lost a value")?;
-                    ids.push(i32::try_from(id)?);
-                }
-            }
-            if old.has_null() {
-                ids.push(
-                    dictionary
-                        .null_id()
-                        .context("a merged dictionary lost NULL")?,
-                );
-            }
-            map.push(ids);
-        }
-        merged.push(dictionary);
+/// The values of several dictionaries of each dimension, each held once and
+/// numbered in the order first seen. What an input keeps of its dictionaries is
+/// the number of each of its IDs.
+#[derive(Debug)]
+struct DictionaryUnion {
+    dimensions: Vec<UnionDimension>,
+    held: Held,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct UnionDimension {
+    column: String,
+    data_type: DataType,
+    has_null: bool,
+    values: UnionValues,
+}
+
+#[derive(Debug)]
+enum UnionValues {
+    Utf8(HashMap<String, i32>),
+    Int(HashMap<i64, i32>),
+}
+
+/// The merged dictionaries, and where each union number falls in them.
+struct MergedDictionaries {
+    dictionaries: Vec<DimensionDictionary>,
+    /// For each dimension, the merged ID of each union number.
+    ids: Vec<Vec<i32>>,
+}
+
+impl MergedDictionaries {
+    /// The merged ID of each ID of an input whose union numbers are `numbers`.
+    fn map(&self, numbers: &[Vec<i32>]) -> Result<Vec<Vec<i32>>> {
+        numbers
+            .iter()
+            .zip(&self.ids)
+            .zip(&self.dictionaries)
+            .map(|((numbers, ids), dictionary)| {
+                numbers
+                    .iter()
+                    .map(|&number| {
+                        if number == NULL_NUMBER {
+                            dictionary
+                                .null_id()
+                                .context("a merged dictionary lost NULL")
+                        } else {
+                            ids.get(usize::try_from(number)?)
+                                .copied()
+                                .context("a merged dictionary lost a value")
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
     }
-    Ok((merged, maps))
+}
+
+/// What one value of a union takes besides a string's bytes: its map entry.
+const ENTRY_BYTES: usize = 48;
+
+impl DictionaryUnion {
+    fn new(memory: &BuildMemory) -> Self {
+        Self {
+            dimensions: Vec::new(),
+            held: memory.buffer(),
+            bytes: 0,
+        }
+    }
+
+    /// Take in one input's dictionaries. Returns the number of each of their
+    /// IDs, in ID order (NULL's last).
+    fn add(&mut self, dictionaries: &[DimensionDictionary]) -> Result<Vec<Vec<i32>>> {
+        if self.dimensions.is_empty() {
+            self.dimensions = dictionaries
+                .iter()
+                .map(|dictionary| UnionDimension {
+                    column: dictionary.column_name().to_owned(),
+                    data_type: dictionary.data_type(),
+                    has_null: false,
+                    values: if dictionary.utf8_values().is_some() {
+                        UnionValues::Utf8(HashMap::new())
+                    } else {
+                        UnionValues::Int(HashMap::new())
+                    },
+                })
+                .collect();
+        }
+        ensure!(
+            dictionaries.len() == self.dimensions.len(),
+            "inputs differ in their number of dimensions"
+        );
+        let mut all = Vec::with_capacity(dictionaries.len());
+        for (dimension, dictionary) in self.dimensions.iter_mut().zip(dictionaries) {
+            ensure!(
+                dimension.data_type == dictionary.data_type(),
+                "dimension '{}' differs in type between parts",
+                dimension.column
+            );
+            let mut numbers = Vec::with_capacity(dictionary.cardinality());
+            match &mut dimension.values {
+                UnionValues::Utf8(values) => {
+                    for value in dictionary
+                        .utf8_values()
+                        .context("dictionary kinds differ")?
+                    {
+                        let number = if let Some(&number) = values.get(value) {
+                            number
+                        } else {
+                            let number = i32::try_from(values.len())?;
+                            self.bytes += value.len() + ENTRY_BYTES;
+                            values.insert(value.clone(), number);
+                            number
+                        };
+                        numbers.push(number);
+                    }
+                }
+                UnionValues::Int(values) => {
+                    for &key in dictionary.int_keys().context("dictionary kinds differ")? {
+                        let next = i32::try_from(values.len())?;
+                        let number = *values.entry(key).or_insert(next);
+                        if number == next {
+                            self.bytes += ENTRY_BYTES;
+                        }
+                        numbers.push(number);
+                    }
+                }
+            }
+            if dictionary.has_null() {
+                dimension.has_null = true;
+                numbers.push(NULL_NUMBER);
+            }
+            self.bytes += numbers.len() * std::mem::size_of::<i32>();
+            all.push(numbers);
+        }
+        self.held.set(self.bytes)?;
+        Ok(all)
+    }
+
+    /// One dictionary per dimension holding every input's values.
+    fn finish(self) -> Result<MergedDictionaries> {
+        let mut dictionaries = Vec::with_capacity(self.dimensions.len());
+        let mut ids = Vec::with_capacity(self.dimensions.len());
+        for dimension in self.dimensions {
+            let (dictionary, merged) = match dimension.values {
+                UnionValues::Utf8(values) => {
+                    let mut sorted: Vec<(String, i32)> = values.into_iter().collect();
+                    sorted.sort_unstable();
+                    let merged = ids_by_number(sorted.iter().map(|&(_, number)| number))?;
+                    let dictionary = DimensionDictionary::from_values(
+                        &dimension.column,
+                        sorted.into_iter().map(|(value, _)| value),
+                    )?;
+                    (dictionary, merged)
+                }
+                UnionValues::Int(values) => {
+                    let mut sorted: Vec<(i64, i32)> = values.into_iter().collect();
+                    sorted.sort_unstable();
+                    let merged = ids_by_number(sorted.iter().map(|&(_, number)| number))?;
+                    let dictionary = DimensionDictionary::from_keys(
+                        &dimension.column,
+                        dimension.data_type,
+                        sorted.into_iter().map(|(key, _)| key),
+                    )?;
+                    (dictionary, merged)
+                }
+            };
+            dictionaries.push(dictionary.with_null(dimension.has_null));
+            ids.push(merged);
+        }
+        Ok(MergedDictionaries { dictionaries, ids })
+    }
+}
+
+/// Given the union numbers in merged ID order, the merged ID of each number.
+fn ids_by_number(numbers: impl ExactSizeIterator<Item = i32>) -> Result<Vec<i32>> {
+    let mut ids = vec![0; numbers.len()];
+    for (id, number) in numbers.enumerate() {
+        ids[usize::try_from(number)?] = i32::try_from(id)?;
+    }
+    Ok(ids)
 }
 
 /// The inputs of a merge, ordered by their current rows' merged IDs.
@@ -486,11 +632,12 @@ impl Heads<'_> {
 /// values, in a new file at `path`.
 fn merge_base_rows(
     sources: Vec<Box<dyn BaseRows + '_>>,
+    maps: Vec<Vec<Vec<i32>>>,
+    dictionaries: Vec<DimensionDictionary>,
     shape: &TreeShape,
     path: &Path,
     memory: &BuildMemory,
 ) -> Result<BaseFile> {
-    let (dictionaries, maps) = merge_dictionaries(&sources)?;
     let width = dictionaries.len();
     let fixed = memory.buffer();
     // The dictionaries and ID maps, each input's read window and the write
@@ -591,13 +738,14 @@ impl Output {
         if self.ends.is_empty() {
             return Ok(());
         }
-        let mut start = 0;
-        let arrays = self.layout.decode(self.ends.iter().map(|&end| {
-            let state = &self.states[start..end];
-            start = end;
-            state
-        }))?;
-        self.accumulators.merge(&arrays, &self.groups, self.total)?;
+        let arrays = merge_states(
+            &self.layout,
+            &mut self.accumulators,
+            &self.states,
+            &self.ends,
+            &self.groups,
+            self.total,
+        )?;
         self.held.set(
             self.states.capacity()
                 + arrays

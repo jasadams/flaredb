@@ -52,7 +52,7 @@ impl IndexBuild<'_> {
 
     /// Build the inverted index file of `columns` at `path`.
     pub(crate) fn inverted(&self, names: &[String], path: &Path) -> Result<()> {
-        let columns = Columns::new(names.iter().cloned(), Some(self.schema), None);
+        let columns = Columns::new(names.iter().cloned(), Some(self.schema), self.transforms);
         let mut parts = InvertedParts::new(names, self.scratch, self.memory)?;
         for_each_part(
             self.rows.open(&columns)?,
@@ -81,7 +81,7 @@ impl IndexBuild<'_> {
         generation: u64,
     ) -> Result<()> {
         for name in names {
-            let columns = Columns::new([name.clone()], Some(self.schema), None);
+            let columns = Columns::new([name.clone()], Some(self.schema), self.transforms);
             let held = self.memory.buffer();
 
             let mut bounds: Option<(i64, i64)> = None;
@@ -389,5 +389,9 @@ mod tests {
             tree.dictionaries[0].utf8_values().unwrap(),
             ["1970-01-01", "1970-01-02"]
         );
+
+        let path = directory.path().join("inverted.idx");
+        build.inverted(&["date".to_owned()], &path).unwrap();
+        assert_eq!(rows_in_file(&path, "date", "1970-01-02"), Some(vec![1, 2]));
     }
 }

@@ -210,25 +210,35 @@ impl RecordFile {
     ) -> Result<()> {
         self.flush_before(extent)?;
         let mut cursor = RowCursor::new(extent);
-        while cursor.advance(layout, &self.file)? {
+        while cursor.advance(layout, |bytes, at| self.file.read_exact_at(bytes, at))? {
             visit(cursor.row())?;
         }
         Ok(())
     }
 
-    /// Write out what is buffered and give the buffer back, until the next
-    /// append.
-    pub(super) fn release_buffer(&mut self) -> Result<()> {
+    /// Write out what is buffered and close the file, returning the rows of
+    /// `extent` to be read once nothing more will be appended.
+    pub(super) fn close(mut self, extent: Extent) -> Result<RowCursor> {
         self.flush()?;
-        self.buffer = Vec::new();
-        Ok(())
+        Ok(RowCursor::new(extent))
     }
 
-    /// The file and the rows of `extent` in it, to be read one row at a time
-    /// once nothing more will be appended. The write buffer is given back.
-    pub(super) fn into_rows(mut self, extent: Extent) -> Result<(File, RowCursor)> {
-        self.flush()?;
-        Ok((self.file, RowCursor::new(extent)))
+    /// The closed record file at `path`, to append to and read again.
+    pub(super) fn reopen(path: &Path) -> Result<Self> {
+        let file = File::options()
+            .read(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open star-tree record file {}", path.display()))?;
+        let written = file
+            .metadata()
+            .context("size of the star-tree record file")?
+            .len();
+        Ok(Self {
+            file,
+            buffer: Vec::with_capacity(BUFFER_BYTES),
+            written,
+        })
     }
 }
 
@@ -255,7 +265,12 @@ impl RowCursor {
     }
 
     /// Move to the next row. `false` at the end of the range.
-    pub(super) fn advance(&mut self, layout: &RecordLayout, file: &File) -> Result<bool> {
+    /// `read` fills a buffer from an offset of the file.
+    pub(super) fn advance(
+        &mut self,
+        layout: &RecordLayout,
+        read: impl FnOnce(&mut [u8], u64) -> std::io::Result<()> + Copy,
+    ) -> Result<bool> {
         let mut consumed = self.current.end;
         loop {
             if let Some(length) = layout.row_length(&self.window[consumed..]) {
@@ -276,8 +291,7 @@ impl RowCursor {
             let held = self.window.len();
             let take = usize::try_from((self.end - self.next).min(BUFFER_BYTES as u64))?;
             self.window.resize(held + take, 0);
-            file.read_exact_at(&mut self.window[held..], self.next)
-                .context("read star-tree record file")?;
+            read(&mut self.window[held..], self.next).context("read star-tree record file")?;
             self.next += take as u64;
         }
     }

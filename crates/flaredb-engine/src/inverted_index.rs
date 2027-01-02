@@ -949,25 +949,6 @@ fn add_array_to_value_map(
 }
 
 /// Build the inverted index of `batches` as one part ([`InvertedParts`]) into
-/// `file_name` in `directory`.
-///
-/// For tests and tools: it counts no memory. The server builds with
-/// [`InvertedParts`].
-///
-/// # Errors
-/// As [`InvertedParts::add`] and [`InvertedParts::publish`].
-pub fn build_and_write(
-    directory: &Path,
-    batches: &[RecordBatch],
-    columns: &[String],
-    file_name: &str,
-) -> Result<()> {
-    let memory = BuildMemory::unbounded();
-    let mut parts = InvertedParts::new(columns, directory, &memory)?;
-    parts.add(batches)?;
-    parts.publish(&directory.join(file_name))
-}
-
 /// Check if a data type is supported for inverted indexing.
 pub const fn is_indexable_type(dt: &DataType) -> bool {
     matches!(
@@ -1039,6 +1020,18 @@ mod tests {
             &[8_000_000, 4_000_000, 3_700_000, 8_000_000],
             &[783.0, 1302.0, 891.0, 783.0],
         )
+    }
+
+    fn build_and_write(
+        directory: &Path,
+        batches: &[RecordBatch],
+        columns: &[String],
+        file_name: &str,
+    ) -> Result<()> {
+        let memory = BuildMemory::unbounded();
+        let mut parts = InvertedParts::new(columns, directory, &memory)?;
+        parts.add(batches)?;
+        parts.publish(&directory.join(file_name))
     }
 
     fn written(batches: &[RecordBatch], columns: &[&str]) -> (TempDir, PathBuf) {

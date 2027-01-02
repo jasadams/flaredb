@@ -311,8 +311,7 @@ fn build_target_segment_with_inverted_index(seg_dir: &Path) -> TargetSegment {
     let sidecar = flaredb_engine::index_state::SidecarKind::Inverted;
     let generation = 1;
     let filename = sidecar.file_name(None, generation);
-    flaredb_engine::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns, &filename)
-        .expect("build inverted index");
+    crate::common::write_inverted_index(seg_dir, &[batch], &inv_columns, &filename);
     let indexes = flaredb_engine::index_state::SegmentIndexes {
         inverted: Some(flaredb_engine::index_state::IndexState::built_now(
             flaredb_engine::catalog::compute_inverted_index_hash(&inv_columns),

@@ -24,7 +24,6 @@ use flaredb_engine::index_cache::{BloomFilterCache, InvertedIndexCache, StarTree
 use flaredb_engine::query_path::{QueryPath, extract_query_path};
 use flaredb_engine::schema_provider::OlapSchema;
 use flaredb_engine::session::{SessionParts, build_session};
-use flaredb_engine::star_tree::builder::StarTreeBuilder;
 use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use flaredb_engine::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use flaredb_engine::star_tree::planner::StarTreePlanner;
@@ -711,14 +710,15 @@ async fn upload_foreign_artifact(
         .suffix(".idx")
         .tempfile()
         .expect("temp artifact");
-    StarTreeBuilder::build_to(
-        batches,
+    let memory = flaredb_engine::index_memory::BuildMemory::unbounded();
+    let mut parts = flaredb_engine::star_tree::merge::StarTreeParts::new(
         config,
-        tmp.path(),
         &std::env::temp_dir(),
-        &flaredb_engine::index_memory::BuildMemory::unbounded(),
+        &memory,
     )
-    .expect("build artifact index");
+    .expect("create the index staging directory");
+    parts.add(batches).expect("index the rows");
+    parts.finish(tmp.path()).expect("build artifact index");
     let bytes = std::fs::read(tmp.path()).expect("read artifact");
     flaredb_engine::object_storage::put_object_bytes(s3, key, bytes)
         .await

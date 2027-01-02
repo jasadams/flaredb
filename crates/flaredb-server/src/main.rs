@@ -2060,13 +2060,16 @@ mod tests {
         // Build the REAL inverted index file the same way the indexer does.
         let inverted_filename =
             flaredb_engine::index_state::SidecarKind::Inverted.file_name(None, 1);
-        flaredb_engine::inverted_index::build_and_write(
-            &seg_dir,
-            std::slice::from_ref(&batch),
-            columns,
-            &inverted_filename,
-        )
-        .expect("build inverted index");
+        let memory = flaredb_engine::index_memory::BuildMemory::unbounded();
+        let mut parts =
+            flaredb_engine::inverted_index::InvertedParts::new(columns, &seg_dir, &memory)
+                .expect("create the index staging directory");
+        parts
+            .add(std::slice::from_ref(&batch))
+            .expect("index the rows");
+        parts
+            .publish(&seg_dir.join(&inverted_filename))
+            .expect("write the inverted index");
         assert!(
             seg_dir.join(&inverted_filename).exists(),
             "the recorded inverted index must exist before save/reload"

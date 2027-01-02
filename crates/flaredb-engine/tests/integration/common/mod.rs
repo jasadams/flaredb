@@ -862,6 +862,23 @@ impl HarnessBuilder {
     }
 }
 
+/// Build the inverted index file `file_name` of `columns` from `batches`, which
+/// are the rows of the data file in its order.
+pub fn write_inverted_index(
+    directory: &Path,
+    batches: &[RecordBatch],
+    columns: &[String],
+    file_name: &str,
+) {
+    let memory = flaredb_engine::index_memory::BuildMemory::unbounded();
+    let mut parts = flaredb_engine::inverted_index::InvertedParts::new(columns, directory, &memory)
+        .expect("create the index staging directory");
+    parts.add(batches).expect("index the rows");
+    parts
+        .publish(&directory.join(file_name))
+        .expect("write the inverted index");
+}
+
 pub fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, content).expect("write CSV");
