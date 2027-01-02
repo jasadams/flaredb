@@ -178,7 +178,8 @@ impl Node {
     }
 }
 
-/// Make the star-tree build fail, and put it right again.
+/// Make every build that needs temporary files (star-tree and inverted) fail,
+/// and put it right again.
 fn block_star_tree(dir: &Path) -> impl FnOnce() + use<> {
     let scratch = dir.join(".index-builds");
     std::fs::write(&scratch, "in the way").unwrap();
@@ -294,7 +295,7 @@ async fn an_index_that_builds_is_used_while_another_one_is_missing() {
         "t",
         TableSettings {
             star_tree: Some(star_tree()),
-            inverted_columns: Some(vec!["name".to_owned()]),
+            range_columns: Some(vec!["seq".to_owned()]),
             ..Default::default()
         },
     )
@@ -304,19 +305,12 @@ async fn an_index_that_builds_is_used_while_another_one_is_missing() {
     let loaded = node.load("t", "1,a,1\n2,b,2\n3,a,3\n").await.unwrap();
     assert_eq!(loaded, (3, vec![SidecarKind::StarTree]));
 
-    assert!(node.segments("t")[0].indexes.inverted.is_some());
-    let (ctx, inverted, _) = common::create_test_session_with_bitmaps(
-        &node.catalog,
-        &node.dir,
-        None,
-        None,
-        None,
-        Arc::clone(&node.sink),
-        Arc::clone(&node.registries.bitmaps),
-    );
-    let filtered = "SELECT id FROM t WHERE name = 'a' ORDER BY id";
-    assert_eq!(common::query_rows(&ctx, filtered).await, ["1", "3"]);
-    assert!(inverted.miss_count() > 0, "the inverted index is read");
+    assert!(node.segments("t")[0].indexes.range.is_some());
+    let range = Arc::new(RangeIndexCache::new(1 << 20));
+    let (ctx, _) = node.session(Some(Arc::clone(&range)));
+    let filtered = "SELECT id FROM t WHERE seq > 1 ORDER BY id";
+    assert_eq!(common::query_rows(&ctx, filtered).await, ["2", "3"]);
+    assert!(range.miss_count() > 0, "the range index is read");
 }
 
 /// A failing job holds up nothing else, and goes away with its configuration.
