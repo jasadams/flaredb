@@ -623,15 +623,15 @@ async fn crash_after_the_commit_before_the_publish(kind: Kind) {
     // A task that did not know the commit happened seals the same offsets
     // again: the sink recognises the segment and commits nothing.
     restarted.append(&[], &[], 0);
-    drop(meta);
     let again = seal_with(
         &restarted.sink,
         SealSpec::new(&dir, TABLE, schema(), second_rows(kind), 0, 19),
     )
     .await;
     assert_eq!(
-        again.id,
-        flaredb_engine::ingestion::flush::streaming_segment_id(TABLE, 0, 19)
+        (again.id, again.parquet_location),
+        (meta.id, meta.parquet_location),
+        "the retried seal takes the committed file's name"
     );
     assert_eq!(restarted.snapshot().await, committed_at, "no second commit");
     assert_eq!(restarted.rows().await, after_both(kind));

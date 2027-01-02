@@ -310,7 +310,7 @@ impl SealedPublication<'_> {
         let file = view
             .data_files
             .iter()
-            .find(|file| file.segment_id == meta.id)
+            .find(|file| file.id == meta.id)
             .context("sealed segment missing from committed generation")?;
         Ok(Some(view.read_pk_batches(file, &columns).await?))
     }

@@ -259,10 +259,12 @@ mod tests {
             .segments()[0]
             .clone();
         assert_eq!(segment.row_count, 3);
+        let committed = sink.committed_segment_ids("events").await;
         assert!(
-            ulid::Ulid::from_string(&segment.id).is_ok(),
-            "a loaded segment's id is a ULID: {}",
-            segment.id
+            committed
+                .iter()
+                .all(|id| ulid::Ulid::from_string(id).is_ok()),
+            "a load's commit id is a ULID: {committed:?}"
         );
         let files = sink.committed_data_files("events").await.unwrap();
         assert_eq!(files.len(), 1);

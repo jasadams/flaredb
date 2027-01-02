@@ -1,0 +1,10 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT COUNT(*) FROM sales WHERE country = 'DE'"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    StarTreeStatsExec
+      CooperativeExec
+        StarTreeStateExec: table=sales, segments=1, indexed=1

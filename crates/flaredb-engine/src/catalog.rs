@@ -147,8 +147,8 @@ impl FieldDef {
 /// Metadata for a single immutable segment within a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentMetadata {
-    /// Segment identifier. Streaming segments use
-    /// `{table_name}__p{partition}__o{latest_offset}`; `.load` segments a ULID.
+    /// The segment's identity and the name of its index folder: its data file's
+    /// name without the extension.
     pub id: String,
     /// Number of rows in this segment's Parquet file.
     pub row_count: usize,

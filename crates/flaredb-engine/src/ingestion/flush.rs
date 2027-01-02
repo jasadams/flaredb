@@ -100,9 +100,10 @@ pub struct SealInput<'a> {
     pub schema: SchemaRef,
     /// Sidecar indexes to build.
     pub indexes: SealIndexConfig<'a>,
-    /// The segment's identity: the Iceberg commit's idempotency key and the
-    /// name of its sidecar directory. A streaming seal uses
-    /// [`streaming_segment_id`]; `.load` uses a ULID.
+    /// The Iceberg commit's idempotency key, recorded in its snapshot so a
+    /// retried save is not committed twice. A streaming seal uses
+    /// [`streaming_segment_id`]; `.load` uses a ULID. The published segment is
+    /// named by its data file, not by this.
     pub segment_id: String,
     /// The offset watermark stamped into the commit's snapshot. A segment with
     /// no source offsets (`.load`) carries an empty one.
@@ -150,7 +151,7 @@ pub struct IndexFailure {
     pub config_hash: String,
 }
 
-/// The id of the segment a streaming seal makes from `table`'s `partition`, up to
+/// The commit id of the segment a streaming seal makes from `table`'s `partition`, up to
 /// `latest_offset`: replaying the same source messages names the same segment.
 #[must_use]
 pub fn streaming_segment_id(table_name: &str, partition: i32, latest_offset: i64) -> String {
@@ -235,7 +236,7 @@ pub async fn seal_segment(
     let target = SidecarTarget {
         data_dir,
         table_name,
-        segment_id: &segment_id,
+        segment_id: &data_file.id,
         parquet_location: &data_file.url,
         row_count,
         native_uuid,
@@ -261,7 +262,7 @@ pub async fn seal_segment(
 
     Ok(Some(SealedSegment {
         metadata: SegmentMetadata {
-            id: segment_id,
+            id: data_file.id,
             row_count,
             size_bytes: data_file.size_bytes,
             parquet_location: data_file.url,
@@ -898,7 +899,12 @@ mod tests {
         )
         .await;
 
-        assert_eq!(meta.id, "events__p0__o10", "deterministic segment id");
+        assert!(
+            sink.committed_segment_ids("events")
+                .await
+                .contains("events__p0__o10"),
+            "deterministic segment id"
+        );
         assert_eq!(meta.row_count, 5);
         assert!(meta.size_bytes > 0);
         let location = meta.parquet_location.as_str();

@@ -86,17 +86,30 @@ pub const PROP_DECLARED_SCHEMA: &str = "flaredb.declared_schema";
 /// reader needs to register it as a native-scan segment (single-copy step 2).
 #[derive(Debug, Clone)]
 pub struct CommittedDataFile {
-    /// The sealed segment id this data file belongs to, read from the snapshot
-    /// summary that added the file (`flaredb.segment_id`) — never from the file
-    /// name, which Iceberg's writers give a unique value per write. The reader
-    /// registers its native-scan catalog segment under THIS id.
-    pub segment_id: String,
+    /// The file's identity for as long as it is live: its own name without the
+    /// extension ([`data_file_id`]), which the writer gives a unique value per
+    /// write. The catalog segment and its index folder are named by it.
+    pub id: String,
     /// The data file's object-store URL (e.g. `s3://bucket/wh/…parquet`).
     pub url: String,
     /// Physical row count of the complete data file.
     pub record_count: u64,
     /// Data file size in bytes.
     pub size_bytes: u64,
+}
+
+/// The identity of the data file at `url`: its name without the extension.
+///
+/// # Errors
+/// The URL names no file.
+pub fn data_file_id(url: &str) -> Result<String> {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    let id = name.strip_suffix(".parquet").unwrap_or(name);
+    anyhow::ensure!(
+        !matches!(id, "" | "." | ".."),
+        "data file '{url}' has no usable file name"
+    );
+    Ok(id.to_owned())
 }
 
 /// Rows of one committed data file that a commit deletes.
@@ -114,9 +127,10 @@ pub(crate) const DELETE_CHUNK_ROWS: usize = 8_192;
 /// One immutable Iceberg metadata generation captured for recovery.
 ///
 /// Files, configuration and offsets are resolved from the same loaded table.
-/// Data files are ordered by their seal-commit ancestry, oldest first. This owned
-/// history of seal commits is also the durable upsert truth: shared validity pointers
-/// may describe a newer mutable writer generation and must not filter it.
+/// Data files are ordered by the sequence number of the commit that added them,
+/// oldest first ([`live_data_files`]). The committed rows in that order are also
+/// the durable upsert truth: shared validity pointers may describe a newer mutable
+/// writer generation and must not filter it.
 #[derive(Debug)]
 pub struct CommittedSnapshot {
     table: Table,
@@ -148,9 +162,9 @@ impl CommittedSnapshot {
         pk_columns: &[String],
     ) -> Result<Vec<RecordBatch>> {
         anyhow::ensure!(
-            self.data_files.iter().any(|captured| {
-                captured.segment_id == file.segment_id && captured.url == file.url
-            }),
+            self.data_files
+                .iter()
+                .any(|captured| { captured.id == file.id && captured.url == file.url }),
             "PK read is outside the captured Iceberg generation"
         );
         read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await
@@ -167,9 +181,9 @@ impl CommittedSnapshot {
     ) -> Result<std::collections::HashSet<String>> {
         use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
         anyhow::ensure!(
-            self.data_files.iter().any(|captured| {
-                captured.segment_id == file.segment_id && captured.url == file.url
-            }),
+            self.data_files
+                .iter()
+                .any(|captured| { captured.id == file.id && captured.url == file.url }),
             "footer read is outside the captured Iceberg generation"
         );
         let input = self.table.file_io().new_input(&file.url)?;
@@ -254,11 +268,7 @@ impl CommittedSnapshot {
         let (manager, validity, passes) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut manager = manager;
             scan.rows.reserve_exact(scan.capacity);
-            let segment_ids: Vec<String> = scan
-                .files
-                .iter()
-                .map(|file| file.segment_id.clone())
-                .collect();
+            let segment_ids: Vec<String> = scan.files.iter().map(|file| file.id.clone()).collect();
             let mut validity: Vec<roaring::RoaringBitmap> =
                 vec![roaring::RoaringBitmap::new(); segment_ids.len()];
             // The first hash of the next range, until the last one is read.
@@ -1005,12 +1015,10 @@ impl IcebergSink {
             tbl.metadata().uuid().to_string() == table_uuid,
             "table '{table}' was dropped and created again"
         );
-        let mut recorded = tbl
-            .metadata()
-            .properties()
-            .get(PROP_KAFKA_OFFSETS)
-            .map(|encoded| OffsetWatermark::decode(encoded))
-            .transpose()?;
+        let mut recorded = None;
+        if let Some(encoded) = tbl.metadata().properties().get(PROP_KAFKA_OFFSETS) {
+            merge_ancestry_watermark(&mut recorded, OffsetWatermark::decode(encoded)?)?;
+        }
         merge_ancestry_watermark(&mut recorded, position)?;
         let recorded = recorded.context("a stream position names no partition")?;
         let tx = Transaction::new(&tbl);
@@ -1073,25 +1081,25 @@ impl IcebergSink {
         ))
     }
 
-    /// The offsets every commit of `table` has recorded, merged per partition:
-    /// where ingestion resumes (one past each partition's offset). A `.load`
-    /// commit carries none. `None` when the table is absent or has no source
-    /// offsets.
+    /// The offsets `table`'s history and its `flaredb.kafka.offsets` property
+    /// record, merged per partition: where ingestion resumes (one past each
+    /// partition's offset). A `.load` commit and a merge carry none. `None` when
+    /// the table is absent or has no source offsets.
     ///
     /// # Errors
-    /// Catalog failures or malformed owned snapshot history.
+    /// Catalog failures or a history `FlareDB` cannot read.
     pub async fn committed_watermark(&self, table: &str) -> Result<Option<OffsetWatermark>> {
         let Some(captured) = self.load_committed_table(table).await? else {
             return Ok(None);
         };
-        Ok(committed_ancestry(&captured)?.1)
+        committed_ancestry(&captured)
     }
 
     /// Capture the complete committed generation without mixing separate catalog
     /// loads for files, configuration or recovery offsets.
     ///
     /// # Errors
-    /// Catalog failures, malformed owned metadata, incomplete ancestry, or file
+    /// Catalog failures, malformed owned metadata, an unreadable history, or file
     /// planning failures. Only a genuinely absent table returns `None`.
     pub async fn capture_committed_snapshot(
         &self,
@@ -1100,8 +1108,8 @@ impl IcebergSink {
         let Some(captured) = self.load_committed_table(table).await? else {
             return Ok(None);
         };
-        let (segment_ids, watermark) = committed_ancestry(&captured)?;
-        let data_files = committed_files_in_table(&captured, &segment_ids).await?;
+        let watermark = committed_ancestry(&captured)?;
+        let data_files = Self::committed_data_files_from(&captured, table).await?;
         let settings = TableSettings::from_properties(table, captured.metadata().properties())?;
         Ok(Some(CommittedSnapshot {
             schema: declared_arrow_schema(&captured)?,
@@ -1165,6 +1173,146 @@ impl IcebergSink {
         Ok(file)
     }
 
+    /// Refuse a commit for a table generation that a DROP has closed.
+    fn ensure_generation_open(&self, table: &str, native_uuid: Option<&str>) -> Result<()> {
+        if let Some(closed) = self
+            .closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+            .get(table)
+        {
+            anyhow::ensure!(
+                native_uuid.is_some_and(|uuid| !closed.contains(uuid)),
+                "sealed table generation has been dropped; reopen ingestion for the new table UUID"
+            );
+        }
+        Ok(())
+    }
+
+    /// Write `batches`, rows of `table` in the order they are to be stored, as one
+    /// data file of the table that no snapshot holds yet: the input of
+    /// [`Self::commit_merge`]. The rows are taken one batch at a time.
+    ///
+    /// # Errors
+    /// The table does not exist, a batch cannot be read or written, or the rows
+    /// make other than one file.
+    pub async fn write_data_file(
+        &self,
+        table: &str,
+        batches: impl futures::Stream<Item = Result<RecordBatch>> + Unpin,
+        write_config: SegmentWriteConfig<'_>,
+    ) -> Result<iceberg::spec::DataFile> {
+        let tbl = self.load_required_table(table).await?;
+        let schema = declared_arrow_schema(&tbl)?;
+        let props = build_segment_writer_properties(schema.as_ref(), write_config);
+        let files = write_batches_as_data_files(&tbl, batches, props, SEGMENT_FILE_TARGET_SIZE)
+            .await
+            .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+        let [file] = <[iceberg::spec::DataFile; 1]>::try_from(files).map_err(|files| {
+            anyhow::anyhow!(
+                "the rows of '{table}' made {} data files, not one",
+                files.len()
+            )
+        })?;
+        Ok(file)
+    }
+
+    /// Commit a merge: one snapshot that removes the data files at `replaced` and
+    /// adds `merged` ([`Self::write_data_file`]), which holds their rows. The
+    /// snapshot carries `segment_id` and no stream position.
+    ///
+    /// Idempotent on `segment_id`, as [`Self::commit_segment_file`] is. Saves may
+    /// commit meanwhile. A refused commit removes `merged`.
+    ///
+    /// # Errors
+    /// A replaced file is not live, a row of the table was deleted, or the commit
+    /// fails.
+    pub async fn commit_merge(
+        &self,
+        table: &str,
+        replaced: &[String],
+        merged: iceberg::spec::DataFile,
+        segment_id: &str,
+        native_uuid: Option<&str>,
+    ) -> Result<CommittedDataFile> {
+        let _maintenance = self.maintenance.lock().await;
+        self.ensure_generation_open(table, native_uuid)?;
+        let tbl = self.load_required_table(table).await?;
+        if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
+            let mut files = files_added_by_snapshot(&tbl, snapshot_id).await?;
+            anyhow::ensure!(
+                files.len() == 1,
+                "segment '{segment_id}' is committed as {} data files, not one",
+                files.len()
+            );
+            return Ok(files.remove(0));
+        }
+        let mut wanted: HashSet<&str> = replaced.iter().map(String::as_str).collect();
+        let old_files: Vec<_> = live_data_entries(&tbl)
+            .await?
+            .into_iter()
+            .filter(|(entry, _)| wanted.remove(entry.file_path()))
+            .map(|(entry, _)| entry.data_file().clone())
+            .collect();
+        anyhow::ensure!(
+            wanted.is_empty(),
+            "a merge of '{table}' replaces files that are not live: {wanted:?}"
+        );
+        let file = committed_file(&merged)?;
+        let properties = HashMap::from([(PROP_SEGMENT_ID.to_owned(), segment_id.to_owned())]);
+        let tx = Transaction::new(&tbl);
+        let mut action = tx
+            .rewrite_files()
+            .add_file(merged)
+            .set_snapshot_properties(properties);
+        for old in old_files {
+            action = action.delete_file(old);
+        }
+        let applied = action.apply(tx).context("build rewrite-files action")?;
+        if let Err(error) = applied.commit(self.catalog.as_ref()).await {
+            remove_refused_files(&tbl, table, &error, std::slice::from_ref(&file.url)).await;
+            return Err(error).with_context(|| format!("failed to commit the merge of '{table}'"));
+        }
+        Ok(file)
+    }
+
+    /// Remove the snapshots `snapshot_ids` from `table`'s metadata, never the
+    /// current one, writing every stream position the table holds to its
+    /// `flaredb.kafka.offsets` property in the same commit, also when there is
+    /// none: a history cut short without the property is refused at startup.
+    /// Files are not deleted.
+    ///
+    /// # Errors
+    /// A snapshot is the current one, the history cannot be read, or the commit
+    /// fails.
+    pub async fn remove_snapshots(&self, table: &str, snapshot_ids: &[i64]) -> Result<()> {
+        // Held from reading the positions to the commit: every writer of the
+        // property holds it, so a commit retried on a newer table cannot write an
+        // older position over a newer one.
+        let _maintenance = self.maintenance.lock().await;
+        let tbl = self.load_required_table(table).await?;
+        let position =
+            committed_ancestry(&tbl)?.unwrap_or_else(|| OffsetWatermark::new(table, Vec::new()));
+        let tx = Transaction::new(&tbl);
+        let applied = tx
+            .update_table_properties()
+            .set(PROP_KAFKA_OFFSETS.to_owned(), position.encode())
+            .apply(tx)
+            .context("build update-properties action")?;
+        // Only the named snapshots: no age or count rule of Iceberg's own.
+        let applied = applied
+            .expire_snapshots()
+            .expire_snapshot_ids(snapshot_ids.iter().copied())
+            .expire_older_than_ms(0)
+            .apply(applied)
+            .context("build expire-snapshots action")?;
+        applied
+            .commit(self.catalog.as_ref())
+            .await
+            .with_context(|| format!("remove snapshots of '{table}'"))?;
+        Ok(())
+    }
+
     async fn commit_segment_internal(
         &self,
         commit: SegmentCommit<'_>,
@@ -1172,17 +1320,7 @@ impl IcebergSink {
         native_uuid: Option<&str>,
     ) -> Result<CommitOutcome> {
         let _maintenance = self.maintenance.lock().await;
-        if let Some(closed) = self
-            .closed_generations
-            .lock()
-            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
-            .get(commit.table)
-        {
-            anyhow::ensure!(
-                native_uuid.is_some_and(|uuid| !closed.contains(uuid)),
-                "sealed table generation has been dropped; reopen ingestion for the new table UUID"
-            );
-        }
+        self.ensure_generation_open(commit.table, native_uuid)?;
         let SegmentCommit {
             table,
             arrow_schema,
@@ -1197,7 +1335,7 @@ impl IcebergSink {
         if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
             // Already committed (re-seal / retry after a crash): no second commit;
             // report the file that commit wrote.
-            let mut files = files_added_by_snapshot(&tbl, snapshot_id, segment_id).await?;
+            let mut files = files_added_by_snapshot(&tbl, snapshot_id).await?;
             anyhow::ensure!(
                 files.len() == 1,
                 "segment '{segment_id}' is committed as {} data files, not one",
@@ -1207,23 +1345,18 @@ impl IcebergSink {
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
-        let data_files =
-            write_batches_as_data_files(&tbl, batches, props, SEGMENT_FILE_TARGET_SIZE)
-                .await
-                .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+        let rows = futures::stream::iter(batches.iter().cloned().map(Ok));
+        let data_files = write_batches_as_data_files(&tbl, rows, props, SEGMENT_FILE_TARGET_SIZE)
+            .await
+            .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
         // Capture each data file's URL/size/rows BEFORE `add_data_files` consumes
         // the `Vec<DataFile>` — single-copy step 4 stores the URL as the segment's
         // `parquet_location`.
         let committed_files: Vec<CommittedDataFile> = data_files
             .iter()
-            .map(|df| CommittedDataFile {
-                segment_id: segment_id.to_owned(),
-                url: df.file_path().to_owned(),
-                record_count: df.record_count(),
-                size_bytes: df.file_size_in_bytes(),
-            })
-            .collect();
+            .map(committed_file)
+            .collect::<Result<_>>()?;
 
         // Every file this attempt writes, removed if nothing can have committed it.
         let mut written: Vec<String> = committed_files
@@ -1362,19 +1495,9 @@ impl IcebergSink {
         if tbl.metadata().current_snapshot_id().is_none() {
             return Ok(Vec::new());
         }
-        let mut files = Vec::new();
-        for file in live_data_files(tbl)
+        live_data_files(tbl)
             .await
-            .with_context(|| format!("read the committed data files of '{table}'"))?
-        {
-            files.push(CommittedDataFile {
-                segment_id: file.segment_id,
-                url: file.url,
-                record_count: file.record_count,
-                size_bytes: file.size_bytes,
-            });
-        }
-        Ok(files)
+            .with_context(|| format!("read the committed data files of '{table}'"))
     }
 
     /// The table's Arrow schema, derived from its current Iceberg schema — what a
@@ -1406,50 +1529,67 @@ impl IcebergSink {
     }
 }
 
-/// Resolve offsets and seal identities from this captured snapshot's ancestry,
-/// excluding detached snapshots. Owned upsert reconstruction requires the complete
-/// history of seal commits (appends and row deltas); unsupported deletion/expiration must fail before offsets move.
-fn committed_ancestry(table: &Table) -> Result<(Vec<String>, Option<OffsetWatermark>)> {
-    let mut ids = Vec::new();
+/// Check the history of this captured snapshot's ancestry, excluding detached
+/// snapshots, and merge the offsets it records with the ones the table property
+/// holds, per partition, the higher of the two.
+///
+/// Each remaining snapshot is a seal (an append, or a row delta recorded as an
+/// overwrite), which carries a segment id and a position, or a merge (a
+/// replace), which carries a segment id and no position. Older snapshots may
+/// have been removed: the walk ends at the first parent the table no longer
+/// holds. Removing them writes the position property first
+/// ([`IcebergSink::remove_snapshots`]), so a history cut short without it was cut
+/// by another tool, and a position may be lost: that is refused. A tool that cuts
+/// it after the property was written cannot be told apart.
+fn committed_ancestry(table: &Table) -> Result<Option<OffsetWatermark>> {
     let mut visited = HashSet::new();
     let mut segment_ids = HashSet::new();
     let mut watermark: Option<OffsetWatermark> = None;
+    let recorded = table.metadata().properties().get(PROP_KAFKA_OFFSETS);
     let mut next = table.metadata().current_snapshot_id();
     while let Some(id) = next {
         anyhow::ensure!(visited.insert(id), "cycle in owned snapshot ancestry");
-        let snapshot = table
-            .metadata()
-            .snapshot_by_id(id)
-            .with_context(|| format!("owned snapshot ancestry is missing snapshot {id}"))?;
-        // A seal appends, or, when its rows replace committed ones, commits a
-        // row delta (recorded as an overwrite) that adds them and deletes those.
-        anyhow::ensure!(
-            matches!(
-                snapshot.summary().operation,
-                iceberg::spec::Operation::Append | iceberg::spec::Operation::Overwrite
-            ),
-            "owned recovery requires a history of seal commits"
-        );
+        let Some(snapshot) = table.metadata().snapshot_by_id(id) else {
+            anyhow::ensure!(
+                visited.len() > 1,
+                "the current snapshot {id} is not in the table metadata"
+            );
+            anyhow::ensure!(
+                recorded.is_some(),
+                "owned snapshot history is cut short and the table has no {PROP_KAFKA_OFFSETS} \
+                 property: another tool removed snapshots, so a stream position may be lost"
+            );
+            break;
+        };
         let properties = &snapshot.summary().additional_properties;
+        let operation = &snapshot.summary().operation;
+        anyhow::ensure!(
+            !matches!(operation, iceberg::spec::Operation::Delete),
+            "owned recovery cannot read a delete snapshot ({id})"
+        );
         let segment_id = properties
             .get(PROP_SEGMENT_ID)
             .context("owned snapshot is missing its segment identity")?;
         anyhow::ensure!(
-            segment_ids.insert(segment_id.clone()),
+            segment_ids.insert(segment_id),
             "duplicate segment identity in owned snapshot ancestry"
         );
-        ids.push(segment_id.clone());
-        let encoded = properties
-            .get(PROP_KAFKA_OFFSETS)
-            .context("owned snapshot is missing its Kafka watermark")?;
-        merge_ancestry_watermark(&mut watermark, OffsetWatermark::decode(encoded)?)?;
+        let encoded = properties.get(PROP_KAFKA_OFFSETS);
+        if matches!(operation, iceberg::spec::Operation::Replace) {
+            anyhow::ensure!(
+                encoded.is_none(),
+                "owned merge snapshot {id} carries a Kafka watermark"
+            );
+        } else {
+            let encoded = encoded.context("owned snapshot is missing its Kafka watermark")?;
+            merge_ancestry_watermark(&mut watermark, OffsetWatermark::decode(encoded)?)?;
+        }
         next = snapshot.parent_snapshot_id();
     }
-    if let Some(encoded) = table.metadata().properties().get(PROP_KAFKA_OFFSETS) {
+    if let Some(encoded) = recorded {
         merge_ancestry_watermark(&mut watermark, OffsetWatermark::decode(encoded)?)?;
     }
-    ids.reverse();
-    Ok((ids, watermark))
+    Ok(watermark)
 }
 
 fn merge_ancestry_watermark(
@@ -1481,167 +1621,89 @@ fn merge_ancestry_watermark(
     Ok(())
 }
 
-/// One live data file of a table's current snapshot, tagged with the commit that
-/// added it.
-struct LiveDataFile {
-    /// `flaredb.segment_id` of the snapshot whose manifest added the file.
-    segment_id: String,
-    url: String,
-    record_count: u64,
-    size_bytes: u64,
+/// Every live data file of `table`'s current snapshot, ordered by the data
+/// sequence number of the commit that added it.
+///
+/// A file is identified by its own name ([`data_file_id`]), which holds for as
+/// long as it is live, whatever snapshots are removed. A seal adds one data file
+/// per commit, so the sequence numbers give the commit order of the seals, which
+/// the upsert rebuild needs. A merged file carries the newest sequence number of
+/// all, not the age of its rows: nothing may read age from this order once files
+/// are merged, and merging an upsert table would need the sequence number of its
+/// inputs kept.
+///
+/// Cost: one manifest-list read plus one read per manifest, each once through the
+/// table's object cache and shared with the subsequent scan planning.
+async fn live_data_files(table: &Table) -> Result<Vec<CommittedDataFile>> {
+    let mut ordered = Vec::new();
+    for (manifest_file_entry, sequence_number) in live_data_entries(table).await? {
+        let url = manifest_file_entry.file_path().to_owned();
+        ordered.push((
+            sequence_number,
+            CommittedDataFile {
+                id: data_file_id(&url)?,
+                record_count: manifest_file_entry.record_count(),
+                size_bytes: manifest_file_entry.file_size_in_bytes(),
+                url,
+            },
+        ));
+    }
+    ordered.sort_by_key(|(sequence_number, _)| *sequence_number);
+    let mut ids = HashSet::with_capacity(ordered.len());
+    for (_, file) in &ordered {
+        anyhow::ensure!(
+            ids.insert(file.id.as_str()),
+            "two live data files are named '{}'",
+            file.id
+        );
+    }
+    Ok(ordered.into_iter().map(|(_, file)| file).collect())
 }
 
-/// Every live data file of `table`'s current snapshot, each tagged with the
-/// segment id of the commit that added it, in manifest-list order.
-///
-/// A data file is named the Iceberg way — after the write that created it, never
-/// after its segment — so the name carries no identity to parse. The identity is
-/// catalog metadata: each manifest entry inherits the id of the snapshot that
-/// added the file, and that snapshot's summary holds `flaredb.segment_id`.
-///
-/// The mapping rests on this sink's write model: **one seal = one commit, and a
-/// commit adds only that seal's data files** (an append, or a row delta that also
-/// adds delete files). So a live file's
-/// adding snapshot is exactly its seal. Both halves are asserted here rather
-/// than assumed: an adding snapshot absent from the table metadata, a snapshot
-/// that adds a file without `flaredb.segment_id`, and a segment id claimed by
-/// two snapshots are metadata violations reported as errors.
-///
-/// Cost: O(N) metadata work for N committed segments — one manifest-list read
-/// plus one manifest read per commit (this sink never compacts, so one manifest
-/// per seal), each read once through the table's object cache and shared with
-/// the subsequent scan planning. Nothing here is O(N²): the segment map is
-/// borrowed by every manifest future, never cloned, and each manifest's entries
-/// are iterated in place.
-async fn live_data_files(table: &Table) -> Result<Vec<LiveDataFile>> {
+/// The live data file entries of `table`'s current snapshot, each with its data
+/// sequence number. Delete manifests hold no data files.
+async fn live_data_entries(table: &Table) -> Result<Vec<(iceberg::spec::ManifestEntryRef, i64)>> {
     let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(Vec::new());
     };
-    // Every snapshot's segment id, if it has one, plus the
-    // one-commit-per-segment check.
-    let mut segment_of_snapshot: HashMap<i64, Option<&str>> = HashMap::new();
-    let mut snapshot_of_segment: HashMap<&str, i64> = HashMap::new();
-    for snapshot in table.metadata().snapshots() {
-        let segment_id = snapshot
-            .summary()
-            .additional_properties
-            .get(PROP_SEGMENT_ID)
-            .map(String::as_str);
-        if let Some(segment_id) = segment_id
-            && let Some(previous) = snapshot_of_segment.insert(segment_id, snapshot.snapshot_id())
-        {
-            anyhow::bail!(
-                "segment id '{segment_id}' is claimed by two commits (snapshots {previous} \
-                 and {}); one seal must be exactly one commit",
-                snapshot.snapshot_id(),
-            );
-        }
-        segment_of_snapshot.insert(snapshot.snapshot_id(), segment_id);
-    }
     // Read the manifest list and manifests through the table's own object cache:
-    // the same parsed documents the subsequent `TableScan` planning reads, so a
-    // query that maps files to seals and then scans them reads each metadata
-    // file once.
+    // the same parsed documents the subsequent `TableScan` planning reads.
     let manifests = table
         .manifest_list_reader(snapshot)
         .load()
         .await
         .context("load the current snapshot's manifest list")?;
-    // Delete manifests hold no data files.
-    // Manifest reads are I/O-bound and one per commit; read them concurrently
-    // under the same bound as segment scans, preserving manifest-list order. The
-    // futures borrow the table and the one segment map: no per-manifest clones.
-    let futures: Vec<_> = manifests
+    // Manifest reads are I/O-bound; read them concurrently under the same bound
+    // as segment scans.
+    let reads: Vec<_> = manifests
         .entries()
         .iter()
         .filter(|manifest_file| manifest_file.content == ManifestContentType::Data)
-        .map(|manifest_file| {
-            live_data_files_in_manifest(table, manifest_file, &segment_of_snapshot)
+        .map(|manifest_file| async move {
+            table
+                .manifest_reader()
+                .read(manifest_file)
+                .await
+                .with_context(|| format!("load manifest '{}'", manifest_file.manifest_path))
         })
         .collect();
-    let files = futures::stream::iter(futures)
+    let read = futures::stream::iter(reads)
         .buffered(crate::query_exec::max_concurrent_segment_scans())
         .collect::<Vec<_>>()
         .await;
-    let mut live = Vec::new();
-    for file in files {
-        live.extend(file?);
-    }
-    Ok(live)
-}
-
-/// The live data files of one manifest, tagged as [`live_data_files`] does.
-async fn live_data_files_in_manifest(
-    table: &Table,
-    manifest_file: &iceberg::spec::ManifestFile,
-    segment_of_snapshot: &HashMap<i64, Option<&str>>,
-) -> Result<Vec<LiveDataFile>> {
-    let manifest = table
-        .manifest_reader()
-        .read(manifest_file)
-        .await
-        .with_context(|| format!("load manifest '{}'", manifest_file.manifest_path))?;
-    let mut files = Vec::new();
-    for entry in manifest.entries() {
-        if !entry.is_alive() {
-            continue;
+    let mut entries = Vec::new();
+    for manifest in read {
+        for entry in manifest?.entries() {
+            if !entry.is_alive() {
+                continue;
+            }
+            let sequence_number = entry.sequence_number().with_context(|| {
+                format!("data file '{}' has no sequence number", entry.file_path())
+            })?;
+            entries.push((entry.clone(), sequence_number));
         }
-        let snapshot_id = entry
-            .snapshot_id()
-            .context("a live data file manifest entry has no adding snapshot id")?;
-        let Some(segment_id) = segment_of_snapshot.get(&snapshot_id).with_context(|| {
-            format!(
-                "data file '{}': adding snapshot {snapshot_id} is absent from table metadata \
-                 (expired by another engine?)",
-                entry.file_path(),
-            )
-        })?
-        else {
-            anyhow::bail!(
-                "data file '{}' was added by snapshot {snapshot_id}, which carries no \
-                 {PROP_SEGMENT_ID}; owned tables add data files only through a seal commit",
-                entry.file_path(),
-            );
-        };
-        files.push(LiveDataFile {
-            segment_id: (*segment_id).to_owned(),
-            url: entry.file_path().to_owned(),
-            record_count: entry.record_count(),
-            size_bytes: entry.file_size_in_bytes(),
-        });
     }
-    Ok(files)
-}
-
-async fn committed_files_in_table(
-    table: &Table,
-    segment_ids: &[String],
-) -> Result<Vec<CommittedDataFile>> {
-    let positions: HashMap<&str, usize> = segment_ids
-        .iter()
-        .enumerate()
-        .map(|(position, id)| (id.as_str(), position))
-        .collect();
-    let mut files = vec![None; segment_ids.len()];
-    for file in live_data_files(table).await? {
-        let position = *positions
-            .get(file.segment_id.as_str())
-            .context("owned data file is outside the captured seal-commit ancestry")?;
-        anyhow::ensure!(
-            files[position].is_none(),
-            "owned segment must have exactly one physical data file"
-        );
-        files[position] = Some(CommittedDataFile {
-            segment_id: file.segment_id,
-            url: file.url,
-            record_count: file.record_count,
-            size_bytes: file.size_bytes,
-        });
-    }
-    files
-        .into_iter()
-        .map(|file| file.context("owned seal-commit ancestry references a missing data file"))
-        .collect()
+    Ok(entries)
 }
 
 fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
@@ -1735,12 +1797,21 @@ pub(crate) async fn stream_pk_columns_bounded(
     Ok(())
 }
 
+/// A data file just written or added, as the catalog names it.
+fn committed_file(data_file: &iceberg::spec::DataFile) -> Result<CommittedDataFile> {
+    Ok(CommittedDataFile {
+        id: data_file_id(data_file.file_path())?,
+        url: data_file.file_path().to_owned(),
+        record_count: data_file.record_count(),
+        size_bytes: data_file.file_size_in_bytes(),
+    })
+}
+
 /// The data files one snapshot added, read from that snapshot's own manifests
 /// (not every file of the table).
 async fn files_added_by_snapshot(
     table: &Table,
     snapshot_id: i64,
-    segment_id: &str,
 ) -> Result<Vec<CommittedDataFile>> {
     let snapshot = table
         .metadata()
@@ -1757,13 +1828,7 @@ async fn files_added_by_snapshot(
         let manifest = table.manifest_reader().read(manifest_file).await?;
         for entry in manifest.entries() {
             if entry.status() == iceberg::spec::ManifestStatus::Added {
-                let data_file = entry.data_file();
-                files.push(CommittedDataFile {
-                    segment_id: segment_id.to_owned(),
-                    url: data_file.file_path().to_owned(),
-                    record_count: data_file.record_count(),
-                    size_bytes: data_file.file_size_in_bytes(),
-                });
+                files.push(committed_file(entry.data_file())?);
             }
         }
     }
@@ -1985,7 +2050,7 @@ fn build_segment_writer_properties(
 /// file name.
 async fn write_batches_as_data_files(
     table: &Table,
-    batches: &[RecordBatch],
+    mut batches: impl futures::Stream<Item = Result<RecordBatch>> + Unpin,
     props: WriterProperties,
     target_file_size: usize,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
@@ -2023,10 +2088,10 @@ async fn write_batches_as_data_files(
             .try_into()
             .context("derive arrow schema from table")?,
     );
-    for batch in batches {
+    while let Some(batch) = batches.next().await {
         // One cast handles both the dictionary-encoded capture columns and the
         // Iceberg timestamp/narrowing bridge.
-        let aligned = crate::iceberg_schema::cast_batch_to_schema(batch, &table_arrow)
+        let aligned = crate::iceberg_schema::cast_batch_to_schema(&batch?, &table_arrow)
             .context("align batch to table schema")?;
         writer.write(aligned).await.context("write batch")?;
     }
@@ -2272,9 +2337,14 @@ mod tests {
         )
         .expect("raw batch");
         let props = build_segment_writer_properties(schema.as_ref(), SegmentWriteConfig::default());
-        let files = write_batches_as_data_files(&table, &[batch], props, SEGMENT_FILE_TARGET_SIZE)
-            .await
-            .expect("write a raw data file");
+        let files = write_batches_as_data_files(
+            &table,
+            futures::stream::iter([Ok(batch)]),
+            props,
+            SEGMENT_FILE_TARGET_SIZE,
+        )
+        .await
+        .expect("write a raw data file");
         let tx = Transaction::new(&table);
         let applied = tx
             .fast_append()
@@ -2288,10 +2358,10 @@ mod tests {
             .expect("commit the raw snapshot");
     }
 
-    /// A commit that adds a data file without `flaredb.segment_id` cannot be
-    /// resolved to a segment; it is an error, not a skipped file.
+    /// A snapshot without `flaredb.segment_id` is another tool's commit; the
+    /// history is refused.
     #[tokio::test]
-    async fn a_data_file_from_a_commit_without_a_segment_id_is_an_error() {
+    async fn a_snapshot_without_a_segment_id_is_an_error() {
         use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 
         let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
@@ -2311,17 +2381,17 @@ mod tests {
         )
         .await;
         let error = sink
-            .committed_data_files("events")
+            .capture_committed_snapshot("events")
             .await
-            .expect_err("a file from a commit without a segment id must be refused");
+            .expect_err("a commit without a segment id must be refused");
         assert!(
-            format!("{error:#}").contains(&format!("carries no {PROP_SEGMENT_ID}")),
-            "the error names the missing summary property: {error:#}"
+            format!("{error:#}").contains("missing its segment identity"),
+            "{error:#}"
         );
     }
 
-    /// One segment id stamped into two commits would attach one physical file to
-    /// two seals; it is an error.
+    /// One segment id stamped into two commits is a save committed twice; the
+    /// history is refused.
     #[tokio::test]
     async fn a_segment_id_claimed_by_two_commits_is_an_error() {
         use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
@@ -2348,83 +2418,116 @@ mod tests {
             .await;
         }
         let error = sink
-            .committed_data_files("events")
+            .capture_committed_snapshot("events")
             .await
             .expect_err("two commits claiming one segment id must be refused");
         assert!(
-            format!("{error:#}").contains("claimed by two commits"),
-            "the error names both commits: {error:#}"
+            format!("{error:#}").contains("duplicate segment identity"),
+            "{error:#}"
         );
     }
 
-    /// A data file whose adding snapshot is no longer in the table metadata (it
-    /// was expired by another engine) cannot be resolved either, and the error
-    /// says so rather than inventing a segment.
+    /// Snapshots another tool removed, with no position written, may have held a
+    /// stream position: refused. Removed by the sink, the history reads, the
+    /// current snapshot stays, and a table without any position carries an empty
+    /// one that a later position joins.
     #[tokio::test]
-    async fn a_data_file_whose_adding_snapshot_is_absent_is_an_error() {
+    async fn a_history_cut_short_needs_the_position_property() {
         use datafusion::arrow::array::Int64Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 
         let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let data = tempfile::tempdir().expect("script data dir");
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "id",
             DataType::Int64,
             false,
         )]));
         create_events_table(&sink, &schema).await;
-        let rows = |ids: &[i64]| {
-            vec![
-                RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![Arc::new(Int64Array::from(ids.to_vec()))],
-                )
-                .expect("sealed batch"),
-            ]
-        };
-        for (offset, ids) in [(10, [1]), (20, [2])] {
-            crate::test_utils::seal_plain(
-                &sink,
-                data.path(),
-                "events",
+        for (segment_id, id) in [("events-load-a", 1), ("events-load-b", 2)] {
+            let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
-                rows(&ids),
-                0,
-                offset,
+                vec![Arc::new(Int64Array::from(vec![id]))],
             )
-            .await;
+            .expect("batch");
+            sink.commit_segment(SegmentCommit {
+                table: "events",
+                arrow_schema: &schema,
+                batches: std::slice::from_ref(&batch),
+                segment_id,
+                watermark: &OffsetWatermark::new("events", Vec::new()),
+                schema_id: 0,
+                write_config: SegmentWriteConfig::default(),
+            })
+            .await
+            .expect("commit")
+            .expect("snapshot");
         }
         let table = sink.load_owned_table("events").await.expect("load events");
-        // The parent of the current snapshot: expiring the current one is
-        // refused, and snapshot ids are not monotonic within one millisecond.
-        let current = table
+        let current = table.metadata().current_snapshot_id().expect("current");
+        let first = table
             .metadata()
-            .current_snapshot_id()
-            .expect("the second seal is the current snapshot");
-        let expired = table
-            .metadata()
-            .snapshots()
-            .map(|snapshot| snapshot.snapshot_id())
-            .find(|id| *id != current)
-            .expect("the first seal is the parent snapshot");
+            .current_snapshot()
+            .and_then(|snapshot| snapshot.parent_snapshot_id())
+            .expect("parent");
+
+        let error = sink
+            .remove_snapshots("events", &[current])
+            .await
+            .expect_err("the current snapshot is never removed");
+        assert!(
+            format!("{error:#}").contains("remove snapshots"),
+            "{error:#}"
+        );
+
         let tx = Transaction::new(&table);
         let applied = tx
             .expire_snapshots()
-            .expire_snapshot_ids([expired])
+            .expire_snapshot_ids([first])
             .apply(tx)
             .expect("build the expire action");
         applied
             .commit(sink.catalog.as_ref())
             .await
-            .expect("expire the first snapshot");
+            .expect("another tool removes the first snapshot");
         let error = sink
-            .committed_data_files("events")
+            .capture_committed_snapshot("events")
             .await
-            .expect_err("a file whose adding snapshot is gone must be refused");
-        assert!(
-            format!("{error:#}")
-                .contains("absent from table metadata (expired by another engine?)"),
-            "the error names the absent snapshot: {error:#}"
+            .expect_err("a history cut short without the property is refused");
+        assert!(format!("{error:#}").contains("cut short"), "{error:#}");
+
+        // The property the sink writes when it removes snapshots makes the same
+        // history readable.
+        sink.remove_snapshots("events", &[])
+            .await
+            .expect_err("the history cannot be read, so no position is written");
+        let table = sink.load_owned_table("events").await.expect("load events");
+        let tx = Transaction::new(&table);
+        let applied = tx
+            .update_table_properties()
+            .set(
+                PROP_KAFKA_OFFSETS.to_owned(),
+                OffsetWatermark::new("events", Vec::new()).encode(),
+            )
+            .apply(tx)
+            .expect("build the property action");
+        applied
+            .commit(sink.catalog.as_ref())
+            .await
+            .expect("write an empty position");
+        let view = sink
+            .capture_committed_snapshot("events")
+            .await
+            .expect("readable")
+            .expect("table");
+        assert_eq!(view.data_files.len(), 2);
+        assert_eq!(view.watermark, None);
+        let uuid = table.metadata().uuid().to_string();
+        sink.commit_position("events", &uuid, OffsetWatermark::new("topic", vec![(0, 7)]))
+            .await
+            .expect("a position joins the empty property");
+        assert_eq!(
+            sink.committed_watermark("events").await.expect("watermark"),
+            Some(OffsetWatermark::new("topic", vec![(0, 7)]))
         );
     }
 
@@ -2889,24 +2992,24 @@ mod tests {
         )
         .await;
 
-        assert_eq!(
-            second.id, first.id,
-            "the same source offsets name the same segment in the recreated table"
+        assert!(
+            sink.committed_segment_ids("events")
+                .await
+                .contains("events__p0__o10"),
+            "the same source offsets give the same segment id in the recreated table"
         );
+        assert_ne!(second.id, first.id);
         assert_ne!(
             second.parquet_location, first.parquet_location,
             "a later write must not reuse a data-file path"
         );
-        assert!(
-            !file_name(&first.parquet_location).contains(&first.id),
-            "the data file is named by Iceberg's write id, not by its segment id: {}",
-            first.parquet_location
-        );
-        assert!(
-            !file_name(&second.parquet_location).contains(&second.id),
-            "the data file is named by Iceberg's write id, not by its segment id: {}",
-            second.parquet_location
-        );
+        for meta in [&first, &second] {
+            assert_eq!(
+                file_name(&meta.parquet_location),
+                format!("{}.parquet", meta.id),
+                "a segment is named by its data file"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2998,14 +3101,14 @@ mod tests {
             .unwrap();
         assert_eq!(after.manager.len(), 2);
         assert_eq!(after.validity.len(), 3);
-        assert_eq!(after.validity[0].0, "events__p0__o10");
+        assert_eq!(after.validity[0].0, current.data_files[0].id);
         assert!(
             after.validity[0].1.is_empty(),
             "fully superseded segment requires explicit empty validity"
         );
-        assert_eq!(after.validity[1].0, "events__p1__o7");
+        assert_eq!(after.validity[1].0, current.data_files[1].id);
         assert_eq!(after.validity[1].1.len(), 1);
-        assert_eq!(after.validity[2].0, "events__p0__o20");
+        assert_eq!(after.validity[2].0, current.data_files[2].id);
         assert_eq!(after.validity[2].1.len(), 1);
 
         assert!(
@@ -3561,13 +3664,20 @@ mod tests {
             );
             assert!(f.size_bytes > 0, "data file should be non-empty");
         }
-        let mut ids: Vec<&str> = files.iter().map(|f| f.segment_id.as_str()).collect();
+        for f in &files {
+            assert_eq!(
+                f.id,
+                data_file_id(&f.url).expect("named file"),
+                "a file is identified by its own name"
+            );
+        }
+        let mut ids: Vec<String> = sink
+            .committed_segment_ids("events")
+            .await
+            .into_iter()
+            .collect();
         ids.sort_unstable();
-        assert_eq!(
-            ids,
-            vec!["events__p0__o10", "events__p0__o20"],
-            "each data file maps to its authoritative committed segment id"
-        );
+        assert_eq!(ids, vec!["events__p0__o10", "events__p0__o20"]);
         assert!(
             sink.committed_data_files("nope")
                 .await
@@ -3709,7 +3819,8 @@ mod tests {
         let props = || build_segment_writer_properties(&schema, SegmentWriteConfig::default());
 
         // A tiny target does roll: the premise of the test.
-        let rolled = write_batches_as_data_files(&table, &batches, props(), 1)
+        let rows = || futures::stream::iter(batches.clone().into_iter().map(Ok));
+        let rolled = write_batches_as_data_files(&table, rows(), props(), 1)
             .await
             .unwrap();
         assert!(
@@ -3718,10 +3829,9 @@ mod tests {
         );
 
         // The target a seal uses never does, so the segment stays one file.
-        let sealed =
-            write_batches_as_data_files(&table, &batches, props(), SEGMENT_FILE_TARGET_SIZE)
-                .await
-                .unwrap();
+        let sealed = write_batches_as_data_files(&table, rows(), props(), SEGMENT_FILE_TARGET_SIZE)
+            .await
+            .unwrap();
         assert_eq!(sealed.len(), 1);
         assert_eq!(sealed[0].record_count(), 200_000);
     }

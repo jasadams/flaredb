@@ -1164,7 +1164,7 @@ mod tests {
             .data_files
             .iter()
             .chain(&second.data_files)
-            .map(|f| (f.segment_id.clone(), f.url.clone(), f.record_count))
+            .map(|f| (f.id.clone(), f.url.clone(), f.record_count))
             .collect();
         drop(sink);
 
@@ -1180,7 +1180,7 @@ mod tests {
         let files = reopened.committed_data_files("events").await.unwrap();
         let mut actual: Vec<_> = files
             .iter()
-            .map(|f| (f.segment_id.clone(), f.url.clone(), f.record_count))
+            .map(|f| (f.id.clone(), f.url.clone(), f.record_count))
             .collect();
         actual.sort();
         let mut expected = expected_files;

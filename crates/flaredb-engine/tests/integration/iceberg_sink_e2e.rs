@@ -248,7 +248,7 @@ async fn committed_segment_survives_sink_restart() {
         .await
         .expect("committed data files");
     assert_eq!(files.len(), 1, "one data file for the one segment");
-    assert_eq!(files[0].segment_id, segment_id);
+    assert!(files[0].url.ends_with(&format!("{}.parquet", files[0].id)));
 
     let again = reopened
         .commit_segment(commit(&schema, &batches, segment_id, &watermark))
@@ -312,18 +312,22 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
         "M3 single-write must not write the tables/… object ({tables_key})"
     );
 
+    // The rows are committed to Iceberg and readable.
+    let committed = sink.committed_data_files("events").await.expect("files");
+    assert_eq!(committed.len(), 1, "one Iceberg data file for the segment");
+
     // No local data.parquet was written either.
     let local = data_dir
         .path()
         .join("tables")
         .join("events")
-        .join(segment_id)
+        .join(&committed[0].id)
         .join("data.parquet");
     assert!(!local.exists(), "M3 must not write a local data.parquet");
-
-    // The rows are committed to Iceberg and readable.
-    let committed = sink.committed_data_files("events").await.expect("files");
-    assert_eq!(committed.len(), 1, "one Iceberg data file for the segment");
     assert_eq!(committed[0].url, loc);
-    assert_eq!(committed[0].segment_id, segment_id);
+    assert!(
+        committed[0]
+            .url
+            .ends_with(&format!("{}.parquet", committed[0].id))
+    );
 }

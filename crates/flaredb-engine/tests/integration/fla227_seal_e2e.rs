@@ -143,16 +143,13 @@ async fn commits(fixture: &SealedFixture) -> Vec<(String, String)> {
 }
 
 async fn assert_sealed_segments(fixture: &SealedFixture) {
-    let ids: Vec<&str> = fixture.segments.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, ["events__p0__o10", "events__p0__o20"]);
-
     // One Iceberg snapshot per segment, carrying its segment id and watermark.
     let commits = commits(fixture).await;
     assert_eq!(commits.len(), 2, "one snapshot per sealed segment");
-    for (meta, (segment_id, offsets)) in fixture.segments.iter().zip(&commits) {
-        assert_eq!(&meta.id, segment_id);
+    for (offset, (segment_id, offsets)) in ["10", "20"].into_iter().zip(&commits) {
+        assert_eq!(*segment_id, format!("events__p0__o{offset}"));
         assert!(
-            offsets.contains(&meta.id.rsplit('o').next().unwrap().to_owned()),
+            offsets.contains(offset),
             "snapshot offsets {offsets} must carry the segment's offset"
         );
     }

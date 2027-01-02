@@ -342,7 +342,13 @@ impl Engine {
     async fn add_single_copy_segment(&self) {
         let cfg = star_tree_config();
         let meta = seal_single_copy(&self.data_dir, &self.sink, Some(&cfg)).await;
-        assert_eq!(meta.id, SEGMENT_ID, "deterministic single-copy segment id");
+        assert!(
+            self.sink
+                .committed_segment_ids("events")
+                .await
+                .contains(SEGMENT_ID),
+            "deterministic single-copy segment id"
+        );
         assert!(
             !meta.parquet_location.is_empty(),
             "single-copy meta must record the Iceberg data-file URL"
