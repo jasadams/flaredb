@@ -54,6 +54,11 @@ Merging is automatic. One optional table setting controls the size of a merged f
   five times its largest file. The second rule is ClickHouse's. It stops a large file being
   rewritten each time a few small ones arrive: a row is rewritten once per fivefold growth, so
   about twice for 500,000-row saves, and about four times for 10,000-row saves.
+- A full file is skipped and does not end a run: the files on either side of it are neighbours.
+  Otherwise small files holding a few late rows would stay between full ones for ever. So a merged
+  file can now and then cover a longer period.
+- Where memory limits a merge to k files, the factor is the smaller of five and (k + 1) / 2,
+  because few files can never total five times the largest.
 - One merge runs at a time in the process, after any waiting index build.
 
 Arcstream's 370 files become about 37 full ones plus a handful of recent ones.
