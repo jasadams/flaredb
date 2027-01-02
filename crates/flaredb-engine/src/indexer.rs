@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
@@ -708,6 +709,8 @@ pub struct BackgroundIndexer {
     queue: IndexQueue,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// Closed when the running task ends, whoever holds its `handle`.
+    ended: Option<oneshot::Receiver<()>>,
     completed: Arc<AtomicUsize>,
     /// S3 object storage config. When set, index jobs whose segment Parquet
     /// lives in object storage fetch it to the local read-through cache before
@@ -719,8 +722,8 @@ pub struct BackgroundIndexer {
     /// Where merges commit. Without it nothing is merged.
     sink: Option<Arc<IcebergSink>>,
     /// The running task's means to merge, lent to it for one merge at a time.
-    /// [`Self::shutdown`] takes it back: the task may go on building indexes
-    /// after that, and must not keep the catalog open.
+    /// [`Self::shutdown`] takes it back before the task has drained its index
+    /// jobs, so that nothing is merged meanwhile.
     merger: Arc<tokio::sync::Mutex<Option<Merger>>>,
     merging: Arc<MergeControl>,
 }
@@ -747,6 +750,7 @@ impl BackgroundIndexer {
             queue: IndexQueue::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
+            ended: None,
             completed: Arc::new(AtomicUsize::new(0)),
             object_store_config: None,
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
@@ -847,7 +851,12 @@ impl BackgroundIndexer {
         let merger = Arc::clone(&self.merger);
         let merging = Arc::clone(&self.merging);
 
+        let (ending, ended) = oneshot::channel::<()>();
+        self.ended = Some(ended);
+
         let handle = tokio::spawn(async move {
+            // Dropped with the task, however it ends.
+            let _ending = ending;
             loop {
                 let Some(mut queued) = queue.pop_due(shutdown.load(Ordering::SeqCst)) else {
                     // No job is due — check if we should shut down.
@@ -928,8 +937,12 @@ impl BackgroundIndexer {
         // After the merge the task was running has returned it.
         self.merger.lock().await.take();
 
+        if let Some(ended) = self.ended.take() {
+            // The sender is never used: this returns when it is dropped.
+            let _ = ended.await;
+        }
         if let Some(handle) = self.handle.take() {
-            // Await the background task. If it panicked, log but don't
+            // The task has ended. If it panicked, log but don't
             // propagate — shutdown should be best-effort.
             if let Err(e) = handle.await {
                 eprintln!("Warning: background indexer task panicked during shutdown: {e}");
@@ -940,9 +953,8 @@ impl BackgroundIndexer {
     /// Take ownership of the background task's `JoinHandle`, if running.
     ///
     /// After calling this, the caller is responsible for awaiting the handle
-    /// (e.g. for health monitoring). [`shutdown`] will no longer be able to
-    /// await the task, so the caller must ensure the task is monitored
-    /// externally.
+    /// (e.g. for health monitoring). [`Self::shutdown`] still waits for the
+    /// task to end.
     pub const fn take_handle(&mut self) -> Option<JoinHandle<()>> {
         self.handle.take()
     }

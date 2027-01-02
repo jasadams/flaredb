@@ -60,12 +60,8 @@ pub async fn expire(
     let loaded = sink.load_owned_table(table).await?;
     let chain = history(&loaded)?;
     let retention = i64::try_from(RETENTION.as_millis()).context("retention")?;
-    // Newest first. A snapshot is replaced when the next one is committed, so
-    // `chain[oldest_kept]` stays until its successor is old enough.
-    let mut oldest_kept = chain.len().saturating_sub(1);
-    while oldest_kept > 0 && chain[oldest_kept - 1].timestamp_ms() <= now_ms - retention {
-        oldest_kept -= 1;
-    }
+    let committed: Vec<i64> = chain.iter().map(|s| s.timestamp_ms()).collect();
+    let oldest_kept = oldest_kept(&committed, now_ms - retention);
     let next = (oldest_kept > 0).then(|| chain[oldest_kept - 1].timestamp_ms() + retention);
     if oldest_kept + 1 >= chain.len() {
         return Ok(next);
@@ -97,6 +93,18 @@ pub async fn expire(
         .collect();
     sink.delete_files(&loaded, &metadata, cancel).await;
     Ok(next)
+}
+
+/// The place, in a history whose commit times are `committed` newest first, of
+/// the oldest snapshot to keep when everything replaced by `cutoff` goes. A
+/// snapshot is replaced when the next one is committed, so one stays until its
+/// successor is old enough; the current one has none.
+fn oldest_kept(committed: &[i64], cutoff: i64) -> usize {
+    let mut oldest = committed.len().saturating_sub(1);
+    while oldest > 0 && committed[oldest - 1] <= cutoff {
+        oldest -= 1;
+    }
+    oldest
 }
 
 /// The table's snapshots, the current one first, each followed by its parent.
@@ -222,4 +230,23 @@ async fn delete_index_folders(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::oldest_kept;
+
+    #[test]
+    fn a_snapshot_stays_until_its_successor_is_old() {
+        // Newest first: committed at 300, 200 and 10.
+        let committed = [300, 200, 10];
+        // The snapshot of 10 was replaced at 200.
+        assert_eq!(oldest_kept(&committed, 199), 2);
+        assert_eq!(oldest_kept(&committed, 200), 1);
+        assert_eq!(oldest_kept(&committed, 299), 1);
+        // The current snapshot stays however old it is.
+        assert_eq!(oldest_kept(&committed, 1_000_000), 0);
+        assert_eq!(oldest_kept(&[5], 1_000_000), 0);
+        assert_eq!(oldest_kept(&[], 1_000_000), 0);
+    }
 }
