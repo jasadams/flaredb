@@ -1844,6 +1844,7 @@ mod tests {
                 sorted_column: None,
             }),
             upsert_config: None,
+            merge_config: None,
         };
 
         let updated =
@@ -1980,6 +1981,7 @@ mod tests {
                 sorted_column: None,
             }),
             upsert_config: None,
+            merge_config: None,
         };
 
         sync_index_config_from_file(&catalog_arc, &table_config, &sink, &Default::default())

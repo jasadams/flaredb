@@ -1242,6 +1242,10 @@ fn metrics_settings() -> TableSettings {
         no_dictionary_columns: Some(vec!["code".to_owned()]),
         transforms: Some(initial_transform(1)),
         ingestion: Some(metrics_ingestion("events", 1000)),
+        merge: Some(flaredb_engine::merge::MergeConfig {
+            max_file_rows: std::num::NonZeroU64::new(2_000_000),
+            max_file_bytes: None,
+        }),
     }
 }
 

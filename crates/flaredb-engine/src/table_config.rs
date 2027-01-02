@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 use crate::catalog::{BloomFilterColumnConfig, FieldDef};
 use crate::ingestion::transform::TransformConfig;
+use crate::merge::MergeConfig;
 use crate::star_tree::StarTreeConfig;
 use crate::upsert::UpsertConfig;
 
@@ -18,6 +19,8 @@ pub struct TableConfig {
     pub index_config: Option<IndexConfig>,
     #[serde(default)]
     pub upsert_config: Option<UpsertConfig>,
+    #[serde(default)]
+    pub merge_config: Option<MergeConfig>,
 }
 
 #[derive(Debug, Deserialize)]
