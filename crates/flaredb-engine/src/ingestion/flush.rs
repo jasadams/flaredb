@@ -124,8 +124,7 @@ pub struct SealInput<'a> {
     /// instead: a replayed segment id returns a file committed earlier, whose
     /// rows may not be this capture's.
     pub key_columns: Option<&'a [String]>,
-    /// The table's save limits: the most of the rows an index is built over at
-    /// once.
+    /// The most rows and bytes of one part of an index build.
     pub part_limits: PartLimits,
 }
 
