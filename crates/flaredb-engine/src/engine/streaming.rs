@@ -77,7 +77,7 @@ pub async fn start_ingestion(
         .validate()
         .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
 
-    let restore_registrations = capture_table_registrations(ctx, state, table_name)?;
+    let restore_registrations = capture_table_registrations(ctx, catalog, state, table_name)?;
     let started = async {
         state
             .iceberg_sink
@@ -274,6 +274,7 @@ pub(crate) fn resume_config(
 /// refusal restores the exact previously published provider/validity identities.
 pub(crate) fn capture_table_registrations(
     ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
     state: &EngineState,
     table: &str,
 ) -> Result<impl FnOnce() -> Result<()> + use<>> {
@@ -301,9 +302,16 @@ pub(crate) fn capture_table_registrations(
     };
     let health = capture_health(&state.health_registry, table)?;
     let ctx = ctx.clone();
+    let providers = Arc::clone(&state.table_provider_registry);
+    let catalog = Arc::clone(catalog);
+    let name = table.to_owned();
     Ok(move || {
         // Execute every restore even if one poisoned registry reports an error.
         let restored = [mutable(), published(), pk(), bitmaps(), health()];
+        // The provider put back was captured before: files may have been merged
+        // since, and it was not in the registry to be refreshed.
+        let refreshed = crate::ingestion::live_table::get_live_table(&providers, &name)
+            .map_or(Ok(()), |live| live.refresh_from_catalog(&catalog, &name));
         let provider_restored = (|| -> Result<()> {
             ctx.deregister_table(&table_ref)?;
             if let Some(provider) = provider {
@@ -314,6 +322,7 @@ pub(crate) fn capture_table_registrations(
         for result in restored {
             result?;
         }
+        refreshed?;
         provider_restored
     })
 }

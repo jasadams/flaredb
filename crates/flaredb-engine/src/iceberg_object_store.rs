@@ -237,20 +237,25 @@ impl Storage for ObjectStoreStorage {
 
 impl ObjectStoreStorage {
     /// Delete every key in `keys`; a key that is already gone is not an error.
+    /// A key that cannot be deleted does not stop the others: the first such
+    /// failure is returned after all were tried.
     async fn delete_keys(
         &self,
         keys: BoxStream<'static, object_store::Result<ObjPath>>,
         what: &str,
     ) -> Result<()> {
         let mut deleted = self.store.delete_stream(keys);
+        let mut failed = None;
         while let Some(result) = deleted.next().await {
             match result {
                 Ok(_) => {}
                 Err(e) if is_not_found(&e) => {}
-                Err(e) => return Err(unexpected(format!("delete {what}"), e)),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), |e| Err(unexpected(format!("delete {what}"), e)))
     }
 }
 

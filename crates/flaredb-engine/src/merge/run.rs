@@ -611,10 +611,20 @@ impl Merger {
                 .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?
                 .swap_segments(name, replaced, merged)
         };
-        match provider {
+        match &provider {
             Some(provider) => provider.with_publication(&self.catalog, name, change),
             None => change(),
         }?;
+        // A provider registered while the swap ran may have been built before
+        // it; see `register_live_table`.
+        if let Some(registered) = self
+            .providers
+            .as_ref()
+            .and_then(|providers| get_live_table(providers, name))
+            && !provider.is_some_and(|provider| Arc::ptr_eq(&provider, &registered))
+        {
+            registered.refresh_from_catalog(&self.catalog, name)?;
+        }
         let segments = self
             .catalog
             .read()

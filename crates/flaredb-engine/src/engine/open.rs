@@ -447,7 +447,7 @@ impl Engine {
             .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?
             .list_tables()
         {
-            state.indexer.queue().request_merge(table);
+            state.indexer.queue().request_maintenance(table);
         }
         state.indexer.start();
         if let Some(handle) = state.indexer.take_handle() {
@@ -698,7 +698,7 @@ impl Engine {
         config: Option<MergeConfig>,
     ) -> Result<()> {
         indexes::set_merge_config(&self.catalog, &self.state.iceberg_sink, table, config).await?;
-        self.state.indexer.queue().request_merge(table);
+        self.state.indexer.queue().request_maintenance(table);
         Ok(())
     }
 

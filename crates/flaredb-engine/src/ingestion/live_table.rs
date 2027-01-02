@@ -42,18 +42,29 @@ pub fn new_live_table_registry() -> LiveTableRegistry {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
-/// Register a live table so background tasks can refresh it.
+/// Register a live table so background tasks can refresh it, and publish the
+/// catalog's segments to it once it is registered.
+///
+/// A merge replaces files and refreshes the provider it finds here afterwards.
+/// One that replaced files while `provider` was being built found nothing to
+/// refresh, so `provider` still names them, and they are deleted a day later;
+/// the publication here comes after the registration, so one of the two always
+/// sees the change.
+///
+/// # Errors
+/// A lock is poisoned, or the table is not in the catalog.
 pub fn register_live_table(
     registry: &LiveTableRegistry,
+    catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
     provider: Arc<LiveTable>,
 ) -> Result<()> {
     let mut reg = registry
         .write()
         .map_err(|e| anyhow::anyhow!("live table registry lock poisoned: {e}"))?;
-    reg.insert(table_name.to_owned(), provider);
+    reg.insert(table_name.to_owned(), Arc::clone(&provider));
     drop(reg);
-    Ok(())
+    provider.refresh_from_catalog(catalog, table_name)
 }
 
 /// Remove a live table from the registry (e.g. when ingestion stops).

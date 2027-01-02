@@ -621,6 +621,7 @@ pub(crate) fn open_table_writer(
         // the flush path.
         crate::ingestion::live_table::register_live_table(
             &state.table_provider_registry,
+            catalog,
             table_name,
             Arc::clone(&mutable_provider),
         )?;

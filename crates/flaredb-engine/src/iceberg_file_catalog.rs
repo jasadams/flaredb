@@ -446,12 +446,12 @@ impl FileCatalog {
 
     /// Apply `commit` to the table at its current pointer and write the new
     /// metadata JSON, without moving the pointer. The caller holds `write_lock`.
-    async fn stage_commit(&self, commit: TableCommit) -> Result<Table> {
+    async fn stage_commit(&self, commit: TableCommit) -> Result<(Table, Table)> {
         let current = self.load_table_from_pointer(commit.identifier()).await?;
-        let staged = commit.apply(current)?;
+        let staged = commit.apply(current.clone())?;
         let location = MetadataLocation::from_str(staged.metadata_location_result()?)?;
         write_metadata(staged.metadata(), staged.file_io(), &location).await?;
-        Ok(staged)
+        Ok((current, staged))
     }
 
     /// Point the table at the metadata file of `staged`. The caller holds `write_lock`.
@@ -658,9 +658,16 @@ impl Catalog for FileCatalog {
     }
 
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
-        let _guard = self.write_lock.lock().await;
-        let staged = self.stage_commit(commit).await?;
+        let guard = self.write_lock.lock().await;
+        let (base, staged) = self.stage_commit(commit).await?;
         self.swap_pointer(&staged).await?;
+        drop(guard);
+        // Metadata versions that left the log, where the table asks for their
+        // deletion, as a REST catalog server does. The commit does not wait.
+        let (file_io, committed) = (self.file_io.clone(), staged.metadata_ref());
+        tokio::spawn(async move {
+            iceberg::delete_removed_metadata_files(&file_io, base.metadata(), &committed).await;
+        });
         Ok(UpdateTableResult::builder()
             .metadata_location(staged.metadata_location_result()?)
             .metadata(staged.metadata_ref())
@@ -1074,7 +1081,7 @@ mod tests {
 
             // Drive the first half of update_table only: the new metadata file is
             // written, the pointer is not swapped.
-            let staged = capturing.inner().stage_commit(commit).await.unwrap();
+            let (_, staged) = capturing.inner().stage_commit(commit).await.unwrap();
             let staged_location = staged.metadata_location().unwrap().to_owned();
             assert_ne!(staged_location, before);
             assert_ne!(staged.metadata().current_snapshot_id(), Some(snapshot));

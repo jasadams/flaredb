@@ -1273,6 +1273,7 @@ impl UpsertWriter {
         let providers = flaredb_engine::ingestion::live_table::new_live_table_registry();
         flaredb_engine::ingestion::live_table::register_live_table(
             &providers,
+            &self.catalog,
             UPSERT_TABLE,
             Arc::clone(&self.provider),
         )
