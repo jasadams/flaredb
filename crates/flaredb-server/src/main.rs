@@ -1936,6 +1936,7 @@ mod tests {
             cat.add_segment(
                 "test_table",
                 flaredb_engine::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg_001".to_owned(),
                     row_count: 100,
                     size_bytes: 1024,
@@ -2094,6 +2095,7 @@ mod tests {
         cat.add_segment(
             table,
             flaredb_engine::catalog::SegmentMetadata {
+                sorted: None,
                 id: seg_id.to_owned(),
                 row_count: 3,
                 size_bytes: 1024,
@@ -2138,6 +2140,7 @@ mod tests {
             .add_segment(
                 table,
                 flaredb_engine::catalog::SegmentMetadata {
+                    sorted: None,
                     id: seg_id.to_owned(),
                     row_count: record.row_count,
                     size_bytes: 1024,
@@ -2292,6 +2295,7 @@ mod tests {
             cat.add_segment(
                 "events",
                 flaredb_engine::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg_001".to_owned(),
                     row_count: 2,
                     size_bytes: 1024,

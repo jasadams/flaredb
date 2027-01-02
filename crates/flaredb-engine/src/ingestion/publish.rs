@@ -705,6 +705,7 @@ mod tests {
         let initial = prepare_initial_validity(&catalog, "events", &uuid, "segment", 10)?
             .expect("fresh segment prepares validity");
         let metadata = crate::catalog::SegmentMetadata {
+            sorted: None,
             id: "segment".into(),
             row_count: 10,
             size_bytes: 1,

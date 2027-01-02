@@ -19,7 +19,7 @@ use flaredb_engine::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata}
 use flaredb_engine::committed_recovery::{
     RecoveryTargets, load_catalog_from_iceberg, recover_committed_table,
 };
-use flaredb_engine::iceberg_sink::{IcebergSink, SegmentWriteConfig};
+use flaredb_engine::iceberg_sink::{IcebergSink, RowGroupLimit, SegmentWriteConfig};
 use flaredb_engine::index_state::{
     INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind,
 };
@@ -1744,6 +1744,10 @@ async fn prepare_merge(
                 bloom_filter_columns: Some(&bloom),
                 ..Default::default()
             },
+            RowGroupLimit {
+                rows: usize::MAX,
+                bytes: usize::MAX,
+            },
         )
         .await
         .unwrap();
@@ -1756,6 +1760,7 @@ async fn prepare_merge(
         .add_segment(
             "sales",
             SegmentMetadata {
+                sorted: None,
                 id: id.clone(),
                 row_count: MERGED_ROWS.len(),
                 size_bytes: file.file_size_in_bytes(),
@@ -1865,9 +1870,11 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
 
     // Killed just after the commit: every older snapshot is still there.
     let restarted = restart(&data_dir).await;
+    // The merged file keeps the commit order of the files it replaced, which is
+    // before the save that committed meanwhile.
     assert_eq!(
         segment_ids(&restarted, "sales"),
-        [during.id.clone(), merged.id.clone()]
+        [merged.id.clone(), during.id.clone()]
     );
     assert_eq!(
         restarted
@@ -1876,7 +1883,7 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
             .unwrap()
             .get_table("sales")
             .unwrap()
-            .segments()[1]
+            .segments()[0]
             .indexes,
         merge.indexes,
         "the indexes are kept"
@@ -1884,9 +1891,10 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
     let after = seal_sales_row(&restarted.sink, &data_dir, 0, 40, ("DE", "hhh", 1)).await;
     remove_old_snapshots(&restarted.sink, "sales").await;
     remove_old_snapshots(&restarted.sink, "accounts").await;
-    // The merge repeated once its snapshot is gone is refused, and the file it
-    // committed, now in use, stays.
-    let error = restarted
+    // The merge repeated once its snapshot is gone: its file is live, so it is
+    // done, and nothing more is committed.
+    let snapshot = current_snapshot(&restarted.sink, "sales").await;
+    let repeated = restarted
         .sink
         .commit_merge(
             "sales",
@@ -1896,15 +1904,16 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
             None,
         )
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("not live"), "{error:#}");
+        .unwrap();
+    assert_eq!(repeated.url, merged.url);
+    assert_eq!(current_snapshot(&restarted.sink, "sales").await, snapshot);
     assert!(file_exists(&restarted.sink, "sales", &merged.url).await);
     drop(restarted);
 
     let restarted = restart(&data_dir).await;
     assert_eq!(
         segment_ids(&restarted, "sales"),
-        [during.id.clone(), merged.id.clone(), after.id.clone()]
+        [merged.id.clone(), during.id.clone(), after.id.clone()]
     );
     let segments = restarted
         .catalog
@@ -1914,7 +1923,7 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
         .unwrap()
         .segments()
         .to_vec();
-    assert_eq!(segments[1].indexes, merge.indexes, "the indexes are kept");
+    assert_eq!(segments[0].indexes, merge.indexes, "the indexes are kept");
     for gone in [&sealed.sales[0], &sealed.sales[1], &quiet] {
         assert!(!data_dir.join("tables/sales").join(&gone.id).exists());
     }
@@ -1952,6 +1961,11 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
     );
 }
 
+async fn current_snapshot(sink: &IcebergSink, table: &str) -> Option<i64> {
+    let loaded = sink.load_owned_table(table).await.unwrap();
+    loaded.metadata().current_snapshot_id()
+}
+
 async fn file_exists(sink: &IcebergSink, table: &str, url: &str) -> bool {
     let loaded = sink.load_owned_table(table).await.unwrap();
     loaded.file_io().exists(url).await.unwrap()
@@ -1968,6 +1982,10 @@ async fn a_merge_of_a_file_that_is_not_live_removes_its_file() {
             "sales",
             futures::stream::iter([Ok(sales_batch(&MERGED_ROWS))]),
             SegmentWriteConfig::default(),
+            RowGroupLimit {
+                rows: usize::MAX,
+                bytes: usize::MAX,
+            },
         )
         .await
         .unwrap();

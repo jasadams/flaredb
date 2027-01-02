@@ -756,6 +756,7 @@ impl ParquetSegment {
     /// empty: planners read it from the catalog.
     pub(crate) fn catalog_metadata(&self) -> Option<crate::catalog::SegmentMetadata> {
         Some(crate::catalog::SegmentMetadata {
+            sorted: None,
             id: self.catalog_segment_id()?.to_owned(),
             row_count: self.catalog_row_count,
             size_bytes: self.parquet_size_bytes_cached,

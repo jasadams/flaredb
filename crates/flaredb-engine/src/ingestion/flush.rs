@@ -263,6 +263,7 @@ pub async fn seal_segment(
 
     Ok(Some(SealedSegment {
         metadata: SegmentMetadata {
+            sorted: data_file.sorted.clone(),
             id: data_file.id,
             row_count,
             size_bytes: data_file.size_bytes,

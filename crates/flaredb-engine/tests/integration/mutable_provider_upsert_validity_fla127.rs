@@ -130,6 +130,7 @@ fn build_catalog(
     cat.add_segment(
         TABLE,
         SegmentMetadata {
+            sorted: None,
             id: segment_id.to_owned(),
             row_count: PHYSICAL_ROWS,
             size_bytes,

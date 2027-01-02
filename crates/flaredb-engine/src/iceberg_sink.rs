@@ -58,6 +58,7 @@ use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
 
 use crate::catalog::Catalog as OlapCatalog;
+use crate::catalog::SortedFile;
 use crate::iceberg_attach::file_io_props_from_object_store;
 use crate::object_storage::ObjectStorageConfig;
 use crate::table_settings::TableSettings;
@@ -98,6 +99,9 @@ pub struct CommittedDataFile {
     pub record_count: u64,
     /// Data file size in bytes.
     pub size_bytes: u64,
+    /// The order the file records for its rows. A commit sets it from what it
+    /// wrote; a captured snapshot only after [`CommittedSnapshot::mark_sorted`].
+    pub sorted: Option<Arc<SortedFile>>,
 }
 
 /// The identity of the data file at `url`: its name without the extension.
@@ -170,6 +174,67 @@ impl CommittedSnapshot {
             "PK read is outside the captured Iceberg generation"
         );
         read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await
+    }
+
+    /// Set [`CommittedDataFile::sorted`] for the files whose footer records
+    /// that their rows are in the order of `column`.
+    ///
+    /// # Errors
+    /// A manifest or a footer cannot be read.
+    pub async fn mark_sorted(&mut self, column: &str) -> Result<()> {
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+        let Some((column, field_id)) = sort_field(&self.table, Some(column)) else {
+            return Ok(());
+        };
+        let mut bounds: HashMap<String, Option<iceberg::spec::Datum>> =
+            live_data_entries(&self.table)
+                .await?
+                .into_iter()
+                .map(|(entry, _)| {
+                    let data_file = entry.data_file();
+                    (
+                        entry.file_path().to_owned(),
+                        data_file.lower_bounds().get(&field_id).cloned(),
+                    )
+                })
+                .collect();
+        let table = &self.table;
+        let reads: Vec<_> = self
+            .data_files
+            .iter()
+            .map(|file| async move {
+                let input = table.file_io().new_input(&file.url)?;
+                let metadata = input.metadata().await?;
+                let reader = iceberg::arrow::ArrowFileReader::new(metadata, input.reader().await?);
+                let builder = ParquetRecordBatchStreamBuilder::new(reader)
+                    .await
+                    .with_context(|| format!("read the Parquet footer of '{}'", file.url))?;
+                let footer = builder.metadata();
+                let marked = footer.num_row_groups() > 0
+                    && footer.row_groups().iter().all(|group| {
+                        group
+                            .sorting_columns()
+                            .and_then(|sorting| sorting.first())
+                            .and_then(|first| usize::try_from(first.column_idx).ok())
+                            .and_then(|index| builder.schema().fields().get(index))
+                            .is_some_and(|field| field.name() == column)
+                    });
+                anyhow::Ok(marked)
+            })
+            .collect();
+        let marked: Vec<Result<bool>> = futures::stream::iter(reads)
+            .buffered(crate::query_exec::max_concurrent_segment_scans())
+            .collect()
+            .await;
+        for (file, marked) in self.data_files.iter_mut().zip(marked) {
+            if marked? {
+                file.sorted = Some(Arc::new(SortedFile {
+                    column: column.to_owned(),
+                    lower: bounds.remove(&file.url).flatten(),
+                }));
+            }
+        }
+        Ok(())
     }
 
     /// The columns whose chunk carries a Parquet bloom filter in every row group
@@ -435,6 +500,25 @@ pub struct SegmentWriteConfig<'a> {
     /// High-cardinality columns written without a dictionary (delta-encoded).
     pub no_dictionary_columns: Option<&'a [String]>,
 }
+
+/// Where a merged file ends a row group, whichever comes first.
+#[derive(Debug, Clone, Copy)]
+pub struct RowGroupLimit {
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+/// A merge that certainly did not commit; its file has been removed.
+#[derive(Debug)]
+pub struct MergeRefused(pub String);
+
+impl std::fmt::Display for MergeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeRefused {}
 
 /// Rolling target of a seal's data file: never roll. A sealed segment is exactly
 /// one data file (the catalog records one `parquet_location` per segment), and
@@ -1193,7 +1277,8 @@ impl IcebergSink {
 
     /// Write `batches`, rows of `table` in the order they are to be stored, as one
     /// data file of the table that no snapshot holds yet: the input of
-    /// [`Self::commit_merge`]. The rows are taken one batch at a time.
+    /// [`Self::commit_merge`]. The rows are taken one batch at a time, and a row
+    /// group ends at `row_group`.
     ///
     /// # Errors
     /// The table does not exist, a batch cannot be read or written, or the rows
@@ -1203,10 +1288,15 @@ impl IcebergSink {
         table: &str,
         batches: impl futures::Stream<Item = Result<RecordBatch>> + Unpin,
         write_config: SegmentWriteConfig<'_>,
+        row_group: RowGroupLimit,
     ) -> Result<iceberg::spec::DataFile> {
         let tbl = self.load_required_table(table).await?;
         let schema = declared_arrow_schema(&tbl)?;
-        let props = build_segment_writer_properties(schema.as_ref(), write_config);
+        let props = build_segment_writer_properties(schema.as_ref(), write_config)
+            .into_builder()
+            .set_max_row_group_row_count(Some(row_group.rows))
+            .set_max_row_group_bytes(Some(row_group.bytes))
+            .build();
         let files = write_batches_as_data_files(&tbl, batches, props, SEGMENT_FILE_TARGET_SIZE)
             .await
             .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
@@ -1219,18 +1309,58 @@ impl IcebergSink {
         Ok(file)
     }
 
-    /// Commit a merge: one snapshot that removes the data files at `replaced` and
-    /// adds `merged` ([`Self::write_data_file`]), which holds their rows. The
-    /// snapshot carries `segment_id` and no stream position.
-    ///
-    /// Idempotent on `segment_id`, as [`Self::commit_segment_file`] is. Saves may
-    /// commit meanwhile. `merged` is removed when it is certain that no commit
-    /// holds it: a replaced file is not live, a row of the table is deleted, or
-    /// the catalog refused the commit. After any other error it is left.
+    /// The Arrow schema the rows of `table`'s data files are stored as.
     ///
     /// # Errors
-    /// A replaced file is not live, a row of the table is deleted, or the commit
-    /// fails.
+    /// The table does not exist.
+    pub async fn data_file_schema(&self, table: &str) -> Result<SchemaRef> {
+        let tbl = self.load_required_table(table).await?;
+        let schema: ArrowSchema = tbl.metadata().current_schema().as_ref().try_into()?;
+        Ok(Arc::new(schema))
+    }
+
+    /// `file`, written with its rows in the order of `column`, as a segment
+    /// records it.
+    ///
+    /// # Errors
+    /// The table does not exist or the file has no usable name.
+    pub async fn sorted_data_file(
+        &self,
+        table: &str,
+        file: &iceberg::spec::DataFile,
+        column: Option<&str>,
+    ) -> Result<CommittedDataFile> {
+        let tbl = self.load_required_table(table).await?;
+        committed_file(file, sort_field(&tbl, column))
+    }
+
+    /// Delete the data file at `url`, which no commit holds.
+    ///
+    /// # Errors
+    /// The table does not exist.
+    pub async fn remove_data_file(&self, table: &str, url: &str) -> Result<()> {
+        let tbl = self.load_required_table(table).await?;
+        remove_files(&tbl, table, &[url.to_owned()]).await;
+        Ok(())
+    }
+
+    /// Commit a merge: one snapshot that removes the data files at `replaced` and
+    /// adds `merged` ([`Self::write_data_file`]), which holds their rows. The
+    /// snapshot carries `segment_id` and no stream position, and `merged` takes
+    /// the largest data sequence number of the files it replaces, so it keeps
+    /// their place in the commit order. Saves may commit meanwhile.
+    ///
+    /// A call may be repeated after an error that is not [`MergeRefused`]: when
+    /// `merged` is live the commit is done. A caller repeats only before
+    /// anything else can merge `merged` again, which is why that is the whole
+    /// test: one merge runs at a time, and it ends its retries before the next.
+    /// A repeat after `merged` was itself replaced is not supported.
+    ///
+    /// # Errors
+    /// [`MergeRefused`] when no commit holds `merged`, which is then removed: a
+    /// replaced file is not live, a row of the table is deleted, or the catalog
+    /// refused the commit. After any other error the outcome is unknown and
+    /// `merged` is left.
     pub async fn commit_merge(
         &self,
         table: &str,
@@ -1240,24 +1370,28 @@ impl IcebergSink {
         native_uuid: Option<&str>,
     ) -> Result<CommittedDataFile> {
         let _maintenance = self.maintenance.lock().await;
-        self.ensure_generation_open(table, native_uuid)?;
+        let file = committed_file(&merged, None)?;
         let tbl = self.load_required_table(table).await?;
-        if let Some(file) = committed_segment_file(&tbl, segment_id).await? {
+        let entries = live_data_entries(&tbl).await?;
+        if entries
+            .iter()
+            .any(|(entry, _)| entry.file_path() == file.url)
+        {
             return Ok(file);
         }
-        let file = committed_file(&merged)?;
-        let entries = live_data_entries(&tbl).await?;
-        // A merge repeated after its snapshot was removed: `merged` is then in use.
-        let merged_is_live = entries
-            .iter()
-            .any(|(entry, _)| entry.file_path() == file.url);
         let mut wanted: HashSet<&str> = replaced.iter().map(String::as_str).collect();
+        let mut sequence_number = None;
         let old_files: Vec<_> = entries
             .into_iter()
             .filter(|(entry, _)| wanted.remove(entry.file_path()))
-            .map(|(entry, _)| entry.data_file().clone())
+            .map(|(entry, sequence)| {
+                sequence_number = sequence_number.max(Some(sequence));
+                entry.data_file().clone()
+            })
             .collect();
-        let refusal = if !wanted.is_empty() {
+        let refusal = if let Err(error) = self.ensure_generation_open(table, native_uuid) {
+            Some(format!("{error:#}"))
+        } else if !wanted.is_empty() {
             Some(format!(
                 "a merge of '{table}' replaces files that are not live: {wanted:?}"
             ))
@@ -1271,26 +1405,48 @@ impl IcebergSink {
             None
         };
         if let Some(refusal) = refusal {
-            if !merged_is_live {
-                remove_files(&tbl, table, std::slice::from_ref(&file.url)).await;
-            }
-            anyhow::bail!(refusal);
+            remove_files(&tbl, table, std::slice::from_ref(&file.url)).await;
+            return Err(MergeRefused(refusal).into());
         }
+        let sequence_number = sequence_number.context("a merge replaces no files")?;
         let properties = HashMap::from([(PROP_SEGMENT_ID.to_owned(), segment_id.to_owned())]);
         let tx = Transaction::new(&tbl);
         let mut action = tx
             .rewrite_files()
             .add_file(merged)
+            .set_data_sequence_number(sequence_number)
             .set_snapshot_properties(properties);
         for old in old_files {
             action = action.delete_file(old);
         }
-        let applied = action.apply(tx).context("build rewrite-files action")?;
+        let applied = match action.apply(tx) {
+            Ok(applied) => applied,
+            Err(error) => {
+                remove_files(&tbl, table, std::slice::from_ref(&file.url)).await;
+                return Err(MergeRefused(format!("build rewrite-files action: {error}")).into());
+            }
+        };
         if let Err(error) = applied.commit(self.catalog.as_ref()).await {
-            remove_refused_files(&tbl, table, &error, std::slice::from_ref(&file.url)).await;
-            return Err(error).with_context(|| format!("failed to commit the merge of '{table}'"));
+            let message = format!("failed to commit the merge of '{table}': {error}");
+            if is_refusal(&error) {
+                remove_files(&tbl, table, std::slice::from_ref(&file.url)).await;
+                return Err(MergeRefused(message).into());
+            }
+            return Err(anyhow::Error::new(error).context(message));
         }
         Ok(file)
+    }
+
+    /// Whether the data file at `url` is live in `table`.
+    ///
+    /// # Errors
+    /// The table or its manifests cannot be read.
+    pub async fn is_live_data_file(&self, table: &str, url: &str) -> Result<bool> {
+        let tbl = self.load_required_table(table).await?;
+        Ok(live_data_entries(&tbl)
+            .await?
+            .iter()
+            .any(|(entry, _)| entry.file_path() == url))
     }
 
     /// Remove the snapshots `snapshot_ids` from `table`'s metadata, never the
@@ -1349,10 +1505,11 @@ impl IcebergSink {
         } = commit;
         let tbl = self.load_required_table(table).await?;
 
+        let order = sort_field(&tbl, write_config.sorted_column);
         if let Some(file) = committed_segment_file(&tbl, segment_id).await? {
             // Already committed (re-seal / retry after a crash): no second commit;
             // report the file that commit wrote.
-            return Ok(CommitOutcome::Existing(file));
+            return Ok(CommitOutcome::Existing(committed_file(&file, order)?));
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
@@ -1366,7 +1523,7 @@ impl IcebergSink {
         // `parquet_location`.
         let committed_files: Vec<CommittedDataFile> = data_files
             .iter()
-            .map(committed_file)
+            .map(|file| committed_file(file, order))
             .collect::<Result<_>>()?;
 
         // Every file this attempt writes, removed if nothing can have committed it.
@@ -1656,6 +1813,7 @@ async fn live_data_files(table: &Table) -> Result<Vec<CommittedDataFile>> {
                 record_count: manifest_file_entry.record_count(),
                 size_bytes: manifest_file_entry.file_size_in_bytes(),
                 url,
+                sorted: None,
             },
         ));
     }
@@ -1825,12 +1983,31 @@ pub(crate) async fn stream_pk_columns_bounded(
 }
 
 /// A data file just written or added, as the catalog names it.
-fn committed_file(data_file: &iceberg::spec::DataFile) -> Result<CommittedDataFile> {
+/// `column` and its field id in `table`, when it is a column of the table:
+/// the order a file of it records when written for a sorted column.
+fn sort_field<'a>(table: &Table, column: Option<&'a str>) -> Option<(&'a str, i32)> {
+    let column = column?;
+    let field = table.metadata().current_schema().field_by_name(column)?;
+    Some((column, field.id))
+}
+
+/// A file as a segment records it; `order` is the column its rows are in the
+/// order of ([`sort_field`]).
+fn committed_file(
+    data_file: &iceberg::spec::DataFile,
+    order: Option<(&str, i32)>,
+) -> Result<CommittedDataFile> {
     Ok(CommittedDataFile {
         id: data_file_id(data_file.file_path())?,
         url: data_file.file_path().to_owned(),
         record_count: data_file.record_count(),
         size_bytes: data_file.file_size_in_bytes(),
+        sorted: order.map(|(column, id)| {
+            Arc::new(SortedFile {
+                column: column.to_owned(),
+                lower: data_file.lower_bounds().get(&id).cloned(),
+            })
+        }),
     })
 }
 
@@ -1839,7 +2016,7 @@ fn committed_file(data_file: &iceberg::spec::DataFile) -> Result<CommittedDataFi
 async fn committed_segment_file(
     table: &Table,
     segment_id: &str,
-) -> Result<Option<CommittedDataFile>> {
+) -> Result<Option<iceberg::spec::DataFile>> {
     let Some(snapshot_id) = snapshot_id_for_segment(table, segment_id) else {
         return Ok(None);
     };
@@ -1857,7 +2034,7 @@ async fn committed_segment_file(
 async fn files_added_by_snapshot(
     table: &Table,
     snapshot_id: i64,
-) -> Result<Vec<CommittedDataFile>> {
+) -> Result<Vec<iceberg::spec::DataFile>> {
     let snapshot = table
         .metadata()
         .snapshot_by_id(snapshot_id)
@@ -1873,33 +2050,38 @@ async fn files_added_by_snapshot(
         let manifest = table.manifest_reader().read(manifest_file).await?;
         for entry in manifest.entries() {
             if entry.status() == iceberg::spec::ManifestStatus::Added {
-                files.push(committed_file(entry.data_file())?);
+                files.push(entry.data_file().clone());
             }
         }
     }
     Ok(files)
 }
 
-/// Delete `written`, the files of an attempt the catalog refused with `error`.
-///
-/// Only when the catalog certainly applied nothing: `CatalogCommitConflicts`
+/// Whether the catalog certainly applied nothing of a commit that failed with
+/// `error`: `CatalogCommitConflicts`
 /// (the REST catalog's 409, a `FileCatalog` requirement conflict) and
 /// `TableNotFound` (the REST 404, a missing `FileCatalog` pointer). Every other
 /// kind may arrive AFTER the pointer swap — a REST `update_table` that already
 /// returned 200 can still fail while building the returned `Table`
 /// (`PreconditionFailed` from encryption metadata, `DataInvalid` from table
 /// properties) — so deleting then would remove a committed file. `ErrorKind` is
-/// non-exhaustive, so anything not named here keeps the files.
+/// non-exhaustive, so anything not named here is not a refusal.
+fn is_refusal(error: &iceberg::Error) -> bool {
+    matches!(
+        error.kind(),
+        iceberg::ErrorKind::CatalogCommitConflicts | iceberg::ErrorKind::TableNotFound
+    )
+}
+
+/// Delete `written`, the files of an attempt the catalog refused with `error`,
+/// and only those of a refused one ([`is_refusal`]).
 async fn remove_refused_files(
     table: &Table,
     name: &str,
     error: &iceberg::Error,
     written: &[String],
 ) {
-    if matches!(
-        error.kind(),
-        iceberg::ErrorKind::CatalogCommitConflicts | iceberg::ErrorKind::TableNotFound
-    ) {
+    if is_refusal(error) {
         remove_files(table, name, written).await;
     }
 }
@@ -2133,14 +2315,27 @@ async fn write_batches_as_data_files(
             .try_into()
             .context("derive arrow schema from table")?,
     );
-    while let Some(batch) = batches.next().await {
-        // One cast handles both the dictionary-encoded capture columns and the
-        // Iceberg timestamp/narrowing bridge.
-        let aligned = crate::iceberg_schema::cast_batch_to_schema(&batch?, &table_arrow)
-            .context("align batch to table schema")?;
-        writer.write(aligned).await.context("write batch")?;
+    let written = async {
+        while let Some(batch) = batches.next().await {
+            // One cast handles both the dictionary-encoded capture columns and
+            // the Iceberg timestamp/narrowing bridge.
+            let aligned = crate::iceberg_schema::cast_batch_to_schema(&batch?, &table_arrow)
+                .context("align batch to table schema")?;
+            writer.write(aligned).await.context("write batch")?;
+        }
+        anyhow::Ok(())
     }
-    writer.close().await.context("close data writer")
+    .await;
+    let closed = writer.close().await.context("close data writer");
+    let Err(error) = written else {
+        return closed;
+    };
+    // No commit will hold what was written of the file.
+    if let Ok(files) = closed {
+        let urls: Vec<String> = files.iter().map(|f| f.file_path().to_owned()).collect();
+        remove_files(table, table.identifier().name(), &urls).await;
+    }
+    Err(error)
 }
 
 #[cfg(test)]
@@ -2920,6 +3115,10 @@ mod tests {
                 "events",
                 futures::stream::iter([Ok(batches[0].clone())]),
                 SegmentWriteConfig::default(),
+                RowGroupLimit {
+                    rows: usize::MAX,
+                    bytes: usize::MAX,
+                },
             )
             .await
             .expect("merged file");

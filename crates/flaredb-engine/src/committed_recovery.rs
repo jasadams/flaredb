@@ -281,7 +281,15 @@ async fn recover_table(
     table: &str,
     provider: Option<&LiveTable>,
 ) -> Result<()> {
-    let committed = targets.sink.capture_committed_snapshot(table).await?;
+    let mut committed = targets.sink.capture_committed_snapshot(table).await?;
+    // What a merge needs to know of each file, so that choosing files to merge
+    // opens none.
+    if let Some(view) = committed.as_mut()
+        && view.settings.upsert.is_none()
+        && let Some(column) = view.settings.sorted_column.clone()
+    {
+        view.mark_sorted(&column).await?;
+    }
     let files: &[CommittedDataFile] = committed.as_ref().map_or(&[], |view| &view.data_files);
     let inputs = table_inputs(catalog, table)?;
     let upsert = match inputs.upsert.as_ref() {
@@ -369,6 +377,7 @@ fn install_committed_state(
             size_bytes: file.size_bytes,
             parquet_location: file.url.clone(),
             indexes,
+            sorted: file.sorted.clone(),
         });
     }
     let Some(upsert) = upsert else {

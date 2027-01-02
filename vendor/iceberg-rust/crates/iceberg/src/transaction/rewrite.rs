@@ -77,6 +77,7 @@ pub struct RewriteFilesAction {
     deleted_data_files: Vec<DataFile>,
     starting_snapshot_id: Option<i64>,
     snapshot_properties: HashMap<String, String>,
+    data_sequence_number: Option<i64>,
 }
 
 impl RewriteFilesAction {
@@ -86,6 +87,7 @@ impl RewriteFilesAction {
             deleted_data_files: Vec::new(),
             starting_snapshot_id: None,
             snapshot_properties: HashMap::new(),
+            data_sequence_number: None,
         }
     }
 
@@ -116,6 +118,13 @@ impl RewriteFilesAction {
     /// Set snapshot summary properties.
     pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
         self.snapshot_properties = snapshot_properties;
+        self
+    }
+
+    /// Give the added data files this data sequence number instead of the
+    /// rewrite's own, as Java's `RewriteFiles.dataSequenceNumber` does.
+    pub fn set_data_sequence_number(mut self, data_sequence_number: i64) -> Self {
+        self.data_sequence_number = Some(data_sequence_number);
         self
     }
 
@@ -193,6 +202,7 @@ impl TransactionAction for RewriteFilesAction {
                 .added_data_files(self.added_data_files.clone())
                 .removed_data_files(self.deleted_data_files.clone())
                 .fail_missing_delete_paths(true)
+                .data_sequence_number(self.data_sequence_number)
                 .build(),
         )
     }

@@ -51,6 +51,7 @@ fn captured_snapshot_keeps_sealed_validity_and_hot_rows_together() {
             .add_segment(
                 "events",
                 SegmentMetadata {
+                    sorted: None,
                     id: "sealed".to_owned(),
                     row_count: 2,
                     size_bytes: 1,

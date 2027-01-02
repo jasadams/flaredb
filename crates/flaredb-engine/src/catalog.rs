@@ -159,6 +159,19 @@ pub struct SegmentMetadata {
     /// The sidecar indexes built for this segment. Kept beside the index files in
     /// `indexes.json`; see [`crate::index_state`].
     pub indexes: SegmentIndexes,
+    /// Set when the data file records that its rows are in the order of a
+    /// column: what a merge needs to know without opening the file.
+    pub sorted: Option<Arc<SortedFile>>,
+}
+
+/// The order a data file records for its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortedFile {
+    /// The column, ascending with NULLs first.
+    pub column: String,
+    /// The least value of the column, from the Iceberg manifest; `None` when
+    /// every value is NULL.
+    pub lower: Option<iceberg::spec::Datum>,
 }
 
 impl SegmentMetadata {
@@ -611,6 +624,49 @@ impl Catalog {
         Ok(())
     }
 
+    /// Put `merged` in the place of the segments `replaced`, in one step: where
+    /// the last of them was, as it takes the newest one's place in the commit
+    /// order.
+    ///
+    /// # Errors
+    /// The table or one of the replaced segments does not exist.
+    pub fn swap_segments(
+        &mut self,
+        table_name: &str,
+        replaced: &[String],
+        merged: SegmentMetadata,
+    ) -> Result<()> {
+        let table = self.table_for_mutation(table_name)?;
+        let mut wanted: HashSet<&str> = replaced.iter().map(String::as_str).collect();
+        let last = table
+            .segments
+            .iter()
+            .rposition(|segment| wanted.contains(segment.id.as_str()))
+            .context("none of the replaced segments is in the table")?;
+        anyhow::ensure!(
+            table
+                .segments
+                .iter()
+                .filter(|segment| wanted.remove(segment.id.as_str()))
+                .count()
+                == replaced.len(),
+            "a replaced segment is not in the table '{table_name}'"
+        );
+        let replaced: HashSet<&str> = replaced.iter().map(String::as_str).collect();
+        let mut segments = Vec::with_capacity(table.segments.len() + 1 - replaced.len());
+        let mut merged = Some(merged);
+        for (index, segment) in table.segments.drain(..).enumerate() {
+            if !replaced.contains(segment.id.as_str()) {
+                segments.push(segment);
+            }
+            if index == last {
+                segments.extend(merged.take());
+            }
+        }
+        table.segments = segments;
+        Ok(())
+    }
+
     /// Remove a table from the catalog.
     ///
     /// Returns an error if the table does not exist.
@@ -858,6 +914,7 @@ mod tests {
     /// Helper: create a `SegmentMetadata` for testing.
     fn test_segment(id: &str) -> SegmentMetadata {
         SegmentMetadata {
+            sorted: None,
             id: id.to_owned(),
             row_count: 1000,
             size_bytes: 50_000,

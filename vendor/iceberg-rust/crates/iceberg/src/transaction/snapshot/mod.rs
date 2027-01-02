@@ -272,6 +272,7 @@ pub(crate) async fn write_added_manifest<'a>(
     content: ManifestContentType,
     partition_spec_id: i32,
     files: impl IntoIterator<Item = &'a DataFile>,
+    data_sequence_number: Option<i64>,
 ) -> Result<ManifestFile> {
     let metadata = table.metadata();
     let partition_spec = metadata
@@ -291,13 +292,15 @@ pub(crate) async fn write_added_manifest<'a>(
         let builder = ManifestEntry::builder()
             .status(ManifestStatus::Added)
             .data_file(file.clone());
-        let entry = if format_version == FormatVersion::V1 {
+        let mut entry = if format_version == FormatVersion::V1 {
             builder.snapshot_id(snapshot_id).build()
         } else {
             // For format version > 1, the snapshot id is inherited from the
             // manifest list, so a rebase does not require rewriting the manifest.
             builder.build()
         };
+        // Unset, it is inherited from the commit's sequence number.
+        entry.sequence_number = data_sequence_number;
         writer.add_entry(entry)?;
     }
     writer.write_manifest_file().await

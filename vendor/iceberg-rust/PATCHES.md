@@ -82,6 +82,16 @@ as on fast append and row delta. This is our addition, not part of #3585: a merg
 carries its segment id in the snapshot summary. Drop it only when a release's rewrite
 action can set snapshot properties; a release that has #3585 alone is not enough.
 
+## 8. Data sequence number of a rewrite (ours)
+
+`transaction/rewrite.rs`, `transaction/snapshot/merging.rs`, `transaction/snapshot/mod.rs`,
+`transaction/snapshot/simple.rs`, `public-api.txt`:
+`RewriteFilesAction::set_data_sequence_number`, as Java's
+`RewriteFiles.dataSequenceNumber` (which Spark's compaction uses by default). A merge gives
+its file the largest data sequence number of the files it replaces, so the file keeps their
+place among the others. Not part of #3585. Drop it when a release's rewrite action can set
+it.
+
 ## Size
 
 Added production lines (test modules excluded):
@@ -97,7 +107,8 @@ Added production lines (test modules excluded):
 | Unused-code warning | 1 | 1 |
 | Rewrite files | 0 | 218 |
 | Rewrite snapshot properties | 0 | 12 |
-| **Total** | **730** | **735** |
+| Rewrite data sequence number | 0 | 26 |
+| **Total** | **730** | **761** |
 
 ## Integration and verification
 

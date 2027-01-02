@@ -441,6 +441,14 @@ impl Engine {
             );
         }
 
+        // Files saved or left unmerged before this start.
+        for table in catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?
+            .list_tables()
+        {
+            state.indexer.queue().request_merge(table);
+        }
         state.indexer.start();
         if let Some(handle) = state.indexer.take_handle() {
             spawn_task_monitor("indexer", handle, &task_health);
@@ -689,7 +697,9 @@ impl Engine {
         table: &str,
         config: Option<MergeConfig>,
     ) -> Result<()> {
-        indexes::set_merge_config(&self.catalog, &self.state.iceberg_sink, table, config).await
+        indexes::set_merge_config(&self.catalog, &self.state.iceberg_sink, table, config).await?;
+        self.state.indexer.queue().request_merge(table);
+        Ok(())
     }
 
     /// Set the columns derived from others as rows arrive.

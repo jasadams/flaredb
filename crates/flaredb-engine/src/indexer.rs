@@ -1,5 +1,5 @@
 use datafusion::arrow::datatypes::SchemaRef;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,12 +11,14 @@ use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
+use crate::iceberg_sink::IcebergSink;
 use crate::index_build::IndexBuild;
 use crate::index_memory::BuildMemory;
 use crate::index_parts::{PartLimits, SegmentRows};
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
 use crate::index_state::{IndexState, SidecarKind};
 use crate::ingestion::flush::IndexFailure;
+use crate::merge::{Blocked, MergeControl, Merger};
 use crate::star_tree::StarTreeConfig;
 
 // ---------------------------------------------------------------------------
@@ -99,7 +101,11 @@ impl TableIndexInfo {
 }
 
 /// Whether a segment's `state` does not serve the index of `config_hash`.
-fn needs_build(state: Option<&IndexState>, config_hash: &str, segment_dir: &Path) -> bool {
+pub(crate) fn needs_build(
+    state: Option<&IndexState>,
+    config_hash: &str,
+    segment_dir: &Path,
+) -> bool {
     state.is_none_or(|state| state.config_hash != config_hash || !state.files_exist(segment_dir))
 }
 
@@ -278,6 +284,16 @@ impl QueuedJob {
 pub struct IndexQueue {
     pending: Arc<Mutex<VecDeque<QueuedJob>>>,
     total: Arc<AtomicUsize>,
+    /// Tables to look at for files to merge, once no index job is due.
+    merges: Arc<Mutex<BTreeMap<String, MergeLook>>>,
+}
+
+/// A table waiting to be looked at for files to merge.
+#[derive(Debug, Clone, Copy)]
+struct MergeLook {
+    /// Failed merges of the table since the last that did not fail.
+    failures: u32,
+    not_before: Instant,
 }
 
 impl IndexQueue {
@@ -285,6 +301,48 @@ impl IndexQueue {
         self.pending
             .lock()
             .expect("indexer pending queue lock poisoned")
+    }
+
+    fn merges(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, MergeLook>> {
+        self.merges
+            .lock()
+            .expect("indexer merge queue lock poisoned")
+    }
+
+    /// Have `table` looked at for files to merge. A table waiting after a
+    /// failed merge keeps its wait.
+    pub(crate) fn request_merge(&self, table: &str) {
+        self.merges()
+            .entry(table.to_owned())
+            .or_insert_with(|| MergeLook {
+                failures: 0,
+                not_before: Instant::now(),
+            });
+    }
+
+    /// Have `table`, whose merge failed, looked at again after a growing wait.
+    fn retry_merge(&self, table: &str, failures: u32) {
+        let failures = failures.saturating_add(1);
+        self.merges().insert(
+            table.to_owned(),
+            MergeLook {
+                failures,
+                not_before: Instant::now() + retry_delay(failures),
+            },
+        );
+    }
+
+    /// Take the table that has waited longest among those due.
+    fn pop_due_merge(&self) -> Option<(String, u32)> {
+        let mut merges = self.merges();
+        let now = Instant::now();
+        let table = merges
+            .iter()
+            .filter(|(_, look)| look.not_before <= now)
+            .min_by_key(|(_, look)| look.not_before)
+            .map(|(table, _)| table.clone())?;
+        let look = merges.remove(&table)?;
+        Some((table, look.failures))
     }
 
     /// Add jobs to the queue and update the total counter.
@@ -361,6 +419,7 @@ impl IndexQueue {
             })
             .collect();
         self.push(jobs);
+        self.request_merge(table_name);
         Ok(())
     }
 
@@ -377,6 +436,7 @@ impl IndexQueue {
         table_name: &str,
     ) -> anyhow::Result<()> {
         self.submit(missing_jobs(catalog, data_dir, table_name, |_| true)?);
+        self.request_merge(table_name);
         Ok(())
     }
 
@@ -497,6 +557,9 @@ pub struct BackgroundIndexer {
     object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
     /// The shared pool a rebuild's memory is counted in.
     memory_pool: Arc<dyn MemoryPool>,
+    /// Where merges commit. Without it nothing is merged.
+    sink: Option<Arc<IcebergSink>>,
+    merging: Arc<MergeControl>,
 }
 
 impl BackgroundIndexer {
@@ -524,6 +587,8 @@ impl BackgroundIndexer {
             completed: Arc::new(AtomicUsize::new(0)),
             object_store_config: None,
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
+            sink: None,
+            merging: Arc::new(MergeControl::default()),
         }
     }
 
@@ -532,6 +597,30 @@ impl BackgroundIndexer {
     pub fn with_memory_pool(mut self, memory_pool: Arc<dyn MemoryPool>) -> Self {
         self.memory_pool = memory_pool;
         self
+    }
+
+    /// Merge tables' small files, committing through `sink`.
+    #[must_use]
+    pub fn with_merges(mut self, sink: Arc<IcebergSink>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Cancel a merge of `table` and wait for it to end; none starts while the
+    /// returned value is held.
+    pub(crate) async fn block_merges(&self, table: &str) -> Blocked {
+        self.merging.block(table).await
+    }
+
+    /// Whether a merge of `table` was called off without knowing whether its
+    /// commit landed, and the table has not been read from Iceberg since.
+    pub(crate) fn merge_unresolved(&self, table: &str) -> bool {
+        self.merging.is_unresolved(table)
+    }
+
+    /// `table` was read from Iceberg again, or is gone.
+    pub(crate) fn merge_resolved(&self, table: &str) {
+        self.merging.resolved(table);
     }
 
     /// Attach an S3 object storage config so index jobs for S3-backed segments
@@ -576,6 +665,16 @@ impl BackgroundIndexer {
         let object_store_config = self.object_store_config.clone();
         let provider_registry = self.provider_registry.clone();
         let memory_pool = Arc::clone(&self.memory_pool);
+        let merger = self.sink.clone().map(|sink| Merger {
+            catalog: Arc::clone(&catalog),
+            data_dir: data_dir.clone(),
+            sink,
+            providers: provider_registry.clone(),
+            object_store_config: object_store_config.clone(),
+            memory_pool: Arc::clone(&memory_pool),
+            control: Arc::clone(&self.merging),
+            input_limits: Arc::default(),
+        });
 
         let handle = tokio::spawn(async move {
             loop {
@@ -583,6 +682,12 @@ impl BackgroundIndexer {
                     // No job is due — check if we should shut down.
                     if shutdown.load(Ordering::SeqCst) {
                         break;
+                    }
+                    if let Some(merger) = &merger
+                        && let Some((table, failures)) = queue.pop_due_merge()
+                    {
+                        run_merge(merger, &queue, &table, failures).await;
+                        continue;
                     }
                     // Sleep briefly before polling again to avoid busy-waiting.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -609,6 +714,8 @@ impl BackgroundIndexer {
                             );
                         }
                         completed.fetch_add(1, Ordering::Relaxed);
+                        // The segment may now be ready to merge.
+                        queue.request_merge(&queued.job.table_name);
                     }
                     Err(error) if job_is_current(&catalog, &queued.job) => {
                         queued.failed(format!("{error:#}"));
@@ -634,9 +741,10 @@ impl BackgroundIndexer {
     ///
     /// The loop runs the queued jobs that have not failed before it exits. A
     /// job that has failed is discarded; the next start queues its segment
-    /// again.
+    /// again. A running merge is cancelled, not finished.
     pub async fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.merging.shut_down().await;
 
         if let Some(handle) = self.handle.take() {
             // Await the background task. If it panicked, log but don't
@@ -682,6 +790,37 @@ impl BackgroundIndexer {
     /// configuration.
     pub fn cancel_stale_jobs(&self) {
         self.queue.retain_current(&self.catalog);
+    }
+}
+
+/// Merge one run of `table`'s files. After one the table is looked at again;
+/// after a failure, later.
+pub(crate) async fn run_merge(merger: &Merger, queue: &IndexQueue, table: &str, failures: u32) {
+    match merger.merge_table(table).await {
+        Ok(Some(segment)) => {
+            // The settings may have changed since the merge last read them.
+            let queued =
+                queue.submit_unbuilt(&merger.catalog, &merger.data_dir, table, &segment, &[]);
+            if let Err(error) = queued {
+                tracing::error!(table, "could not queue after a merge: {error:#}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if failures == 0 {
+                tracing::error!(
+                    table,
+                    "a merge of files failed and will be tried again: {error:#}"
+                );
+            } else {
+                tracing::debug!(table, failures, "a merge of files failed again: {error:#}");
+            }
+            // It may have failed on a missing index file.
+            if let Err(error) = queue.submit_missing(&merger.catalog, &merger.data_dir, table) {
+                tracing::error!(table, "could not queue after a failed merge: {error:#}");
+            }
+            queue.retry_merge(table, failures);
+        }
     }
 }
 
@@ -843,7 +982,7 @@ async fn run_index_job(
     // The rebuild of a segment's index has to finish, so it is counted and
     // never refused.
     let memory = BuildMemory::counted(memory_pool);
-    let rows = index_source_rows(&source, object_store_config)?;
+    let rows = index_source_rows(&source.segment, object_store_config)?;
     let limits = PartLimits::for_table(source.table.settings())?;
     let scratch = data_dir.join(INDEX_BUILD_DIR);
     let build_job = job.clone();
@@ -946,17 +1085,17 @@ fn clear_deleted_star_tree(
 }
 
 /// Where the rows of the job's segment are.
-fn index_source_rows(
-    source: &IndexSource,
+pub(crate) fn index_source_rows(
+    segment: &crate::catalog::SegmentMetadata,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
 ) -> anyhow::Result<SegmentRows<'static>> {
-    if let Some(path) = source.segment.local_parquet_path() {
+    if let Some(path) = segment.local_parquet_path() {
         return Ok(SegmentRows::File(path));
     }
     let config = object_store_config.context("remote index job requires object storage config")?;
     Ok(SegmentRows::Object {
         config: config.clone(),
-        location: source.segment.parquet_location.clone(),
+        location: segment.parquet_location.clone(),
         runtime: tokio::runtime::Handle::current(),
     })
 }
@@ -1286,6 +1425,7 @@ mod tests {
             cat.add_segment(
                 "events",
                 crate::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg1".to_owned(),
                     row_count: 1,
                     size_bytes: 1,
@@ -1451,6 +1591,7 @@ mod tests {
             cat.add_segment(
                 "test_table",
                 crate::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg1".to_owned(),
                     row_count: 100,
                     size_bytes: 5000,
@@ -1584,6 +1725,7 @@ mod tests {
             cat.add_segment(
                 "cities",
                 crate::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg1".to_owned(),
                     row_count: 3,
                     size_bytes: 5000,
@@ -1703,6 +1845,7 @@ mod tests {
             cat.add_segment(
                 "test",
                 crate::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg1".to_owned(),
                     row_count: 3,
                     size_bytes: 5000,
@@ -1786,6 +1929,7 @@ mod tests {
             .add_segment(
                 "cities",
                 crate::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg1".to_owned(),
                     row_count: 3,
                     size_bytes: 5000,

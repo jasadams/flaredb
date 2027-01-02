@@ -127,6 +127,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     let publication_catalog = Arc::clone(&catalog);
     let publication_registry = Arc::clone(&registry);
     let metadata = SegmentMetadata {
+        sorted: None,
         id: "segment".into(),
         row_count: ROWS,
         size_bytes: std::fs::metadata(&path)?.len(),

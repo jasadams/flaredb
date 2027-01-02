@@ -786,6 +786,7 @@ mod tests {
             .table_uuid()
             .to_owned();
         let meta = crate::catalog::SegmentMetadata {
+            sorted: None,
             id: "seg_a".into(),
             row_count: 3,
             size_bytes: 1,
@@ -798,6 +799,7 @@ mod tests {
 
     fn segment_b() -> crate::catalog::SegmentMetadata {
         crate::catalog::SegmentMetadata {
+            sorted: None,
             id: "seg_b".into(),
             row_count: 1,
             size_bytes: 1,

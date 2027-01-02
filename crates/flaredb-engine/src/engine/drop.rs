@@ -22,6 +22,8 @@ pub async fn drop_table_command(
     table_name: &str,
     state: &mut EngineState,
 ) -> Result<()> {
+    // A merge commits to the table and reads its folder.
+    let merges_blocked = state.indexer.block_merges(table_name).await;
     let written = state
         .active_ingestions
         .get(table_name)
@@ -94,7 +96,11 @@ pub async fn drop_table_command(
         .is_none()
     {
         state.stop_recovery_pending.remove(table_name);
+        state.indexer.merge_resolved(table_name);
     }
+    drop(merges_blocked);
+    // A refused DROP leaves a table that may have files to merge.
+    state.indexer.queue().request_merge(table_name);
     dropped
 }
 
@@ -117,7 +123,8 @@ struct RefusedDropRestore<'a> {
 /// Put back what [`drop_table_command`] stopped before a refused Iceberg drop.
 ///
 /// A writer was aborted, so memory may lag a seal that committed before the
-/// abort: rebuild the table from Iceberg first. A program's own writer stays
+/// abort, and a merge cancelled during its commit may have landed: either way
+/// the table is rebuilt from Iceberg first. A program's own writer stays
 /// closed, its unsaved rows discarded. A streaming table restarts
 /// through the normal start path and the DROP checks that all its partitions
 /// registered; a failed restart stops its new source, restores the captured
@@ -126,7 +133,9 @@ async fn restore_after_refused_drop(
     restore: RefusedDropRestore<'_>,
     state: &mut EngineState,
 ) -> Result<()> {
-    let Some(streaming) = restore.written else {
+    // A merge cancelled during its commit may have landed: only Iceberg tells.
+    let unresolved = state.indexer.merge_unresolved(restore.table_name);
+    if restore.written.is_none() && !unresolved {
         restore_captured_provider(
             restore.ctx,
             restore.table_name,
@@ -142,7 +151,8 @@ async fn restore_after_refused_drop(
             restore.data_dir,
             restore.table_name,
         );
-    };
+    }
+    let streaming = restore.written == Some(true);
     if let Err(error) =
         rebuild_table_from_iceberg(restore.catalog, restore.data_dir, state, restore.table_name)
             .await
@@ -161,6 +171,7 @@ async fn restore_after_refused_drop(
             )),
         };
     }
+    state.indexer.merge_resolved(restore.table_name);
     if let Err(error) = refresh_captured_provider(
         restore.provider_handle.as_ref(),
         restore.catalog,

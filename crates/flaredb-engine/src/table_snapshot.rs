@@ -609,6 +609,7 @@ mod tests {
 
     fn sealed_metadata(id: &str) -> SegmentMetadata {
         SegmentMetadata {
+            sorted: None,
             id: id.to_owned(),
             row_count: 3,
             size_bytes: 100,
