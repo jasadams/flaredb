@@ -316,14 +316,21 @@ impl Merger {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let paths = chosen.paths.clone();
         let sorted_column = chosen.sorted_column.clone();
+        let batch_rows = chosen.plan.batch_rows;
         let cancel = cancel.clone();
         let reading = tokio::task::spawn_blocking(move || {
-            let merged = merge_rows(&paths, &schema, sorted_column.as_deref(), |batch| {
-                anyhow::ensure!(!cancel.is_cancelled(), "the merge was called off");
-                sender
-                    .blocking_send(Ok(batch))
-                    .map_err(|_| anyhow::anyhow!("the merged file is no longer written"))
-            });
+            let merged = merge_rows(
+                &paths,
+                &schema,
+                sorted_column.as_deref(),
+                batch_rows,
+                |batch| {
+                    anyhow::ensure!(!cancel.is_cancelled(), "the merge was called off");
+                    sender
+                        .blocking_send(Ok(batch))
+                        .map_err(|_| anyhow::anyhow!("the merged file is no longer written"))
+                },
+            );
             if let Err(error) = &merged {
                 // The writer fails on it; it may already have failed itself.
                 let _ = sender.blocking_send(Err(anyhow::anyhow!("{error:#}")));

@@ -16,8 +16,17 @@ use datafusion::parquet::arrow::arrow_reader::{
 
 use crate::iceberg_schema::cast_batch_to_schema;
 
-/// Rows read from an input, and put out, at a time.
-pub(super) const BATCH_ROWS: usize = 1024;
+/// The most rows read from an input, or put out, at a time.
+const BATCH_ROWS: u64 = 1024;
+/// The decoded bytes a batch of wide rows is kept to.
+const BATCH_BYTES: u64 = 1024 * 1024;
+
+/// Rows of `row_width` decoded bytes to take at a time.
+pub(super) fn batch_rows(row_width: u64) -> usize {
+    let rows = (BATCH_BYTES / row_width.max(1)).clamp(1, BATCH_ROWS);
+    // At most BATCH_ROWS.
+    usize::try_from(rows).unwrap_or(1)
+}
 
 /// Where the rows of one input are in the merged file.
 #[derive(Debug, PartialEq, Eq)]
@@ -131,6 +140,8 @@ fn take_rows(
 /// Give `emit` the rows of the files `inputs`, as the columns of `schema`, in
 /// the order of the merged file, and return where each input's rows went.
 ///
+/// Rows are read and put out `batch_rows` at a time.
+///
 /// With `sorted_column`, which every input is in the order of, the rows come out
 /// in its order (ascending, nulls first, equal values in the order of the
 /// inputs). Without it the inputs follow each other. Stops at the first error
@@ -139,6 +150,7 @@ pub(super) fn merge_rows(
     inputs: &[PathBuf],
     schema: &SchemaRef,
     sorted_column: Option<&str>,
+    batch_rows: usize,
     mut emit: impl FnMut(RecordBatch) -> Result<()>,
 ) -> Result<Vec<RowMap>> {
     let key = sorted_column
@@ -162,7 +174,7 @@ pub(super) fn merge_rows(
         let file = File::open(path)
             .with_context(|| format!("open the file to merge {}", path.display()))?;
         ParquetRecordBatchReaderBuilder::try_new(file)
-            .and_then(|builder| builder.with_batch_size(BATCH_ROWS).build())
+            .and_then(|builder| builder.with_batch_size(batch_rows).build())
             .with_context(|| format!("read the file to merge {}", path.display()))
     };
     let mut written = 0_u32;
@@ -206,7 +218,7 @@ pub(super) fn merge_rows(
     }
 
     let mut positions: Vec<Vec<u32>> = inputs.iter().map(|_| Vec::new()).collect();
-    let mut picked: Vec<(usize, usize)> = Vec::with_capacity(BATCH_ROWS);
+    let mut picked: Vec<(usize, usize)> = Vec::with_capacity(batch_rows);
     while let Some(&input) = heap.first() {
         let cursor = &mut cursors[input];
         picked.push((input, cursor.row));
@@ -216,7 +228,7 @@ pub(super) fn merge_rows(
         // The picked rows point into the current batches, so they are put out
         // before a batch is replaced.
         let used_up = cursor.row == cursor.batch.num_rows();
-        if used_up || picked.len() == BATCH_ROWS {
+        if used_up || picked.len() == batch_rows {
             emit(take_rows(schema, &cursors, &picked)?)?;
             picked.clear();
         }
@@ -267,7 +279,7 @@ mod tests {
 
     fn merged(inputs: &[PathBuf], sorted: Option<&str>) -> (RecordBatch, Vec<RowMap>) {
         let mut batches = Vec::new();
-        let maps = merge_rows(inputs, &schema(), sorted, |batch| {
+        let maps = merge_rows(inputs, &schema(), sorted, 1024, |batch| {
             batches.push(batch);
             Ok(())
         })
@@ -352,7 +364,7 @@ mod tests {
     fn a_failed_write_stops_the_merge() {
         let directory = tempfile::tempdir().unwrap();
         let inputs = [file(directory.path(), "a", &[Some(1)])];
-        let error = merge_rows(&inputs, &schema(), Some("at"), |_| {
+        let error = merge_rows(&inputs, &schema(), Some("at"), 1024, |_| {
             anyhow::bail!("disk full")
         })
         .unwrap_err();

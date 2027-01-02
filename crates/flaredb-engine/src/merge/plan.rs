@@ -1,15 +1,23 @@
 //! What a merge will hold in memory, from the footers of its inputs.
 
 use anyhow::{Context, Result};
-use datafusion::parquet::basic::Type;
+use datafusion::parquet::basic::{Compression, Type};
 use datafusion::parquet::file::metadata::ParquetMetaData;
 
-use super::rows::BATCH_ROWS;
+use super::rows::batch_rows;
 use crate::iceberg_sink::RowGroupLimit;
 
 /// Where a merged file ends a row group, when memory allows.
 const ROW_GROUP_ROWS: usize = 250_000;
 const ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
+/// The row group's share of a merge's memory: the writer holds about three
+/// times the row group it is writing (its pages, the buffer it is serialised
+/// into, and that buffer's spare capacity).
+const ROW_GROUP_COPIES: u64 = 3;
+const ROW_GROUPS_IN_SHARE: u64 = 8;
+/// The batches of output rows held at once: one being put together, one
+/// waiting to be written and one being written.
+const OUTPUT_BATCHES: u64 = 3;
 /// A column's dictionary page in the Parquet writer's default settings.
 const DICTIONARY_BYTES: u64 = 1024 * 1024;
 /// The data page limit the merged file is written with.
@@ -20,6 +28,8 @@ const PAGE_BYTES: u64 = 64 * 1024;
 struct Column {
     /// The largest uncompressed column chunk.
     chunk: u64,
+    /// Whether a page is held both as stored and decompressed.
+    compressed: bool,
     /// Decoded bytes of one row.
     width: u64,
 }
@@ -32,7 +42,8 @@ pub(super) struct InputCost {
     row_width: u64,
     /// Bytes of one row as the file encodes it, before compression.
     encoded_width: u64,
-    /// Dictionaries and pages the writer holds for a file of these columns.
+    /// What the writer holds outside the row group for a file of these
+    /// columns: each one's open page and dictionary table.
     writer_columns: u64,
 }
 
@@ -62,14 +73,17 @@ impl InputCost {
                         u64::try_from(data).context("column size")?.div_ceil(rows) + 4
                     }
                 };
+                let compressed = chunk.compression() != Compression::UNCOMPRESSED;
                 match columns.get_mut(index) {
                     Some(column) => {
                         column.chunk = column.chunk.max(bytes);
                         column.width = column.width.max(width);
+                        column.compressed |= compressed;
                     }
                     None => columns.push(Column {
                         chunk: bytes,
                         width,
+                        compressed,
                     }),
                 }
             }
@@ -83,20 +97,21 @@ impl InputCost {
             .map(datafusion::parquet::file::metadata::RowGroupMetaData::total_byte_size)
             .sum();
         let encoded_width = u64::try_from(encoded).context("file size")?.div_ceil(rows);
-        let batch = BATCH_ROWS as u64;
+        // A merge reads every input in batches no larger than these.
+        let batch = batch_rows(columns.iter().map(|column| column.width).sum()) as u64;
         let cost = columns.iter().fold(Self::default(), |cost, column| {
             let decoded = batch * column.width;
-            // The dictionary page, the compressed and the decoded data page,
-            // and the batch read from them.
+            // The dictionary page, the data page (twice when it is
+            // decompressed), and the batch read from them.
+            let pages = if column.compressed { 2 } else { 1 };
             let reader = column.chunk.min(DICTIONARY_BYTES)
-                + 2 * column.chunk.min(PAGE_BYTES.max(decoded))
+                + pages * column.chunk.min(PAGE_BYTES.max(decoded))
                 + decoded;
             Self {
                 reader: cost.reader + reader,
                 row_width: cost.row_width + column.width,
                 writer_columns: cost.writer_columns
-                    + column.chunk.saturating_mul(2).min(DICTIONARY_BYTES)
-                    + PAGE_BYTES.min(column.chunk.saturating_mul(2)),
+                    + column.chunk.saturating_mul(2).min(PAGE_BYTES),
                 encoded_width,
             }
         });
@@ -116,6 +131,8 @@ pub(super) struct Input {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Plan {
     pub row_group: RowGroupLimit,
+    /// Rows read and put out at a time.
+    pub batch_rows: usize,
     /// What the row merge is charged for, the row maps included.
     pub rows_bytes: u64,
     /// What is still held while the indexes are merged.
@@ -134,7 +151,7 @@ pub(super) fn plan(
 ) -> (Plan, usize) {
     let map_bytes = if mapped { total_rows * 4 } else { 0 };
     let row_group_bytes = share.map_or(ROW_GROUP_BYTES, |share| {
-        usize::try_from(share / 2)
+        usize::try_from(share / ROW_GROUPS_IN_SHARE)
             .unwrap_or(ROW_GROUP_BYTES)
             .clamp(1024 * 1024, ROW_GROUP_BYTES)
     });
@@ -149,13 +166,12 @@ pub(super) fn plan(
         .map(|i| i.rows.encoded_width)
         .max()
         .unwrap_or(0);
+    let batch_rows = batch_rows(widest);
     // A row group ends at its byte limit, or sooner at its row limit.
-    let row_group =
-        |width: u64| (row_group_bytes as u64).min(width.saturating_mul(ROW_GROUP_ROWS as u64));
-    // The row group being written, the copy of it serialised to be stored, and
-    // the batch being put together.
-    let writer =
-        row_group(widest) + row_group(encoded) + writer_columns + widest * BATCH_ROWS as u64;
+    let row_group = (row_group_bytes as u64).min(encoded.saturating_mul(ROW_GROUP_ROWS as u64));
+    let writer = ROW_GROUP_COPIES * row_group
+        + writer_columns
+        + OUTPUT_BATCHES * widest.saturating_mul(batch_rows as u64);
 
     let mut rows_bytes = writer + map_bytes;
     let mut index_bytes = map_bytes;
@@ -172,6 +188,7 @@ pub(super) fn plan(
             rows: ROW_GROUP_ROWS,
             bytes: row_group_bytes,
         },
+        batch_rows,
         rows_bytes,
         index_bytes,
     };
@@ -203,12 +220,22 @@ mod tests {
         assert_eq!(all.row_group.bytes, ROW_GROUP_BYTES);
         assert_eq!(all.row_group.rows, ROW_GROUP_ROWS);
 
-        // The row group is charged at 25 MB, and its serialised copy at 10 MB.
-        let (_, fit) = plan(&inputs, 1_000, Some(100 * MB), true);
-        assert_eq!(fit, 6);
+        // The row group ends at an eighth of the share and is charged three
+        // times over.
+        let (eighth, fit) = plan(&inputs, 1_000, Some(96 * MB), true);
+        assert_eq!(eighth.row_group.bytes, 12 * 1024 * 1024);
+        assert_eq!(fit, 9);
         let (small, fit) = plan(&inputs, 1_000, Some(MB), true);
         assert_eq!(fit, 2);
         assert_eq!(small.row_group.bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn wide_rows_are_taken_in_smaller_batches() {
+        let mut wide = input(1);
+        wide.rows.row_width = 40 * 1024;
+        assert_eq!(plan(&[wide, wide], 1_000, None, true).0.batch_rows, 25);
+        assert_eq!(plan(&[input(1)], 1_000, None, true).0.batch_rows, 1024);
     }
 
     #[test]
