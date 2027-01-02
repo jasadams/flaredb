@@ -585,7 +585,7 @@ fn unreadable(path: &Path, error: &anyhow::Error) -> anyhow::Error {
 /// An inverted index being built from a segment's rows a part at a time.
 ///
 /// Each part is indexed on its own and written to a temporary file; the files
-/// are then merged. Parts must be added in the data file's row order, since
+/// are then merged, at most [`MERGE_FAN_IN`] at a time. Parts must be added in the data file's row order, since
 /// the index names rows by their place in it.
 #[derive(Debug)]
 pub struct InvertedParts<'a> {
@@ -639,12 +639,46 @@ impl<'a> InvertedParts<'a> {
         Ok(())
     }
 
+    /// Merge `parts` into a file at `output` whose row numbers count from row
+    /// `first` of the segment.
+    fn merge(&self, parts: &[(PathBuf, u32)], first: u32, output: &Path) -> Result<()> {
+        let shifts: Vec<_> = parts
+            .iter()
+            .map(|&(_, start)| move |rows: RoaringBitmap| shift(rows, start - first))
+            .collect();
+        let inputs: Vec<_> = parts
+            .iter()
+            .zip(&shifts)
+            .map(|((path, _), rows)| InvertedInput { path, rows })
+            .collect();
+        write_file(output, |writer| {
+            merge_inverted_indexes(&inputs, writer, self.memory)
+        })
+    }
+
     /// Merge the parts into the index file at `path`. With no rows it covers no
     /// column.
     ///
     /// # Errors
     /// A file operation fails, or `memory` refuses.
-    pub fn publish(self, path: &Path) -> Result<()> {
+    pub fn publish(mut self, path: &Path) -> Result<()> {
+        // A merge holds its inputs open, so many parts are first merged into
+        // fewer, larger ones.
+        let mut pass = 0;
+        while self.parts.len() > MERGE_FAN_IN {
+            let mut fewer = Vec::new();
+            for (number, group) in self.parts.chunks(MERGE_FAN_IN).enumerate() {
+                let merged = self.staging.path().join(format!("merged-{pass}-{number}"));
+                let first = group[0].1;
+                self.merge(group, first, &merged)?;
+                for (part, _) in group {
+                    std::fs::remove_file(part).context("remove a merged inverted index part")?;
+                }
+                fewer.push((merged, first));
+            }
+            self.parts = fewer;
+            pass += 1;
+        }
         let temporary = temporary_path(path);
         if self.parts.is_empty() {
             let empty = InvertedIndex::build(&[], self.columns)?;
@@ -655,20 +689,7 @@ impl<'a> InvertedParts<'a> {
                 .and_then(|file| file.sync_all())
                 .context("failed to fsync temp inverted index file")?;
         } else {
-            let shifts: Vec<_> = self
-                .parts
-                .iter()
-                .map(|&(_, first)| move |rows: RoaringBitmap| shift(rows, first))
-                .collect();
-            let inputs: Vec<_> = self
-                .parts
-                .iter()
-                .zip(&shifts)
-                .map(|((part, _), rows)| InvertedInput { path: part, rows })
-                .collect();
-            write_file(&temporary, |writer| {
-                merge_inverted_indexes(&inputs, writer, self.memory)
-            })?;
+            self.merge(&self.parts, 0, &temporary)?;
         }
         std::fs::rename(&temporary, path).with_context(|| {
             format!(
@@ -679,6 +700,9 @@ impl<'a> InvertedParts<'a> {
         })
     }
 }
+
+/// The most index files one merge reads, and so holds open.
+const MERGE_FAN_IN: usize = 64;
 
 fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -948,7 +972,6 @@ fn add_array_to_value_map(
     )
 }
 
-/// Build the inverted index of `batches` as one part ([`InvertedParts`]) into
 /// Check if a data type is supported for inverted indexing.
 pub const fn is_indexable_type(dt: &DataType) -> bool {
     matches!(
@@ -988,7 +1011,7 @@ pub(crate) fn rows_in_file(path: &Path, column: &str, value: &str) -> Option<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use roaring::MultiOps as _;
     use std::sync::Arc;
@@ -1316,5 +1339,39 @@ mod tests {
             std::fs::metadata(&path).unwrap().len(),
             expected.len() as u64
         );
+    }
+
+    /// More parts than one merge reads are merged in passes, keeping each
+    /// row's number.
+    #[test]
+    fn more_parts_than_one_merge_reads_keep_every_row() {
+        let columns = ["name".to_owned()];
+        let batches: Vec<_> = (0..2 * MERGE_FAN_IN + 5)
+            .map(|part| {
+                let names = StringArray::from(vec![
+                    Some("every".to_owned()),
+                    Some(format!("v{}", part % 3)),
+                    None,
+                ]);
+                RecordBatch::try_from_iter([("name", Arc::new(names) as ArrayRef)]).unwrap()
+            })
+            .collect();
+        let directory = TempDir::new().unwrap();
+        let memory = BuildMemory::unbounded();
+        let mut parts = InvertedParts::new(&columns, directory.path(), &memory).unwrap();
+        for batch in &batches {
+            parts.add(std::slice::from_ref(batch)).unwrap();
+        }
+        let path = directory.path().join("merged.idx");
+        parts.publish(&path).unwrap();
+
+        let whole = InvertedIndex::build(&batches, &columns).unwrap();
+        for value in ["every", "v0", "v2"] {
+            assert_eq!(
+                rows_in_file(&path, "name", value),
+                Some(whole.columns["name"][value].iter().collect()),
+                "{value}"
+            );
+        }
     }
 }
