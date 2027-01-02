@@ -108,6 +108,13 @@ or the local index files are lost. Today that loads the whole file, so merging w
 problem into the 2.4 GB one. The rebuild will read 100,000 rows at a time, build a small index for
 each part, and merge those with the code above. This must ship **before** any file is merged.
 
+**Ordinary saves have the same waste.** Of the 2.4 GB, 1.74 GB is the rows themselves, unpacked:
+54 bytes a row on disk, 348 in memory, because every repeated string is written out in full. The
+build unpacks every column, although Arcstream's indexes use 10 of 19. A save does the same to
+its 500,000 rows, about 174 MB by the same figures, and none of those rows are counted against
+`--memory-limit`. So part 1 covers saves too: unpack only the columns the indexes use, a part at a
+time, and count them.
+
 ## Swapping the files
 
 1. Pick the files. Write the merged file and its indexes under a new segment id. Nothing sees
@@ -174,7 +181,7 @@ Pinot also has a separate task for this. Until then upsert tables are not merged
 
 | | Part | Done when |
 |---|---|---|
-| 1 | Build and rebuild indexes in parts, by merging indexes | An index on a 5-million-row file builds within 20% of an 896 MB limit, and is identical to today's |
+| 1 | Build indexes in parts, by merging indexes: saves, loads and rebuilds | An index on a 5-million-row file builds within 20% of an 896 MB limit, and is identical to today's; a save unpacks only the indexed columns, in parts, and counts them |
 | 2 | Vendored commit; startup understands merges and removed snapshots | A table with merged files and expired snapshots restarts with the same rows and Kafka positions |
 | 3 | The merging itself, with `mergeConfig` | The 247-file test table merges by itself while loading and under queries; results never change; queries still use the indexes; speed matches the table at the top |
 | 4 | Removing old snapshots and files | Disk returns to one copy after a day; a quiet partition keeps its place |
