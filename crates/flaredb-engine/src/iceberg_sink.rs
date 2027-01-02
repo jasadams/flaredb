@@ -1513,9 +1513,12 @@ impl IcebergSink {
             }
             let paths = futures::stream::iter(chunk.to_vec()).boxed();
             if let Err(error) = table.file_io().delete_stream(paths).await {
+                // An object store names each failed key as it is tried; of a
+                // larger batch only its size and first file are repeated here.
                 tracing::warn!(
                     table = %table.identifier().name(),
-                    files = ?chunk,
+                    first_file = chunk.first(),
+                    files = chunk.len(),
                     "failed to delete files no snapshot uses: {error}"
                 );
             }
@@ -1733,36 +1736,40 @@ impl IcebergSink {
     }
 }
 
+/// The current snapshot and each one it came from, newest first, as far as the
+/// table still holds them.
+pub(crate) fn snapshot_chain(table: &Table) -> Vec<iceberg::spec::SnapshotRef> {
+    let metadata = table.metadata_ref();
+    metadata
+        .current_snapshot_id()
+        .map(|id| iceberg::util::snapshot::ancestors_of(&metadata, id).collect())
+        .unwrap_or_default()
+}
+
 /// Refuse `snapshot_ids` unless they are the oldest snapshots of the current
 /// one's history: removing them then leaves one unbroken chain.
 fn ensure_oldest(table: &Table, snapshot_ids: &[i64]) -> Result<()> {
-    let metadata = table.metadata();
     let wanted: HashSet<i64> = snapshot_ids.iter().copied().collect();
-    let mut found = 0;
-    let mut next = metadata.current_snapshot_id();
-    let mut visited = HashSet::new();
-    while let Some(snapshot) = next.and_then(|id| metadata.snapshot_by_id(id)) {
-        anyhow::ensure!(
-            visited.insert(snapshot.snapshot_id()),
-            "cycle in owned snapshot ancestry"
-        );
-        if wanted.contains(&snapshot.snapshot_id()) {
-            anyhow::ensure!(
-                metadata.current_snapshot_id() != Some(snapshot.snapshot_id()),
-                "the current snapshot cannot be removed"
-            );
-            found += 1;
-        } else {
-            anyhow::ensure!(
-                found == 0,
-                "the snapshots to remove are not the oldest of the history"
-            );
-        }
-        next = snapshot.parent_snapshot_id();
-    }
     anyhow::ensure!(
-        found == wanted.len(),
+        table
+            .metadata()
+            .current_snapshot_id()
+            .is_none_or(|current| !wanted.contains(&current)),
+        "the current snapshot cannot be removed"
+    );
+    let chain: Vec<i64> = snapshot_chain(table)
+        .iter()
+        .map(|snapshot| snapshot.snapshot_id())
+        .collect();
+    anyhow::ensure!(
+        wanted.iter().all(|id| chain.contains(id)),
         "a snapshot to remove is not in the history"
+    );
+    anyhow::ensure!(
+        chain[chain.len() - wanted.len()..]
+            .iter()
+            .all(|id| wanted.contains(id)),
+        "the snapshots to remove are not the oldest of the history"
     );
     Ok(())
 }

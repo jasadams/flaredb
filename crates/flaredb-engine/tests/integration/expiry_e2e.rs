@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use flaredb_engine::engine::{Engine, EngineOptions};
+use flaredb_engine::engine::{Engine, EngineOptions, IcebergCatalog};
 use flaredb_engine::expiry::{RETENTION, expire};
 use flaredb_engine::merge::MergeConfig;
+use flaredb_engine::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig, build_object_store};
 use flaredb_engine::table_settings::TableSettings;
 use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use flaredb_engine::write::SegmentLimits;
+use futures::TryStreamExt;
+use object_store::ObjectStore;
 use tokio_util::sync::CancellationToken;
 use tracing::field::{Field as LoggedField, Visit};
 use tracing::{Event, Subscriber};
@@ -677,4 +680,58 @@ async fn no_file_a_remaining_snapshot_uses_is_ever_deleted() {
         assert!(left_over.is_empty(), "'{table}' kept {left_over:?}");
     }
     engine.shutdown().await;
+}
+
+/// The same with the warehouse in object storage: the replaced files, manifests
+/// and manifest lists are gone from the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_day_after_a_merge_object_storage_holds_one_copy() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config = ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("expiry-{}", uuid::Uuid::now_v7()),
+        access_key_id: "key".to_owned(),
+        secret_access_key: "secret".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    };
+    let bucket = build_object_store(&config).expect("store");
+    let mut options = EngineOptions::new(directory.path().join("data"));
+    options.iceberg_catalog = IcebergCatalog::File {
+        warehouse: Some(format!("s3://{}/wh", config.bucket)),
+    };
+    options.object_store = Some(config);
+    let mut engine = Engine::open(options).await.expect("open");
+    engine
+        .create_table("events", &schema(), merging())
+        .await
+        .expect("create");
+    for (name, ids) in [("a", 0..10), ("b", 10..20), ("c", 20..30)] {
+        let path = load_file(directory.path(), &format!("{name}.csv"), ids);
+        engine.load(&path, "events", |_| {}).await.expect("load");
+    }
+    settled(&engine, "events", 1).await;
+    let before = answer(&engine, QUERIES[0]).await;
+
+    let parquet = |keys: &[String]| keys.iter().filter(|key| key.ends_with(".parquet")).count();
+    let avro = |keys: &[String]| keys.iter().filter(|key| key.ends_with(".avro")).count();
+    let held = keys_in(&bucket).await;
+    assert_eq!(parquet(&held), 4, "{held:?}");
+    remove_history(&mut engine, "events", A_DAY_LATER).await;
+
+    let held = keys_in(&bucket).await;
+    assert_eq!(parquet(&held), 1, "{held:?}");
+    // One manifest list and the four manifests it names, as on a local disk.
+    assert_eq!(avro(&held), 5, "{held:?}");
+    assert_eq!(answer(&engine, QUERIES[0]).await, before);
+    engine.shutdown().await;
+}
+
+async fn keys_in(bucket: &Arc<dyn ObjectStore>) -> Vec<String> {
+    bucket
+        .list(None)
+        .map_ok(|object| object.location.to_string())
+        .try_collect()
+        .await
+        .expect("list the bucket")
 }

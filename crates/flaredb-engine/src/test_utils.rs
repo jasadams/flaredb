@@ -460,6 +460,7 @@ pub struct CommitFaultCatalog {
     on_load: CatalogHook,
     on_update: CatalogHook,
     fail_after_update: std::sync::atomic::AtomicBool,
+    stall_update: std::sync::atomic::AtomicBool,
     fail_update: std::sync::Mutex<Option<iceberg::ErrorKind>>,
     fail_loads_after_update: std::sync::atomic::AtomicBool,
     fail_loads: std::sync::atomic::AtomicBool,
@@ -473,6 +474,7 @@ impl CommitFaultCatalog {
             on_load: CatalogHook::default(),
             on_update: CatalogHook::default(),
             fail_after_update: std::sync::atomic::AtomicBool::new(false),
+            stall_update: std::sync::atomic::AtomicBool::new(false),
             fail_update: std::sync::Mutex::new(None),
             fail_loads_after_update: std::sync::atomic::AtomicBool::new(false),
             fail_loads: std::sync::atomic::AtomicBool::new(false),
@@ -499,6 +501,13 @@ impl CommitFaultCatalog {
     /// Run `hook` at the next `update_table`, before it is applied.
     pub fn on_next_update(&self, hook: impl FnOnce() + Send + 'static) {
         self.on_update.set(hook);
+    }
+
+    /// Never answer the next `update_table`, as a catalog that stops responding
+    /// does. Nothing is applied.
+    pub fn stall_next_update(&self) {
+        self.stall_update
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Apply the next `update_table` and then report that its outcome is
@@ -607,6 +616,12 @@ impl iceberg::Catalog for CommitFaultCatalog {
         &self,
         commit: iceberg::TableCommit,
     ) -> iceberg::Result<iceberg::UpdateTableResult> {
+        if self
+            .stall_update
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         self.on_update.run();
         if let Some(kind) = self.fail_update.lock().expect("commit fault lock").take() {
             return Err(iceberg::Error::new(

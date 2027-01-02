@@ -19,7 +19,7 @@ use iceberg::spec::{ManifestList, ManifestStatus, SnapshotRef};
 use iceberg::table::Table;
 use tokio_util::sync::CancellationToken;
 
-use crate::iceberg_sink::{IcebergSink, data_file_id};
+use crate::iceberg_sink::{IcebergSink, data_file_id, snapshot_chain};
 
 /// How long history is kept after it is replaced: a file a merge replaced is on
 /// disk for a day more, and a query or another Iceberg reader has that long to
@@ -41,8 +41,8 @@ struct Removal {
 /// before `now_ms`, never the current snapshot, and delete what only it used,
 /// with the index folders of the deleted data files.
 ///
-/// `cancel` stops it: before the commit nothing has changed; after it, the
-/// files not yet deleted are left on disk, as after a kill.
+/// `cancel` stops it: before the commit nothing has changed. During or after
+/// the commit, whatever was not yet deleted is left on disk, as after a kill.
 ///
 /// Returns when, in milliseconds since the epoch, the oldest snapshot left can
 /// next be removed; `None` when only the current one is left.
@@ -74,7 +74,11 @@ pub async fn expire(
     if cancel.is_cancelled() {
         return Ok(next);
     }
-    sink.remove_snapshots(table, &removal.snapshots).await?;
+    let committed = tokio::select! {
+        committed = commit(sink, table, &removal.snapshots) => committed,
+        () = cancel.cancelled() => return Ok(next),
+    };
+    committed?;
     tracing::info!(
         table,
         snapshots = removal.snapshots.len(),
@@ -85,7 +89,7 @@ pub async fn expire(
 
     let content: Vec<String> = removal.content_files.into_iter().collect();
     sink.delete_files(&loaded, &content, cancel).await;
-    delete_index_folders(&data_dir.join("tables").join(table), &content, cancel).await?;
+    delete_index_folders(&data_dir.join("tables").join(table), &content, cancel).await;
     let metadata: Vec<String> = removal
         .manifests
         .into_iter()
@@ -93,6 +97,29 @@ pub async fn expire(
         .collect();
     sink.delete_files(&loaded, &metadata, cancel).await;
     Ok(next)
+}
+
+/// Remove `snapshots` from `table`. A commit can land and still return an
+/// error; their files could not be found again, so that counts as done.
+async fn commit(sink: &IcebergSink, table: &str, snapshots: &[i64]) -> Result<()> {
+    let Err(error) = sink.remove_snapshots(table, snapshots).await else {
+        return Ok(());
+    };
+    let Ok(now) = sink.load_owned_table(table).await else {
+        return Err(error);
+    };
+    let metadata = now.metadata();
+    if snapshots
+        .iter()
+        .any(|id| metadata.snapshot_by_id(*id).is_some())
+    {
+        return Err(error);
+    }
+    tracing::warn!(
+        table,
+        "old history was removed although its commit returned an error: {error:#}"
+    );
+    Ok(())
 }
 
 /// The place, in a history whose commit times are `committed` newest first, of
@@ -107,26 +134,13 @@ const fn oldest_kept(committed: &[i64], cutoff: i64) -> usize {
     oldest
 }
 
-/// The table's snapshots, the current one first, each followed by its parent.
+/// The table's history, which must be all the snapshots it has.
 fn history(table: &Table) -> Result<Vec<SnapshotRef>> {
-    let metadata = table.metadata();
-    let mut chain = Vec::new();
-    let mut next = metadata.current_snapshot_id();
-    while let Some(id) = next {
-        let Some(snapshot) = metadata.snapshot_by_id(id) else {
-            break;
-        };
-        anyhow::ensure!(
-            chain.len() < metadata.snapshots().len(),
-            "cycle in the snapshot history"
-        );
-        next = snapshot.parent_snapshot_id();
-        chain.push(snapshot.clone());
-    }
+    let chain = snapshot_chain(table);
     // A snapshot beside the chain (a branch another tool made) may use files
     // the chain no longer does.
     anyhow::ensure!(
-        chain.len() == metadata.snapshots().len(),
+        chain.len() == table.metadata().snapshots().len(),
         "the table has snapshots outside the history of its current one; \
          its old history is not removed"
     );
@@ -182,11 +196,11 @@ async fn plan(table: &Table, chain: &[SnapshotRef], oldest_kept: usize) -> Resul
             ))
         })
         .collect();
-    let lists: Vec<_> = futures::stream::iter(reads)
-        .buffered(crate::query_exec::max_concurrent_segment_scans())
-        .try_collect()
-        .await?;
-    for (location, list) in lists {
+    // One list at a time is reduced: each names every manifest of its snapshot,
+    // so holding all of them would follow the size of the table.
+    let mut lists =
+        futures::stream::iter(reads).buffered(crate::query_exec::max_concurrent_segment_scans());
+    while let Some((location, list)) = lists.try_next().await? {
         removal.manifests.extend(
             list.entries()
                 .iter()
@@ -210,17 +224,19 @@ async fn manifest_list(
 }
 
 /// Delete the index folder of each data file in `files` (a delete file has
-/// none).
-async fn delete_index_folders(
-    table_dir: &Path,
-    files: &[String],
-    cancel: &CancellationToken,
-) -> Result<()> {
+/// none). One that cannot be deleted is logged and does not stop the others.
+async fn delete_index_folders(table_dir: &Path, files: &[String], cancel: &CancellationToken) {
     for url in files {
         if cancel.is_cancelled() {
             break;
         }
-        let folder = table_dir.join(data_file_id(url)?);
+        let folder = match data_file_id(url) {
+            Ok(id) => table_dir.join(id),
+            Err(error) => {
+                tracing::warn!(file = url, "no index folder to delete: {error:#}");
+                continue;
+            }
+        };
         match tokio::fs::remove_dir_all(&folder).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -229,7 +245,6 @@ async fn delete_index_folders(
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

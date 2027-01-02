@@ -251,6 +251,8 @@ impl ObjectStoreStorage {
                 Ok(_) => {}
                 Err(e) if is_not_found(&e) => {}
                 Err(e) => {
+                    // The store's error names the key.
+                    tracing::warn!("failed to delete an object: {e}");
                     failed.get_or_insert(e);
                 }
             }

@@ -532,3 +532,51 @@ async fn a_provider_registered_after_a_merge_reads_the_merged_file() {
 
     assert_eq!(provider.snapshot().unwrap().sealed_metadata().len(), 1);
 }
+
+/// A removal whose commit landed but whose response was lost still deletes
+/// what it released: the next removal no longer sees those snapshots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_whose_commit_response_is_lost_still_deletes_the_files() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    setup.fault.lose_next_update_response();
+    crate::expiry::expire(
+        &setup.merger.sink,
+        setup.directory.path(),
+        TABLE,
+        much_later(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup.data_files().len(), 1);
+}
+
+/// A DROP or a shutdown does not wait for a catalog that never answers the
+/// removal's commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_called_off_while_its_commit_is_unanswered() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    setup.fault.stall_next_update();
+    let cancel = CancellationToken::new();
+    let call_off = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        call_off.cancel();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::expiry::expire(
+            &setup.merger.sink,
+            setup.directory.path(),
+            TABLE,
+            much_later(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("the removal was not called off")
+    .unwrap();
+    assert_eq!(setup.data_files().len(), 4);
+}

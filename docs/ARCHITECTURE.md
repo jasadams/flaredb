@@ -664,7 +664,9 @@ tool.
   Saves go on meanwhile: no lock is held while files are deleted.
 - **Failures**: a file that cannot be deleted is logged by name and left; the others are still
   deleted. A process killed between the commit and the deletes leaves files behind, as does a
-  DROP or shutdown that stops the deletes between two batches. A merge called off (DROP,
+  DROP or shutdown that stops the commit or the deletes, and a commit that returns an error
+  after which the table cannot be read. A commit that returns an error although it landed is
+  found by reading the table again, and the files are deleted. A merge called off (DROP,
   shutdown or kill) while its commit is being sent leaves its file: if the commit did not land,
   no snapshot names it and no removal finds it; a call-off is logged with the file's name. None
   of these leaves a remaining snapshot without a file.
