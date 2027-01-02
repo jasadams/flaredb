@@ -151,10 +151,11 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         &table_uuid(&catalog, "events"),
     )
     .await;
-    assert_eq!(
-        first.id,
-        streaming_segment_id("events", 0, 10),
-        "the seal names the segment after the source offsets"
+    assert!(
+        sink.committed_segment_ids("events")
+            .await
+            .contains(&streaming_segment_id("events", 0, 10)),
+        "the commit records the segment id of the source offsets"
     );
     catalog
         .write()
@@ -235,10 +236,13 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         .add_segment("events", second.clone())
         .expect("publish the recreated segment");
 
-    assert_eq!(
-        second.id, first.id,
+    assert!(
+        sink.committed_segment_ids("events")
+            .await
+            .contains(&streaming_segment_id("events", 0, 10)),
         "the second table's seal is at the same offsets, so the same segment id"
     );
+    assert_ne!(second.id, first.id, "the segment is named by its new file");
     assert_ne!(
         second.parquet_location, first.parquet_location,
         "Iceberg names every write's data file uniquely, so the path is not reused: \
@@ -251,8 +255,8 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         .expect("committed data files");
     assert_eq!(files.len(), 1, "the recreated table has one data file");
     assert_eq!(
-        files[0].segment_id, second.id,
-        "the segment id comes from the commit summary, not the file name"
+        files[0].id, second.id,
+        "the segment is named by its data file"
     );
     assert_eq!(files[0].url, second.parquet_location);
     assert!(

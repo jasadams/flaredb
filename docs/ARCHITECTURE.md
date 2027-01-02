@@ -431,11 +431,12 @@ files are removed. The segment is then published without the star-tree and retri
   one Iceberg commit through the writer's sink (the file catalog by default, the REST
   catalog when `--iceberg-sink-uri` is set), after which `parquet_location` holds the
   Iceberg data-file URL, and the star-tree, inverted and range sidecars are built from the
-  same in-memory batch into `tables/{table}/{segment}/` (no `data.parquet` there). The segment
-  directory is created only after the commit succeeds. The segment id is
-  `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
-  already committed and returns its data file without a second commit. The seal result is
-  then recorded in the in-memory catalog and the primary-key index and validity are updated
+  same in-memory batch into `tables/{table}/{segment}/` (no `data.parquet` there). A segment is
+  named by its data file, without the extension; the directory is created only after the commit
+  succeeds. The commit records the segment id
+  `{table}__p{partition}__o{latest_offset}` (a ULID for `.load`), so a retried save finds its
+  commit and returns its data file without a second one. Nothing else uses that id. The seal
+  result is then recorded in the in-memory catalog and the primary-key index and validity are updated
   (`SealedPublication::publish`, `src/ingestion/publish.rs`). In an upsert table the same commit marks the rows
   it replaces as deleted (section 9). A commit that fails is retried and then stops the
   table's ingestion, and nothing is published; an index that cannot be built does neither
@@ -446,7 +447,9 @@ files are removed. The segment is then published without the star-tree and retri
   Before any query is served, the startup step first builds the in-memory catalog from Iceberg
   (every table Iceberg holds, with its declared schema and settings, section 8), then reads each
   table's committed Iceberg snapshot and
-  makes the in-memory segment list one entry per committed data file, in commit order (the
+  makes the in-memory segment list one entry per committed data file, in the order of the
+  sequence numbers of the commits that added them: commit order for seals, which the upsert
+  rebuild relies on (the
   delete files of an upsert seal or `.load` are skipped: the rebuild below reads every physical row). A segment
   committed whose seal crashed before it was registered in memory is found this way, and the
   sidecar directories of segments Iceberg does not hold are removed (they are cache). A
@@ -541,7 +544,17 @@ Two mechanisms record sealed segments, and one small local file records what was
   commit to an owned Iceberg table, stamped with the Kafka offset watermark and
   the segment id (idempotency key). It is a `fast_append`, or, when the seal replaces committed
   rows of an upsert table, a row delta that adds the data file and the position delete files
-  together (an `overwrite` snapshot; recovery and the replay check accept both). By default the catalog is a `FileCatalog`
+  together (an `overwrite` snapshot). A **merge** (`commit_merge`; nothing calls it yet) is a
+  `replace` snapshot that swaps data files for one written by `write_data_file`, with a segment
+  id and no watermark. Saves can commit while one is prepared. The merged file has the newest
+  sequence number, so nothing may read the age of its rows from the file order.
+  **Removing snapshots** (`remove_snapshots`; nothing calls it yet) writes the offsets the table
+  records to its `flaredb.kafka.offsets` property (empty when it has none) in the same commit as
+  the removal, and never removes the current one. Startup reads the history back to the first
+  removed parent: a history cut short without the property, a `delete` snapshot, or a snapshot
+  without a segment id (another tool's commit) leaves the table `Unavailable`. A tool that
+  removes snapshots after the property was written is not detected; a partition that has no
+  recorded position is then read again from the start (duplicates, no loss). By default the catalog is a `FileCatalog`
   (`src/iceberg_file_catalog.rs`; pointers and lock under `<data-dir>/iceberg_catalog`) and
   the warehouse is `--iceberg-warehouse`, default `<data-dir>/warehouse`: a local directory,
   or `s3://bucket/prefix` written through `src/iceberg_object_store.rs` with the S3 options.

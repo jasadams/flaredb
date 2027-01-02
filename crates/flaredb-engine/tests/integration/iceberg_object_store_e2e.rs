@@ -273,16 +273,16 @@ async fn the_committed_s3_data_is_scanned_and_survives_a_restart() {
         .expect("files");
     let mut expected = before.clone();
     for files in [&mut after, &mut expected] {
-        files.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
+        files.sort_by(|a, b| a.id.cmp(&b.id));
     }
     assert_eq!(
         after
             .iter()
-            .map(|f| (&f.segment_id, &f.url, f.record_count))
+            .map(|f| (&f.id, &f.url, f.record_count))
             .collect::<Vec<_>>(),
         expected
             .iter()
-            .map(|f| (&f.segment_id, &f.url, f.record_count))
+            .map(|f| (&f.id, &f.url, f.record_count))
             .collect::<Vec<_>>()
     );
     assert_eq!(

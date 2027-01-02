@@ -324,7 +324,7 @@ fn install_committed_state(
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
     let mut segments = Vec::with_capacity(files.len());
     for file in files {
-        let segment_dir = table_dir.join(&file.segment_id);
+        let segment_dir = table_dir.join(&file.id);
         let indexes = match IndexRecord::read_state(&segment_dir)? {
             IndexRecordState::Current(record)
                 if record.parquet_location == file.url
@@ -363,7 +363,7 @@ fn install_committed_state(
             }
         };
         segments.push(SegmentMetadata {
-            id: file.segment_id.clone(),
+            id: file.id.clone(),
             row_count: usize::try_from(file.record_count)
                 .context("committed row count exceeds usize")?,
             size_bytes: file.size_bytes,
@@ -435,16 +435,13 @@ fn remove_uncommitted_segment_dirs(table_dir: &Path, files: &[CommittedDataFile]
     if !table_dir.exists() {
         return Ok(());
     }
+    let committed: HashSet<&std::ffi::OsStr> = files.iter().map(|file| file.id.as_ref()).collect();
     for entry in std::fs::read_dir(table_dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let name = entry.file_name();
-        if !files
-            .iter()
-            .any(|file| std::ffi::OsStr::new(&file.segment_id) == name)
-        {
+        if !committed.contains(entry.file_name().as_os_str()) {
             std::fs::remove_dir_all(entry.path()).with_context(|| {
                 format!(
                     "failed to remove the sidecars of uncommitted segment {}",

@@ -269,11 +269,11 @@ mod tests {
             "Parquet file size should be greater than zero"
         );
 
-        // Verify the segment ID is a valid ULID (26 characters, alphanumeric).
-        assert_eq!(
-            metadata.id.len(),
-            26,
-            "ULID segment ID should be 26 characters"
+        // The segment is named by its data file.
+        assert!(
+            metadata
+                .parquet_location
+                .ends_with(&format!("{}.parquet", metadata.id))
         );
 
         // Verify schema has the expected columns from sample.csv.

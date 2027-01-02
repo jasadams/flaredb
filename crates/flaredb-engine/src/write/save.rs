@@ -119,6 +119,7 @@ impl TableCore {
         // Capture estimated bytes before the seal retires this segment.
         let estimated_bytes = segment.estimated_bytes();
 
+        // Every caller saves only a segment with rows.
         let (frozen, latest_offset) = self.capture(&segment)?;
 
         if frozen.is_empty() && segment.num_rows() > 0 {
@@ -138,13 +139,6 @@ impl TableCore {
             return Ok(());
         }
 
-        if frozen.is_empty() {
-            // A previous attempt may have committed and published this offset
-            // before a later bookkeeping step failed. The catalog's committed
-            // segment is the durable truth: advancing the resume offset from it
-            // makes the retry idempotent instead of replaying the records.
-            return self.complete_published_empty(partition, &segment);
-        }
         let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
         tracing::info!(
             table = parts.table_name,
@@ -323,39 +317,6 @@ impl TableCore {
         })
         .await?;
         partition.stats.complete_save(latest_offset);
-        Ok(())
-    }
-
-    /// Advance the saved offset for an empty mutable buffer when the catalog
-    /// already holds the segment a previous flush committed for this offset.
-    fn complete_published_empty(
-        &self,
-        partition: &Partition,
-        segment: &MutableSegment,
-    ) -> Result<()> {
-        let latest_offset = segment.latest_offset();
-        // A fresh successor starts one past the offset its predecessor sealed,
-        // so the committed segment may carry either this offset (retry on the
-        // same segment) or the previous one (retry after rotation).
-        for candidate in [latest_offset, latest_offset.saturating_sub(1)] {
-            let segment_id = streaming_segment_id(&self.parts.table_name, partition.id, candidate);
-            let exists = self
-                .parts
-                .catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-                .get_table(&self.parts.table_name)
-                .is_some_and(|table| {
-                    table
-                        .segments()
-                        .iter()
-                        .any(|segment| segment.id == segment_id)
-                });
-            if exists {
-                partition.stats.complete_save(candidate);
-                break;
-            }
-        }
         Ok(())
     }
 

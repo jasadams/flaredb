@@ -61,6 +61,27 @@ when the pinned revision includes commit `acfdc7fa`.
 `expr/visitors/mod.rs`: `strict_metrics_evaluator` is compiled under `cfg(test)`,
 as all of its callers are its own tests.
 
+## 6. Rewrite files commit (apache/iceberg-rust#3585)
+
+`transaction/rewrite.rs` (new), `transaction/mod.rs`, `spec/snapshot_summary.rs`,
+`public-api.txt`: `Transaction::rewrite_files()` replaces data files with others in
+one `replace` snapshot. Taken unchanged from the open pull request at commit
+`baf3d9255206352c3584544118fac16a5189f122`, tests and test helpers included, with
+two differences. The lines that sit next to code this revision does not have
+(`ReplaceTableAction`, `ManageSnapshotsAction`) are placed by hand. Its `cleanup`
+body is empty, as in the other actions here: upstream's calls the producer's
+clean-up of uncommitted metadata files (apache/iceberg-rust#3938), which this
+revision does not have and whose `Transaction::commit` never calls `cleanup`. So a
+commit that is retried or refused leaves metadata files behind, as an append does.
+Drop this when the pinned revision includes a release that has `RewriteFilesAction`.
+
+## 7. Snapshot properties on a rewrite (ours)
+
+`transaction/rewrite.rs`, `public-api.txt`: `RewriteFilesAction::set_snapshot_properties`,
+as on fast append and row delta. This is our addition, not part of #3585: a merge
+carries its segment id in the snapshot summary. Drop it only when a release's rewrite
+action can set snapshot properties; a release that has #3585 alone is not enough.
+
 ## Size
 
 Added production lines (test modules excluded):
@@ -74,7 +95,9 @@ Added production lines (test modules excluded):
 | Row delta | 315 | 232 |
 | #4041 | 0 | 9 |
 | Unused-code warning | 1 | 1 |
-| **Total** | **730** | **505** |
+| Rewrite files | 0 | 218 |
+| Rewrite snapshot properties | 0 | 12 |
+| **Total** | **730** | **735** |
 
 ## Integration and verification
 

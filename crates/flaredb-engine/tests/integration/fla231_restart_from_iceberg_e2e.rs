@@ -1670,3 +1670,344 @@ async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
     .unwrap();
     assert_eq!(loaded, 1);
 }
+
+// FLA-285: restarting a table whose history holds merges and removed snapshots
+
+/// The rows of `sales`' two first seals and of the save of partition 1, as a
+/// merge of those files holds them.
+const MERGED_ROWS: [(&str, &str, i64); 6] = [
+    ("US", "aaa", 10),
+    ("US", "bbb", 20),
+    ("DE", "ccc", 30),
+    ("DE", "ddd", 40),
+    ("FR", "eee", 50),
+    ("JP", "fff", 60),
+];
+
+/// A merge of `sales` files that is written and indexed but not committed.
+struct PreparedMerge {
+    replaced: Vec<String>,
+    file: iceberg::spec::DataFile,
+    id: String,
+    indexes: SegmentIndexes,
+}
+
+/// Seal one more row of `sales` from `partition`.
+async fn seal_sales_row(
+    sink: &IcebergSink,
+    data_dir: &Path,
+    partition: i32,
+    offset: i64,
+    row: (&str, &str, i64),
+) -> SegmentMetadata {
+    let (star, inverted, range, bloom) = (star_tree(), inverted(), range(), bloom());
+    seal_with(
+        sink,
+        SealSpec::new(
+            data_dir,
+            "sales",
+            sales_schema(),
+            vec![sales_batch(&[row])],
+            partition,
+            offset,
+        )
+        .indexes(SealIndexConfig {
+            star_tree: Some(&star),
+            inverted_index_columns: Some(&inverted),
+            range_index_columns: Some(&range),
+        })
+        .write_config(SegmentWriteConfig {
+            bloom_filter_columns: Some(&bloom),
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+/// Write the merged file of `replaced` with the normal writer, and build its
+/// indexes under its own name before anything is committed.
+async fn prepare_merge(
+    sink: &IcebergSink,
+    data_dir: &Path,
+    replaced: &[&SegmentMetadata],
+) -> PreparedMerge {
+    let bloom = bloom();
+    let file = sink
+        .write_data_file(
+            "sales",
+            futures::stream::iter([Ok(sales_batch(&MERGED_ROWS))]),
+            SegmentWriteConfig {
+                bloom_filter_columns: Some(&bloom),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let id = flaredb_engine::iceberg_sink::data_file_id(file.file_path()).unwrap();
+    let scratch = Arc::new(RwLock::new(Catalog::new(data_dir)));
+    load_catalog_from_iceberg(&scratch, sink).await.unwrap();
+    scratch
+        .write()
+        .unwrap()
+        .add_segment(
+            "sales",
+            SegmentMetadata {
+                id: id.clone(),
+                row_count: MERGED_ROWS.len(),
+                size_bytes: file.file_size_in_bytes(),
+                parquet_location: file.file_path().to_owned(),
+                indexes: SegmentIndexes::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(index_recovery(&scratch, data_dir, "sales").await, 3);
+    let indexes = scratch
+        .read()
+        .unwrap()
+        .get_table("sales")
+        .unwrap()
+        .segments()[0]
+        .indexes
+        .clone();
+    PreparedMerge {
+        replaced: replaced
+            .iter()
+            .map(|segment| segment.parquet_location.clone())
+            .collect(),
+        file,
+        id,
+        indexes,
+    }
+}
+
+/// Remove every snapshot of `table` but the current one, through the sink.
+async fn remove_old_snapshots(sink: &IcebergSink, table: &str) {
+    let loaded = sink.load_owned_table(table).await.unwrap();
+    let current = loaded.metadata().current_snapshot_id().unwrap();
+    let old: Vec<i64> = loaded
+        .metadata()
+        .snapshots()
+        .map(|snapshot| snapshot.snapshot_id())
+        .filter(|id| *id != current)
+        .collect();
+    assert!(!old.is_empty());
+    sink.remove_snapshots(table, &old).await.unwrap();
+    let loaded = sink.load_owned_table(table).await.unwrap();
+    assert_eq!(loaded.metadata().snapshots().count(), 1);
+}
+
+fn segment_ids(restarted: &Restarted, table: &str) -> Vec<String> {
+    restarted
+        .catalog
+        .read()
+        .unwrap()
+        .get_table(table)
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect()
+}
+
+const SALES_BY_COUNTRY: &str =
+    "SELECT country, SUM(amount) FROM sales GROUP BY country ORDER BY country";
+
+/// A server killed just after a merge's commit restarts on the merged file.
+/// Saves go on top of it, and once the older snapshots are removed the restart
+/// still has the merged file with the indexes
+/// built for it, the rows, and every partition's position, also of a partition
+/// whose only save was merged and removed. A save that committed while the merge
+/// was prepared is kept. An upsert table restarts with the same winners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_and_positions() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let quiet = seal_sales_row(&sink, &data_dir, 1, 5, ("JP", "fff", 60)).await;
+    let merge = prepare_merge(
+        &sink,
+        &data_dir,
+        &[&sealed.sales[0], &sealed.sales[1], &quiet],
+    )
+    .await;
+    // A save commits while the merge is prepared.
+    let during = seal_sales_row(&sink, &data_dir, 0, 30, ("FR", "ggg", 5)).await;
+    let merged = sink
+        .commit_merge(
+            "sales",
+            &merge.replaced,
+            merge.file.clone(),
+            "sales__merge__1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged.id, merge.id);
+    // A retried commit of the same merge commits nothing more.
+    assert_eq!(
+        sink.commit_merge(
+            "sales",
+            &merge.replaced,
+            merge.file.clone(),
+            "sales__merge__1",
+            None
+        )
+        .await
+        .unwrap()
+        .url,
+        merged.url
+    );
+    drop(sink);
+
+    // Killed just after the commit: every older snapshot is still there.
+    let restarted = restart(&data_dir).await;
+    assert_eq!(
+        segment_ids(&restarted, "sales"),
+        [during.id.clone(), merged.id.clone()]
+    );
+    assert_eq!(
+        restarted
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("sales")
+            .unwrap()
+            .segments()[1]
+            .indexes,
+        merge.indexes,
+        "the indexes are kept"
+    );
+    let after = seal_sales_row(&restarted.sink, &data_dir, 0, 40, ("DE", "hhh", 1)).await;
+    remove_old_snapshots(&restarted.sink, "sales").await;
+    remove_old_snapshots(&restarted.sink, "accounts").await;
+    // The merge repeated once its snapshot is gone is refused, and the file it
+    // committed, now in use, stays.
+    let error = restarted
+        .sink
+        .commit_merge(
+            "sales",
+            &merge.replaced,
+            merge.file,
+            "sales__merge__1",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not live"), "{error:#}");
+    assert!(file_exists(&restarted.sink, "sales", &merged.url).await);
+    drop(restarted);
+
+    let restarted = restart(&data_dir).await;
+    assert_eq!(
+        segment_ids(&restarted, "sales"),
+        [during.id.clone(), merged.id.clone(), after.id.clone()]
+    );
+    let segments = restarted
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("sales")
+        .unwrap()
+        .segments()
+        .to_vec();
+    assert_eq!(segments[1].indexes, merge.indexes, "the indexes are kept");
+    for gone in [&sealed.sales[0], &sealed.sales[1], &quiet] {
+        assert!(!data_dir.join("tables/sales").join(&gone.id).exists());
+    }
+    let watermark = restarted
+        .sink
+        .committed_watermark("sales")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watermark.offset(0), Some(40));
+    assert_eq!(watermark.offset(1), Some(5), "the quiet partition");
+
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 0).await;
+    harness.assert_uses_index(SALES_BY_COUNTRY).await;
+    assert_eq!(
+        rows(&harness, SALES_BY_COUNTRY).await,
+        ["DE,71", "FR,55", "JP,60", "US,30"]
+    );
+    // `amount` is not in the star-tree: the count is read off the inverted index
+    // of `country` and the range index of `amount`.
+    let filtered = "SELECT COUNT(*) FROM sales WHERE country = 'DE' AND amount > 35";
+    harness.assert_inverted_count(filtered).await;
+    assert_eq!(rows(&harness, filtered).await, ["1"]);
+    harness
+        .assert_uses_index("SELECT COUNT(*) FROM sales WHERE country = 'DE'")
+        .await;
+    assert_eq!(
+        rows(&harness, "SELECT * FROM sales WHERE code = 'ccc'").await,
+        ["DE,ccc,30"]
+    );
+    assert_eq!(
+        rows(&harness, "SELECT * FROM accounts ORDER BY id").await,
+        ["1,a1", "2,b2", "3,b3", "4,a4"],
+        "overwritten rows stay excluded"
+    );
+}
+
+async fn file_exists(sink: &IcebergSink, table: &str, url: &str) -> bool {
+    let loaded = sink.load_owned_table(table).await.unwrap();
+    loaded.file_io().exists(url).await.unwrap()
+}
+
+/// A merge of a file that is not live is refused and removes the file written
+/// for it, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_of_a_file_that_is_not_live_removes_its_file() {
+    let sealed = seal().await;
+    let sink = common::local_warehouse_sink(&sealed.data_dir()).await;
+    let file = sink
+        .write_data_file(
+            "sales",
+            futures::stream::iter([Ok(sales_batch(&MERGED_ROWS))]),
+            SegmentWriteConfig::default(),
+        )
+        .await
+        .unwrap();
+    let url = file.file_path().to_owned();
+    assert!(file_exists(&sink, "sales", &url).await);
+    let error = sink
+        .commit_merge(
+            "sales",
+            &["gone.parquet".to_owned()],
+            file,
+            "refused__merge",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not live"), "{error:#}");
+    assert!(!file_exists(&sink, "sales", &url).await);
+    for segment in &sealed.sales {
+        assert!(file_exists(&sink, "sales", &segment.parquet_location).await);
+    }
+}
+
+/// A server killed just before a merge's commit restarts on the old files, and
+/// the index folder of the merged file is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_that_never_committed_leaves_the_old_files_and_no_index_folder() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let merge = prepare_merge(&sink, &data_dir, &[&sealed.sales[0], &sealed.sales[1]]).await;
+    let folder = data_dir.join("tables/sales").join(&merge.id);
+    assert!(folder.join(INDEXES_FILENAME).exists());
+    drop(sink);
+
+    let restarted = restart(&data_dir).await;
+    assert!(!folder.exists(), "no index folder is left behind");
+    assert_eq!(
+        segment_ids(&restarted, "sales"),
+        [sealed.sales[0].id.clone(), sealed.sales[1].id.clone()]
+    );
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 0).await;
+    harness.assert_uses_index(SALES_BY_COUNTRY).await;
+    assert_eq!(
+        rows(&harness, SALES_BY_COUNTRY).await,
+        ["DE,70", "FR,50", "US,30"]
+    );
+}

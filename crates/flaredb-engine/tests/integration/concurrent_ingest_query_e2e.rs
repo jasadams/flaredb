@@ -33,7 +33,6 @@ use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use flaredb_engine::bitmap_registry::new_bitmap_registry;
 use flaredb_engine::catalog::Catalog;
-use flaredb_engine::ingestion::flush::streaming_segment_id;
 use flaredb_engine::ingestion::live_table::{LiveTable, register_live_table};
 use flaredb_engine::ingestion::mutable_segment::MutableSegment;
 use flaredb_engine::ingestion::publish::SealedPublication;
@@ -250,7 +249,6 @@ impl Rig {
             ),
         )
         .await;
-        assert_eq!(meta.id, streaming_segment_id(TABLE, 0, latest_offset));
         pace.wait().await;
         let table_uuid = self
             .catalog
