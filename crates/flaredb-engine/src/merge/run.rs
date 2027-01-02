@@ -32,7 +32,6 @@ use crate::ingestion::live_table::{LiveTableRegistry, get_live_table};
 use crate::object_storage::ObjectStorageConfig;
 use crate::write::record_segment_count;
 
-/// The first and longest wait before a commit of unknown outcome is repeated.
 /// Bytes of an input in object storage copied at a time.
 const COPY_BYTES: u64 = 8 * 1024 * 1024;
 

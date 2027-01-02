@@ -91,6 +91,10 @@ Druid merges its indexes this way.
 - The Parquet writer holds one row group at a time. Today that is up to 1 million rows whatever
   their width. Merged files end a row group at 64 MB, or 250,000 rows if sooner (250,000 rows cut
   the writer's share from 58 MB to 15 MB and did not make the file larger).
+  The writer holds about three times the row group it is writing, so under a small memory limit a
+  row group ends sooner, at an eighth of the merge's share (about 22 MB at `--memory-limit 896M`).
+  Rows of about 65 bytes reach 250,000 rows first and are not affected.
+- Wide rows are read and written in batches of at most 1 MB rather than 1,024 rows.
 - Each open input costs about 4 MB at 19 columns. A merge takes fewer inputs when the table is
   wide, never fewer than two. That means more merges, not more memory.
 

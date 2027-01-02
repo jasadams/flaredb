@@ -635,9 +635,9 @@ to later merges. There is no node-wide setting and no switch.
   holds about three times the row group it is writing, so a row group ends at an eighth of the
   share when that is under 64 MiB. Two inputs of very wide rows (hundreds of long strings) need
   more than a fifth of a small limit: they are charged what they need, and the pool decides.
-- **Stopping** (`control.rs`): DROP and a shutdown cancel the merge, a repeated commit included, and wait for it. A DROP
-  that Iceberg then refuses reads the table from Iceberg again if the merge was cancelled
-  during its commit.
+- **Stopping** (`control.rs`): DROP and a shutdown cancel the merge, a repeated commit included, and wait
+  for it. A DROP that Iceberg then refuses reads the table from Iceberg again if the merge was
+  cancelled during its commit.
 
 ## 10. Upsert validity
 
