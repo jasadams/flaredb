@@ -1513,12 +1513,11 @@ impl IcebergSink {
             }
             let paths = futures::stream::iter(chunk.to_vec()).boxed();
             if let Err(error) = table.file_io().delete_stream(paths).await {
-                // An object store names each failed key as it is tried; of a
-                // larger batch only its size and first file are repeated here.
+                // The store reports one error for a batch, so every file in
+                // it is named.
                 tracing::warn!(
                     table = %table.identifier().name(),
-                    first_file = chunk.first(),
-                    files = chunk.len(),
+                    files = ?chunk,
                     "failed to delete files no snapshot uses: {error}"
                 );
             }

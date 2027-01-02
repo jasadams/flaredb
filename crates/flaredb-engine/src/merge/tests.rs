@@ -580,3 +580,32 @@ async fn a_removal_is_called_off_while_its_commit_is_unanswered() {
     .unwrap();
     assert_eq!(setup.data_files().len(), 4);
 }
+
+/// A DROP or a shutdown does not wait for a catalog that never answers the
+/// removal's load of the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_called_off_while_its_table_load_is_unanswered() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    setup.fault.stall_next_load();
+    let cancel = CancellationToken::new();
+    let call_off = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        call_off.cancel();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::expiry::expire(
+            &setup.merger.sink,
+            setup.directory.path(),
+            TABLE,
+            much_later(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("the removal was not called off")
+    .unwrap();
+    assert_eq!(setup.data_files().len(), 4);
+}

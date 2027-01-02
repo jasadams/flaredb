@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
+use iceberg::Runtime;
 use iceberg::spec::{ManifestList, ManifestStatus, SnapshotRef};
 use iceberg::table::Table;
 use tokio_util::sync::CancellationToken;
@@ -57,7 +58,11 @@ pub async fn expire(
     now_ms: i64,
     cancel: &CancellationToken,
 ) -> Result<Option<i64>> {
-    let loaded = sink.load_owned_table(table).await?;
+    let loaded = tokio::select! {
+        loaded = sink.load_owned_table(table) => loaded?,
+        () = cancel.cancelled() => return Ok(None),
+    };
+    let loaded = without_cache(&loaded)?;
     let chain = history(&loaded)?;
     let retention = i64::try_from(RETENTION.as_millis()).context("retention")?;
     let committed: Vec<i64> = chain.iter().map(|s| s.timestamp_ms()).collect();
@@ -97,6 +102,21 @@ pub async fn expire(
         .collect();
     sink.delete_files(&loaded, &metadata, cancel).await;
     Ok(next)
+}
+
+/// `table` without its object cache, which would keep every manifest list the
+/// removal reads (it weighs one at the size of its header, not its entries).
+fn without_cache(table: &Table) -> Result<Table> {
+    let mut builder = Table::builder()
+        .identifier(table.identifier().clone())
+        .metadata(table.metadata_ref())
+        .file_io(table.file_io().clone())
+        .runtime(Runtime::try_current()?)
+        .disable_cache();
+    if let Some(location) = table.metadata_location() {
+        builder = builder.metadata_location(location);
+    }
+    builder.build().context("open the table without a cache")
 }
 
 /// Remove `snapshots` from `table`. A commit can land and still return an
