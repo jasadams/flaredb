@@ -62,9 +62,10 @@ pub fn register_live_table(
     let mut reg = registry
         .write()
         .map_err(|e| anyhow::anyhow!("live table registry lock poisoned: {e}"))?;
-    reg.insert(table_name.to_owned(), Arc::clone(&provider));
+    let registered = Arc::clone(&provider);
+    reg.insert(table_name.to_owned(), provider);
     drop(reg);
-    provider.refresh_from_catalog(catalog, table_name)
+    registered.refresh_from_catalog(catalog, table_name)
 }
 
 /// Remove a live table from the registry (e.g. when ingestion stops).

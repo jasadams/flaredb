@@ -136,7 +136,7 @@ impl UnsettledCommit {
     /// Give up on a commit whose outcome is unknown. Its file is named in the
     /// log: if the commit did not land, no snapshot ever names it and the
     /// removal of old history cannot find it.
-    fn leave(&mut self) {
+    fn leave(&self) {
         tracing::warn!(
             table = self.view.name,
             called_off_file = self.prepared.file.file_path(),

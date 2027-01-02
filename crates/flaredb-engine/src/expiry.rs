@@ -99,7 +99,7 @@ pub async fn expire(
 /// the oldest snapshot to keep when everything replaced by `cutoff` goes. A
 /// snapshot is replaced when the next one is committed, so one stays until its
 /// successor is old enough; the current one has none.
-fn oldest_kept(committed: &[i64], cutoff: i64) -> usize {
+const fn oldest_kept(committed: &[i64], cutoff: i64) -> usize {
     let mut oldest = committed.len().saturating_sub(1);
     while oldest > 0 && committed[oldest - 1] <= cutoff {
         oldest -= 1;

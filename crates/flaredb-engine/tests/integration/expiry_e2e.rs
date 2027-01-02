@@ -598,31 +598,9 @@ async fn no_file_a_remaining_snapshot_uses_is_ever_deleted() {
     }
 
     let (mut removed, mut restarts) = (0, 0);
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    for step in 0..120 {
+    for _ in 0..120 {
         let table = TABLES[usize::try_from(random.below(2)).expect("index")];
-        for file in files(&data_dir.join("warehouse"), ".parquet") {
-            if !seen.contains(&file) {
-                eprintln!("DBG step {step} new {}", file.display());
-                seen.insert(file);
-            }
-        }
-        for t in TABLES {
-            for set in walk(&mut engine, t).await {
-                for f in set {
-                    eprintln!(
-                        "DBG named {} {}",
-                        f.file_name().unwrap().to_string_lossy(),
-                        step
-                    );
-                }
-            }
-        }
         match random.below(10) {
-            x if {
-                eprintln!("DBG step {step} {table} op {x}");
-                false
-            } => {}
             0..=5 => save(&mut engine, table, &mut random, &mut expected).await,
             6..=8 => {
                 idle(&engine).await;
