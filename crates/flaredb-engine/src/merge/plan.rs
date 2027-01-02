@@ -11,10 +11,22 @@ use crate::star_tree::builder::CHUNK_CACHE_BYTES;
 /// Where a merged file ends a row group, when memory allows.
 const ROW_GROUP_ROWS: usize = 250_000;
 const ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
-/// The row group's share of a merge's memory: the writer holds about three
-/// times the row group it is writing (its pages, the buffer it is serialised
-/// into, and that buffer's spare capacity).
+/// What the writer holds at its peak, in row groups as the file encodes them:
+///
+/// 1. the row group being written: its finished pages and dictionaries;
+/// 2. as much again in the column encoders, whose hash tables and buffers
+///    have spare room while a dictionary is being built (`memory_size` of a
+///    writer reports twice what it has encoded);
+/// 3. when the row group ends, a copy of it serialised into one buffer to be
+///    stored (`AsyncArrowWriter`).
+///
+/// Measured for 100 columns of mixed types: 127 MB in the writer and 189 MB at
+/// the peak for a row group of 64 MB.
 const ROW_GROUP_COPIES: u64 = 3;
+/// A row group ends at an eighth of a merge's share of memory when that is
+/// under [`ROW_GROUP_BYTES`], which gives the writer three eighths and leaves
+/// the inputs, the row maps and the batches the other five. Two inputs of 100
+/// mixed columns take about half the share.
 const ROW_GROUPS_IN_SHARE: u64 = 8;
 /// The batches of output rows held at once: one being put together, one
 /// waiting to be written and one being written.
