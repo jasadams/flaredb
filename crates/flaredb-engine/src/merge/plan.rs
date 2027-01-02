@@ -30,6 +30,8 @@ pub(super) struct InputCost {
     reader: u64,
     /// Decoded bytes of one row of every column.
     row_width: u64,
+    /// Bytes of one row as the file encodes it, before compression.
+    encoded_width: u64,
     /// Dictionaries and pages the writer holds for a file of these columns.
     writer_columns: u64,
 }
@@ -72,8 +74,17 @@ impl InputCost {
                 }
             }
         }
+        let rows = u64::try_from(footer.file_metadata().num_rows())
+            .context("row count")?
+            .max(1);
+        let encoded: i64 = footer
+            .row_groups()
+            .iter()
+            .map(datafusion::parquet::file::metadata::RowGroupMetaData::total_byte_size)
+            .sum();
+        let encoded_width = u64::try_from(encoded).context("file size")?.div_ceil(rows);
         let batch = BATCH_ROWS as u64;
-        Ok(columns.iter().fold(Self::default(), |cost, column| {
+        let cost = columns.iter().fold(Self::default(), |cost, column| {
             let decoded = batch * column.width;
             // The dictionary page, the compressed and the decoded data page,
             // and the batch read from them.
@@ -86,8 +97,10 @@ impl InputCost {
                 writer_columns: cost.writer_columns
                     + column.chunk.saturating_mul(2).min(DICTIONARY_BYTES)
                     + PAGE_BYTES.min(column.chunk.saturating_mul(2)),
+                encoded_width,
             }
-        }))
+        });
+        Ok(cost)
     }
 }
 
@@ -131,11 +144,18 @@ pub(super) fn plan(
         .map(|i| i.rows.writer_columns)
         .max()
         .unwrap_or(0);
-    // The row group being written ends at its byte limit, or sooner at its row
-    // limit, and the batch being put together is beside it.
-    let writer = (row_group_bytes as u64).min(widest.saturating_mul(ROW_GROUP_ROWS as u64))
-        + writer_columns
-        + widest * BATCH_ROWS as u64;
+    let encoded = inputs
+        .iter()
+        .map(|i| i.rows.encoded_width)
+        .max()
+        .unwrap_or(0);
+    // A row group ends at its byte limit, or sooner at its row limit.
+    let row_group =
+        |width: u64| (row_group_bytes as u64).min(width.saturating_mul(ROW_GROUP_ROWS as u64));
+    // The row group being written, the copy of it serialised to be stored, and
+    // the batch being put together.
+    let writer =
+        row_group(widest) + row_group(encoded) + writer_columns + widest * BATCH_ROWS as u64;
 
     let mut rows_bytes = writer + map_bytes;
     let mut index_bytes = map_bytes;
@@ -167,6 +187,7 @@ mod tests {
             rows: InputCost {
                 reader,
                 row_width: 100,
+                encoded_width: 40,
                 writer_columns: 1_000,
             },
             star_tree: 10,
@@ -182,9 +203,9 @@ mod tests {
         assert_eq!(all.row_group.bytes, ROW_GROUP_BYTES);
         assert_eq!(all.row_group.rows, ROW_GROUP_ROWS);
 
-        // Half the share is the row group, 25 MB the writer is charged for.
+        // The row group is charged at 25 MB, and its serialised copy at 10 MB.
         let (_, fit) = plan(&inputs, 1_000, Some(100 * MB), true);
-        assert_eq!(fit, 7);
+        assert_eq!(fit, 6);
         let (small, fit) = plan(&inputs, 1_000, Some(MB), true);
         assert_eq!(fit, 2);
         assert_eq!(small.row_group.bytes, 1024 * 1024);
