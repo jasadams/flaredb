@@ -9,7 +9,8 @@
 //! Iceberg table (`fast_append`). A seal of an upsert table whose rows replace
 //! committed ones commits a row delta instead: the new data file and Iceberg
 //! position deletes of the replaced rows in one snapshot, so another engine sees
-//! one row per key. Committed data files are never rewritten. The snapshot
+//! one row per key. A merge replaces committed data files with one new file, and
+//! removing snapshots drops old history. The snapshot
 //! summary is stamped with the Kafka offset watermark ([`OffsetWatermark`]) so
 //! recovery is catalog-driven, plus the deterministic segment id (the
 //! **idempotency key**) and the schema id.
@@ -21,7 +22,8 @@
 //!
 //! ## What this module does NOT do
 //! - It does not read sealed data back for queries: the segments do that.
-//! - It does not compact: position delete files accumulate.
+//! - It does not choose the files of a merge or combine their rows; position
+//!   delete files accumulate.
 //! - It does not unify the write with `flush.rs`'s own Parquet write yet; for now
 //!   the sink writes the segment's rows as its own Iceberg data file from the
 //!   captured batches (the parent doc's "a1"). The single-write "a2"
@@ -1222,10 +1224,12 @@ impl IcebergSink {
     /// snapshot carries `segment_id` and no stream position.
     ///
     /// Idempotent on `segment_id`, as [`Self::commit_segment_file`] is. Saves may
-    /// commit meanwhile. A refused commit removes `merged`.
+    /// commit meanwhile. `merged` is removed when it is certain that no commit
+    /// holds it: a replaced file is not live, a row of the table is deleted, or
+    /// the catalog refused the commit. After any other error it is left.
     ///
     /// # Errors
-    /// A replaced file is not live, a row of the table was deleted, or the commit
+    /// A replaced file is not live, a row of the table is deleted, or the commit
     /// fails.
     pub async fn commit_merge(
         &self,
@@ -1238,27 +1242,40 @@ impl IcebergSink {
         let _maintenance = self.maintenance.lock().await;
         self.ensure_generation_open(table, native_uuid)?;
         let tbl = self.load_required_table(table).await?;
-        if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
-            let mut files = files_added_by_snapshot(&tbl, snapshot_id).await?;
-            anyhow::ensure!(
-                files.len() == 1,
-                "segment '{segment_id}' is committed as {} data files, not one",
-                files.len()
-            );
-            return Ok(files.remove(0));
+        if let Some(file) = committed_segment_file(&tbl, segment_id).await? {
+            return Ok(file);
         }
+        let file = committed_file(&merged)?;
+        let entries = live_data_entries(&tbl).await?;
+        // A merge repeated after its snapshot was removed: `merged` is then in use.
+        let merged_is_live = entries
+            .iter()
+            .any(|(entry, _)| entry.file_path() == file.url);
         let mut wanted: HashSet<&str> = replaced.iter().map(String::as_str).collect();
-        let old_files: Vec<_> = live_data_entries(&tbl)
-            .await?
+        let old_files: Vec<_> = entries
             .into_iter()
             .filter(|(entry, _)| wanted.remove(entry.file_path()))
             .map(|(entry, _)| entry.data_file().clone())
             .collect();
-        anyhow::ensure!(
-            wanted.is_empty(),
-            "a merge of '{table}' replaces files that are not live: {wanted:?}"
-        );
-        let file = committed_file(&merged)?;
+        let refusal = if !wanted.is_empty() {
+            Some(format!(
+                "a merge of '{table}' replaces files that are not live: {wanted:?}"
+            ))
+        } else if holds_deletes(&tbl).await? {
+            // The rewrite action refuses this too, but only at the commit, with
+            // an error that does not say whether anything was sent.
+            Some(format!(
+                "a merge of '{table}' is not possible: rows of the table are deleted"
+            ))
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if !merged_is_live {
+                remove_files(&tbl, table, std::slice::from_ref(&file.url)).await;
+            }
+            anyhow::bail!(refusal);
+        }
         let properties = HashMap::from([(PROP_SEGMENT_ID.to_owned(), segment_id.to_owned())]);
         let tx = Transaction::new(&tbl);
         let mut action = tx
@@ -1332,16 +1349,10 @@ impl IcebergSink {
         } = commit;
         let tbl = self.load_required_table(table).await?;
 
-        if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
+        if let Some(file) = committed_segment_file(&tbl, segment_id).await? {
             // Already committed (re-seal / retry after a crash): no second commit;
             // report the file that commit wrote.
-            let mut files = files_added_by_snapshot(&tbl, snapshot_id).await?;
-            anyhow::ensure!(
-                files.len() == 1,
-                "segment '{segment_id}' is committed as {} data files, not one",
-                files.len()
-            );
-            return Ok(CommitOutcome::Existing(files.remove(0)));
+            return Ok(CommitOutcome::Existing(file));
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
@@ -1660,6 +1671,22 @@ async fn live_data_files(table: &Table) -> Result<Vec<CommittedDataFile>> {
     Ok(ordered.into_iter().map(|(_, file)| file).collect())
 }
 
+/// Whether `table`'s current snapshot has any delete file.
+async fn holds_deletes(table: &Table) -> Result<bool> {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
+        return Ok(false);
+    };
+    let manifests = table
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .context("load the current snapshot's manifest list")?;
+    Ok(manifests
+        .entries()
+        .iter()
+        .any(|manifest| manifest.content == ManifestContentType::Deletes))
+}
+
 /// The live data file entries of `table`'s current snapshot, each with its data
 /// sequence number. Delete manifests hold no data files.
 async fn live_data_entries(table: &Table) -> Result<Vec<(iceberg::spec::ManifestEntryRef, i64)>> {
@@ -1805,6 +1832,24 @@ fn committed_file(data_file: &iceberg::spec::DataFile) -> Result<CommittedDataFi
         record_count: data_file.record_count(),
         size_bytes: data_file.file_size_in_bytes(),
     })
+}
+
+/// The data file of the commit that recorded `segment_id`, if the table still
+/// holds that snapshot: what a retried save or merge returns.
+async fn committed_segment_file(
+    table: &Table,
+    segment_id: &str,
+) -> Result<Option<CommittedDataFile>> {
+    let Some(snapshot_id) = snapshot_id_for_segment(table, segment_id) else {
+        return Ok(None);
+    };
+    let mut files = files_added_by_snapshot(table, snapshot_id).await?;
+    anyhow::ensure!(
+        files.len() == 1,
+        "segment '{segment_id}' is committed as {} data files, not one",
+        files.len()
+    );
+    Ok(Some(files.remove(0)))
 }
 
 /// The data files one snapshot added, read from that snapshot's own manifests
@@ -2814,6 +2859,81 @@ mod tests {
             .await
             .expect("the retry commits");
         assert_eq!(files(), 3, "a data file and a delete file joined the first");
+    }
+
+    /// A merge of a table with deleted rows is refused and removes its file.
+    #[tokio::test]
+    async fn a_merge_over_deleted_rows_is_refused_and_removes_its_file() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (directory, catalog) = fault_free_file_catalog().await;
+        let sink = IcebergSink::with_catalog(catalog, "flaredb");
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        sink.create_iceberg_table("events", &schema, &TableSettings::default(), "native-uuid")
+            .await
+            .expect("create the events table");
+        let batches = [RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("batch")];
+        let watermark = OffsetWatermark::new("events", vec![(0, 10)]);
+        let commit = |segment_id| SegmentCommit {
+            table: "events",
+            arrow_schema: schema.as_ref(),
+            batches: &batches,
+            segment_id,
+            watermark: &watermark,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        };
+        let first = sink
+            .commit_segment_file(commit("events__p0__o1"), &[], None)
+            .await
+            .expect("first segment");
+        let deletes = [PositionDeletes {
+            data_file: first.url.clone(),
+            positions: std::iter::once(0).collect(),
+        }];
+        sink.commit_segment_file(commit("events__p0__o3"), &deletes, None)
+            .await
+            .expect("a row delta");
+        let data_dir = directory
+            .path()
+            .join("warehouse")
+            .join("flaredb")
+            .join("events")
+            .join("data");
+        let files = || {
+            std::fs::read_dir(&data_dir)
+                .expect("data directory")
+                .count()
+        };
+        let before = files();
+        let merged = sink
+            .write_data_file(
+                "events",
+                futures::stream::iter([Ok(batches[0].clone())]),
+                SegmentWriteConfig::default(),
+            )
+            .await
+            .expect("merged file");
+        assert_eq!(files(), before + 1);
+
+        let error = sink
+            .commit_merge("events", &[first.url], merged, "events__merge", None)
+            .await
+            .expect_err("rows of the table are deleted");
+        assert!(
+            error.to_string().contains("rows of the table are deleted"),
+            "{error:#}"
+        );
+        assert_eq!(files(), before, "the merged file is removed");
     }
 
     /// A seal whose delete file cannot be written leaves no new file, its data

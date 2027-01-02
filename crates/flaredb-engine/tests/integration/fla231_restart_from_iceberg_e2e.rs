@@ -1812,8 +1812,9 @@ fn segment_ids(restarted: &Restarted, table: &str) -> Vec<String> {
 const SALES_BY_COUNTRY: &str =
     "SELECT country, SUM(amount) FROM sales GROUP BY country ORDER BY country";
 
-/// A server killed just after a merge's commit, on a table whose older
-/// snapshots are then removed: the restart has the merged file with the indexes
+/// A server killed just after a merge's commit restarts on the merged file.
+/// Saves go on top of it, and once the older snapshots are removed the restart
+/// still has the merged file with the indexes
 /// built for it, the rows, and every partition's position, also of a partition
 /// whose only save was merged and removed. A save that committed while the merge
 /// was prepared is kept. An upsert table restarts with the same winners.
@@ -1847,7 +1848,7 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
         sink.commit_merge(
             "sales",
             &merge.replaced,
-            merge.file,
+            merge.file.clone(),
             "sales__merge__1",
             None
         )
@@ -1856,15 +1857,50 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
         .url,
         merged.url
     );
-    // The merge is the current snapshot of `sales`: everything it replaced goes.
-    remove_old_snapshots(&sink, "sales").await;
-    remove_old_snapshots(&sink, "accounts").await;
     drop(sink);
 
+    // Killed just after the commit: every older snapshot is still there.
     let restarted = restart(&data_dir).await;
     assert_eq!(
         segment_ids(&restarted, "sales"),
         [during.id.clone(), merged.id.clone()]
+    );
+    assert_eq!(
+        restarted
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("sales")
+            .unwrap()
+            .segments()[1]
+            .indexes,
+        merge.indexes,
+        "the indexes are kept"
+    );
+    let after = seal_sales_row(&restarted.sink, &data_dir, 0, 40, ("DE", "hhh", 1)).await;
+    remove_old_snapshots(&restarted.sink, "sales").await;
+    remove_old_snapshots(&restarted.sink, "accounts").await;
+    // The merge repeated once its snapshot is gone is refused, and the file it
+    // committed, now in use, stays.
+    let error = restarted
+        .sink
+        .commit_merge(
+            "sales",
+            &merge.replaced,
+            merge.file,
+            "sales__merge__1",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not live"), "{error:#}");
+    assert!(file_exists(&restarted.sink, "sales", &merged.url).await);
+    drop(restarted);
+
+    let restarted = restart(&data_dir).await;
+    assert_eq!(
+        segment_ids(&restarted, "sales"),
+        [during.id.clone(), merged.id.clone(), after.id.clone()]
     );
     let segments = restarted
         .catalog
@@ -1884,15 +1920,20 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(watermark.offset(0), Some(30));
+    assert_eq!(watermark.offset(0), Some(40));
     assert_eq!(watermark.offset(1), Some(5), "the quiet partition");
 
     let harness = serve(&restarted, &data_dir, sealed.tmp, 0).await;
     harness.assert_uses_index(SALES_BY_COUNTRY).await;
     assert_eq!(
         rows(&harness, SALES_BY_COUNTRY).await,
-        ["DE,70", "FR,55", "JP,60", "US,30"]
+        ["DE,71", "FR,55", "JP,60", "US,30"]
     );
+    // `amount` is not in the star-tree: the count is read off the inverted index
+    // of `country` and the range index of `amount`.
+    let filtered = "SELECT COUNT(*) FROM sales WHERE country = 'DE' AND amount > 35";
+    harness.assert_inverted_count(filtered).await;
+    assert_eq!(rows(&harness, filtered).await, ["1"]);
     harness
         .assert_uses_index("SELECT COUNT(*) FROM sales WHERE country = 'DE'")
         .await;
@@ -1905,6 +1946,44 @@ async fn a_merged_table_with_removed_snapshots_restarts_with_its_rows_indexes_an
         ["1,a1", "2,b2", "3,b3", "4,a4"],
         "overwritten rows stay excluded"
     );
+}
+
+async fn file_exists(sink: &IcebergSink, table: &str, url: &str) -> bool {
+    let loaded = sink.load_owned_table(table).await.unwrap();
+    loaded.file_io().exists(url).await.unwrap()
+}
+
+/// A merge of a file that is not live is refused and removes the file written
+/// for it, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_of_a_file_that_is_not_live_removes_its_file() {
+    let sealed = seal().await;
+    let sink = common::local_warehouse_sink(&sealed.data_dir()).await;
+    let file = sink
+        .write_data_file(
+            "sales",
+            futures::stream::iter([Ok(sales_batch(&MERGED_ROWS))]),
+            SegmentWriteConfig::default(),
+        )
+        .await
+        .unwrap();
+    let url = file.file_path().to_owned();
+    assert!(file_exists(&sink, "sales", &url).await);
+    let error = sink
+        .commit_merge(
+            "sales",
+            &["gone.parquet".to_owned()],
+            file,
+            "refused__merge",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not live"), "{error:#}");
+    assert!(!file_exists(&sink, "sales", &url).await);
+    for segment in &sealed.sales {
+        assert!(file_exists(&sink, "sales", &segment.parquet_location).await);
+    }
 }
 
 /// A server killed just before a merge's commit restarts on the old files, and

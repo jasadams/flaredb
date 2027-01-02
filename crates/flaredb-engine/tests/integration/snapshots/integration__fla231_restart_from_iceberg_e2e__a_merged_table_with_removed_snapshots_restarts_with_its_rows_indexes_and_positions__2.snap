@@ -1,6 +1,6 @@
 ---
 source: crates/flaredb-engine/tests/integration/common/mod.rs
-description: "SELECT COUNT(*) FROM sales WHERE country = 'DE'"
+description: "SELECT COUNT(*) FROM sales WHERE country = 'DE' AND amount > 35"
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]

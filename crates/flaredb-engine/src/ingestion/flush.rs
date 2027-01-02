@@ -152,7 +152,8 @@ pub struct IndexFailure {
 }
 
 /// The commit id of the segment a streaming seal makes from `table`'s `partition`, up to
-/// `latest_offset`: replaying the same source messages names the same segment.
+/// `latest_offset`: replaying the same source messages gives the same id, so a
+/// retried save finds its commit.
 #[must_use]
 pub fn streaming_segment_id(table_name: &str, partition: i32, latest_offset: i64) -> String {
     format!("{table_name}__p{partition}__o{latest_offset}")
