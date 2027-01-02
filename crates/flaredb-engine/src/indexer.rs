@@ -1589,6 +1589,40 @@ fn attach_staged_index(
 
 #[cfg(test)]
 mod tests {
+    /// A table that saves often is looked at for old history once an interval,
+    /// and a table left with its current snapshot not again until it saves.
+    #[test]
+    fn a_table_is_looked_at_for_old_history_at_most_once_an_interval() {
+        let queue = super::IndexQueue::default();
+        let start = std::time::Instant::now();
+        queue.request_maintenance("t");
+        let later = start + std::time::Duration::from_secs(1);
+        assert_eq!(queue.pop_due_removal(later).as_deref(), Some("t"));
+
+        // Nothing left to remove: no look is scheduled.
+        queue.removed("t", None);
+        assert_eq!(
+            queue.pop_due_removal(later + super::REMOVAL_INTERVAL * 100),
+            None
+        );
+
+        // A save schedules one, but not within the interval of the last.
+        queue.request_maintenance("t");
+        let soon = later + super::REMOVAL_INTERVAL / 2;
+        assert_eq!(queue.pop_due_removal(soon), None);
+        let due = later + super::REMOVAL_INTERVAL * 2;
+        assert_eq!(queue.pop_due_removal(due).as_deref(), Some("t"));
+
+        // A removal due in a day is not brought forward by later saves.
+        queue.removed("t", Some(std::time::Duration::from_hours(24)));
+        queue.request_maintenance("t");
+        assert_eq!(
+            queue.pop_due_removal(due + super::REMOVAL_INTERVAL * 2),
+            None
+        );
+        let tomorrow = std::time::Instant::now() + std::time::Duration::from_hours(25);
+        assert_eq!(queue.pop_due_removal(tomorrow).as_deref(), Some("t"));
+    }
     use super::*;
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 

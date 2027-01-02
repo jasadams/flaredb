@@ -2667,6 +2667,161 @@ mod tests {
             .expect("commit the raw snapshot");
     }
 
+    /// The metadata versions of `events` on disk.
+    fn metadata_versions(directory: &std::path::Path) -> usize {
+        let mut pending = vec![directory.to_path_buf()];
+        let mut versions = 0;
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.to_str().unwrap().ends_with(".metadata.json") {
+                    versions += 1;
+                }
+            }
+        }
+        versions
+    }
+
+    /// Commit a property change, and wait for the versions that left the log to
+    /// be deleted.
+    async fn set_property(sink: &IcebergSink, name: &str, value: Option<&str>) {
+        let table = sink.load_owned_table("events").await.unwrap();
+        let tx = Transaction::new(&table);
+        let action = tx.update_table_properties();
+        let action = match value {
+            Some(value) => action.set(name.to_owned(), value.to_owned()),
+            None => action.remove(name.to_owned()),
+        };
+        action
+            .apply(tx)
+            .unwrap()
+            .commit(sink.catalog.as_ref())
+            .await
+            .unwrap();
+    }
+
+    async fn settles_at(directory: &std::path::Path, versions: usize) {
+        for _ in 0..500 {
+            if metadata_versions(directory) == versions {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(metadata_versions(directory), versions);
+    }
+
+    /// The log keeps Iceberg's 100 previous versions, and what leaves it is
+    /// deleted, also for a table created without the property.
+    #[tokio::test]
+    async fn old_metadata_versions_are_deleted_as_they_leave_the_log() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        for number in 0..110 {
+            set_property(&sink, "test.number", Some(&number.to_string())).await;
+        }
+        settles_at(directory.path(), 101).await;
+
+        // A table from before the property: versions pile up unnoticed.
+        set_property(
+            &sink,
+            TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED,
+            None,
+        )
+        .await;
+        set_property(&sink, "test.number", Some("again")).await;
+        settles_at(directory.path(), 103).await;
+        // The removal's commit turns it on, and drops one version itself.
+        sink.remove_snapshots("events", &[]).await.unwrap();
+        settles_at(directory.path(), 103).await;
+        set_property(&sink, "test.number", Some("once more")).await;
+        settles_at(directory.path(), 103).await;
+    }
+
+    #[tokio::test]
+    async fn only_the_oldest_snapshots_can_be_removed() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        let mut ids = Vec::new();
+        for offset in 0..3 {
+            append_raw_snapshot(
+                &sink,
+                &schema,
+                std::collections::HashMap::from([
+                    (
+                        PROP_KAFKA_OFFSETS.to_owned(),
+                        OffsetWatermark::new("events", vec![(0, offset)]).encode(),
+                    ),
+                    (PROP_SEGMENT_ID.to_owned(), format!("save-{offset}")),
+                ]),
+            )
+            .await;
+            ids.push(sink.current_snapshot_id("events").await.unwrap());
+        }
+
+        for refused in [vec![ids[1]], vec![ids[2], ids[1], ids[0]], vec![ids[0], 7]] {
+            sink.remove_snapshots("events", &refused)
+                .await
+                .expect_err("not the oldest snapshots");
+        }
+        sink.remove_snapshots("events", &ids[..2]).await.unwrap();
+        let table = sink.load_owned_table("events").await.unwrap();
+        assert_eq!(table.metadata().snapshots().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_deleted_does_not_stop_the_others() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        let table = sink.load_owned_table("events").await.unwrap();
+        let paths: Vec<std::path::PathBuf> = ["a", "b", "c"]
+            .map(|name| directory.path().join(name))
+            .to_vec();
+        std::fs::write(&paths[0], "x").unwrap();
+        // Removing a file fails on a directory.
+        std::fs::create_dir(&paths[1]).unwrap();
+        std::fs::write(&paths[2], "x").unwrap();
+        let urls: Vec<String> = paths
+            .iter()
+            .map(|path| path.to_str().unwrap().to_owned())
+            .collect();
+
+        sink.delete_files(&table, &urls, &CancellationToken::new())
+            .await;
+
+        assert_eq!(
+            paths.iter().map(|p| p.exists()).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        std::fs::write(&paths[0], "x").unwrap();
+        sink.delete_files(&table, &urls, &cancelled).await;
+        assert!(paths[0].exists(), "a cancelled removal deletes no more");
+    }
+
     /// A snapshot without `flaredb.segment_id` is another tool's commit; the
     /// history is refused.
     #[tokio::test]
@@ -2784,7 +2939,7 @@ mod tests {
             .await
             .expect_err("the current snapshot is never removed");
         assert!(
-            format!("{error:#}").contains("remove snapshots"),
+            format!("{error:#}").contains("the current snapshot cannot be removed"),
             "{error:#}"
         );
 

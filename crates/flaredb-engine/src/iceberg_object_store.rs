@@ -1019,7 +1019,20 @@ mod tests {
             &self,
             locations: BoxStream<'static, object_store::Result<ObjPath>>,
         ) -> BoxStream<'static, object_store::Result<ObjPath>> {
-            self.0.inner.delete_stream(locations)
+            let store = Arc::clone(&self.0.inner);
+            locations
+                .then(move |location| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let location = location?;
+                        if location.as_ref().ends_with("locked") {
+                            return Err(injected("delete"));
+                        }
+                        store.delete(&location).await?;
+                        Ok(location)
+                    }
+                })
+                .boxed()
         }
 
         fn list(
@@ -1220,5 +1233,24 @@ mod tests {
             storage.metadata(&path).await.unwrap().size,
             (WRITER_MULTIPART_THRESHOLD * 3 + 1) as u64
         );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_cannot_be_deleted_does_not_stop_the_others() {
+        let (storage, faults) = faulty_storage();
+        let urls: Vec<String> = ["a", "b-locked", "c"]
+            .map(|key| url("ios-faulty", key))
+            .to_vec();
+        for url in &urls {
+            storage.write(url, Bytes::from_static(b"x")).await.unwrap();
+        }
+
+        let error = storage
+            .delete_stream(futures::stream::iter(urls).boxed())
+            .await
+            .expect_err("one key cannot be deleted");
+
+        assert!(error.to_string().contains("delete"), "{error}");
+        assert_eq!(keys_in(&faults.inner).await, ["b-locked"]);
     }
 }

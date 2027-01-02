@@ -16,9 +16,11 @@ use super::{MergeConfig, MergeControl, MergeOutcome, Merger};
 use crate::catalog::{Catalog, SegmentMetadata};
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use crate::index_state::SegmentIndexes;
-use crate::indexer::{IndexQueue, run_merge};
+use crate::indexer::{IndexQueue, run_merge, run_removal};
+use crate::ingestion::live_table::{LiveTable, new_live_table_registry, register_live_table};
 use crate::table_settings::TableSettings;
 use crate::test_utils::CommitFaultCatalog;
+use tokio_util::sync::CancellationToken;
 
 const TABLE: &str = "events";
 
@@ -432,4 +434,69 @@ async fn a_shutdown_gives_up_the_catalog_of_the_merges() {
     // This test's own handle.
     assert_eq!(Arc::strong_count(&setup.merger.sink), 1);
     task.await.unwrap();
+}
+
+/// A day and more from now, when what a merge replaced has become old history.
+fn much_later() -> i64 {
+    chrono::Utc::now().timestamp_millis() + 2 * 24 * 60 * 60 * 1000
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_while_the_table_is_blocked() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    assert_eq!(setup.data_files().len(), 4);
+    let queue = IndexQueue::default();
+
+    let blocked = setup.merger.control.block(TABLE).await;
+    run_removal(&setup.merger, &queue, TABLE, much_later()).await;
+    assert_eq!(setup.data_files().len(), 4, "a DROP is not run over");
+    drop(blocked);
+
+    run_removal(&setup.merger, &queue, TABLE, much_later()).await;
+    assert_eq!(setup.data_files().len(), 1);
+    assert_eq!(setup.index_folders(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_called_off_before_its_commit_changes_nothing() {
+    let setup = setup().await;
+    setup.merge().await.unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    crate::expiry::expire(
+        &setup.merger.sink,
+        &setup.merger.data_dir,
+        TABLE,
+        much_later(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(setup.data_files().len(), 4);
+    let table = setup.merger.sink.load_owned_table(TABLE).await.unwrap();
+    assert_eq!(table.metadata().snapshots().len(), 4);
+}
+
+/// A provider built before a merge and registered after it must not go on
+/// naming the files the merge replaced, which are deleted a day later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_registered_after_a_merge_reads_the_merged_file() {
+    let setup = setup().await;
+    let providers = new_live_table_registry();
+    let mut merger = setup.merger.clone();
+    merger.providers = Some(Arc::clone(&providers));
+    let provider =
+        Arc::new(LiveTable::new(schema(), Vec::new(), Arc::new(RwLock::new(Vec::new()))).unwrap());
+    provider
+        .refresh_from_catalog(&merger.catalog, TABLE)
+        .unwrap();
+
+    assert!(merge(&merger).await.unwrap().is_some());
+    assert_eq!(provider.snapshot().unwrap().sealed_metadata().len(), 3);
+    register_live_table(&providers, &merger.catalog, TABLE, Arc::clone(&provider)).unwrap();
+
+    assert_eq!(provider.snapshot().unwrap().sealed_metadata().len(), 1);
 }
