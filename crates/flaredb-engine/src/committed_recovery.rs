@@ -435,16 +435,13 @@ fn remove_uncommitted_segment_dirs(table_dir: &Path, files: &[CommittedDataFile]
     if !table_dir.exists() {
         return Ok(());
     }
+    let committed: HashSet<&std::ffi::OsStr> = files.iter().map(|file| file.id.as_ref()).collect();
     for entry in std::fs::read_dir(table_dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let name = entry.file_name();
-        if !files
-            .iter()
-            .any(|file| std::ffi::OsStr::new(&file.id) == name)
-        {
+        if !committed.contains(entry.file_name().as_os_str()) {
             std::fs::remove_dir_all(entry.path()).with_context(|| {
                 format!(
                     "failed to remove the sidecars of uncommitted segment {}",
