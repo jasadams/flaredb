@@ -407,10 +407,7 @@ impl TableCore {
                     deletes,
                     memory_pool: &parts.memory_pool,
                     key_columns: None,
-                    part_limits: PartLimits {
-                        rows: parts.limits.max_rows,
-                        bytes: parts.limits.max_bytes,
-                    },
+                    part_limits: PartLimits::new(parts.limits.max_rows, parts.limits.max_bytes),
                 },
             )
         })

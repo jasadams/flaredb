@@ -3,7 +3,7 @@
 //!
 //! An index build never holds a whole file. Its rows come from a source (a
 //! save's captured batches, a data file on disk or in object storage, an
-//! Iceberg scan), are cut into parts no larger than one of the table's saves,
+//! Iceberg scan), are cut into parts ([`PartLimits`]),
 //! and each part is indexed and dropped before the next is read. The parts'
 //! indexes are then merged. What a part holds is counted in the memory pool.
 
@@ -20,21 +20,55 @@ use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use futures::StreamExt as _;
 
 use crate::index_memory::BuildMemory;
-use crate::ingestion::config::IngestionConfig;
+use crate::ingestion::config::{
+    DEFAULT_MAX_ROWS_PER_SEGMENT, DEFAULT_MAX_SEGMENT_BYTES, IngestionConfig,
+};
 use crate::ingestion::transform::{TransformConfig, apply_transforms};
 use crate::object_storage::ObjectStorageConfig;
 use crate::star_tree::StarTreeConfig;
 use crate::table_settings::TableSettings;
 
-/// The most rows and bytes of one part: the table's limits for one save.
+/// The most rows and bytes of one part.
+///
+/// They are the table's limits for one save, and never more than the limits a
+/// table has by default: a table with large save limits would otherwise be
+/// indexed in memory in proportion to its files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartLimits {
-    pub rows: usize,
-    pub bytes: u64,
+    rows: usize,
+    bytes: u64,
 }
 
 impl PartLimits {
-    /// The save limits of a table with `settings`.
+    /// Parts of at most `rows` rows and `bytes` bytes, each no more than its
+    /// default.
+    #[must_use]
+    pub const fn new(rows: usize, bytes: u64) -> Self {
+        Self {
+            rows: if rows < DEFAULT_MAX_ROWS_PER_SEGMENT {
+                rows
+            } else {
+                DEFAULT_MAX_ROWS_PER_SEGMENT
+            },
+            bytes: if bytes < DEFAULT_MAX_SEGMENT_BYTES {
+                bytes
+            } else {
+                DEFAULT_MAX_SEGMENT_BYTES
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        self.rows
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+
+    /// The part limits of a table with `settings`.
     ///
     /// # Errors
     ///
@@ -44,14 +78,14 @@ impl PartLimits {
             .ingestion
             .as_ref()
             .map_or_else(Self::node_default, |config| {
-                Ok(Self {
-                    rows: config.max_rows_per_segment,
-                    bytes: config.max_segment_bytes,
-                })
+                Ok(Self::new(
+                    config.max_rows_per_segment,
+                    config.max_segment_bytes,
+                ))
             })
     }
 
-    /// The save limits of a table that sets none of its own.
+    /// The part limits of a table that sets no save limits of its own.
     ///
     /// # Errors
     ///
@@ -60,10 +94,10 @@ impl PartLimits {
         let config =
             IngestionConfig::new(String::new(), String::new(), String::new(), String::new())
                 .with_table_overrides(None, None, None)?;
-        Ok(Self {
-            rows: config.max_rows_per_segment,
-            bytes: config.max_segment_bytes,
-        })
+        Ok(Self::new(
+            config.max_rows_per_segment,
+            config.max_segment_bytes,
+        ))
     }
 }
 

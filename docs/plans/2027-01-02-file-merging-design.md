@@ -115,9 +115,11 @@ rebuilding one star-tree:
 | 2,000,000 | 14 MB | 978 MB, over the limit |
 
 The rebuild will read the rows **a part at a time, build an index for each part, and merge the
-parts** with the code above. A part is as large as one of the table's saves: its existing
-`maxRowsPerSegment` / `maxSegmentBytes` limits (500,000 rows or 128 MiB by default), whichever comes
-first. So there is no new setting, wide tables get fewer rows per part, and rebuilding a big file
+parts** with the code above. A part is the smaller of one of the table's saves (its existing
+`maxRowsPerSegment` / `maxSegmentBytes` limits) and the default save limits (500,000 rows or
+128 MiB), for rows and bytes each. The defaults cap it because a table with large save limits would
+otherwise need memory in proportion to its file: a table that saves 8,000,000 rows at a time has
+8,000,000-row files, and each would be a single part. So there is no new setting, wide tables get fewer rows per part, and rebuilding a big file
 costs about as much as rebuilding a small one plus the merge, whatever its size. This must ship
 **before** any file is merged.
 

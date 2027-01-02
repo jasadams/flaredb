@@ -165,15 +165,14 @@ mod tests {
     use datafusion::parquet::arrow::ArrowWriter;
 
     use super::*;
+    use crate::ingestion::config::IngestionConfig;
     use crate::ingestion::transform::{TransformConfig, TransformFunction};
     use crate::inverted_index::{InvertedIndex, rows_in_file};
     use crate::star_tree::builder::StarTreeIndex;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation};
+    use crate::table_settings::TableSettings;
 
-    const LIMITS: PartLimits = PartLimits {
-        rows: 20_000,
-        bytes: u64::MAX,
-    };
+    const LIMITS: PartLimits = PartLimits::new(20_000, u64::MAX);
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -330,6 +329,87 @@ mod tests {
         assert_eq!(range, whole_range);
     }
 
+    /// A table whose save limits are above the defaults is still built in
+    /// parts of the default size, which answer as one part of all the rows
+    /// does. Lower limits are kept.
+    #[test]
+    fn large_save_limits_do_not_make_large_parts() {
+        let settings = |rows, bytes| {
+            let mut ingestion =
+                IngestionConfig::new(String::new(), String::new(), "t".to_owned(), String::new());
+            ingestion.max_rows_per_segment = rows;
+            ingestion.max_segment_bytes = bytes;
+            TableSettings {
+                ingestion: Some(ingestion),
+                ..TableSettings::default()
+            }
+        };
+        let lower = PartLimits::for_table(&settings(1_000, 1 << 20)).unwrap();
+        assert_eq!((lower.rows(), lower.bytes()), (1_000, 1 << 20));
+        let limits = PartLimits::for_table(&settings(8_000_000, 2_800_000_000)).unwrap();
+        assert_eq!(
+            (limits.rows(), limits.bytes()),
+            (500_000, 128 * 1024 * 1024)
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data.parquet");
+        let rows = 600_000;
+        write(&data, rows);
+        let schema = schema();
+        let memory = BuildMemory::unbounded();
+        let build = IndexBuild {
+            rows: SegmentRows::File(data),
+            schema: &schema,
+            transforms: None,
+            limits,
+            scratch: directory.path(),
+            memory: &memory,
+        };
+        let names = ["country".to_owned(), "device".to_owned()];
+        let columns = Columns::new(names.clone(), Some(&schema), None);
+        let mut parts = Vec::new();
+        for_each_part(
+            build.rows.open(&columns).unwrap(),
+            limits,
+            &memory,
+            |part| {
+                parts.push(part.iter().map(RecordBatch::num_rows).sum::<usize>());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(parts, [500_000, 100_000]);
+
+        let path = directory.path().join("inv.idx");
+        build.inverted(&names, &path).unwrap();
+        build
+            .star_tree(&star_tree_config(), &directory.path().join("st.idx"))
+            .unwrap();
+
+        let whole = batch(0, rows);
+        let expected = directory.path().join("expected.idx");
+        InvertedIndex::build(std::slice::from_ref(&whole), &names)
+            .unwrap()
+            .write_to(&mut std::fs::File::create(&expected).unwrap())
+            .unwrap();
+        for (column, values) in [("country", 20), ("device", 3)] {
+            for value in 0..values {
+                let value = format!("{value:->100}");
+                assert_eq!(
+                    rows_in_file(&path, column, &value),
+                    rows_in_file(&expected, column, &value),
+                    "{column}"
+                );
+            }
+        }
+        let tree = StarTreeIndex::read_from(&directory.path().join("st.idx")).unwrap();
+        let direct =
+            crate::star_tree::builder::StarTreeBuilder::build(&[whole], &star_tree_config())
+                .unwrap();
+        assert_eq!(tree.nodes, direct.nodes);
+    }
+
     /// A dimension derived from another column is computed for a file that was
     /// written without it, and only its source is read.
     #[test]
@@ -373,10 +453,7 @@ mod tests {
             rows: SegmentRows::File(data),
             schema: &schema,
             transforms: Some(&transforms),
-            limits: PartLimits {
-                rows: 2,
-                bytes: u64::MAX,
-            },
+            limits: PartLimits::new(2, u64::MAX),
             scratch: directory.path(),
             memory: &memory,
         };

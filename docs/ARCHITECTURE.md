@@ -229,8 +229,10 @@ whole file:
   an older file lacks is computed from its source column, and each column is given the table's
   type (Iceberg stores some types wider).
 - **A part at a time.** The rows are cut, in the data file's order, into parts no larger than one
-  of the table's saves (`max_rows_per_segment` and `max_segment_bytes`; there is no separate
-  setting). Each part is indexed into a temporary file and dropped before the next is read.
+  of the table's saves (`max_rows_per_segment` and `max_segment_bytes`) and no larger than the
+  default save limits (500,000 rows, 128 MiB): a table with large save limits would otherwise need
+  memory in proportion to its files. There is no separate setting. Each part is indexed into a
+  temporary file and dropped before the next is read.
 - **The parts are merged without reading rows.** Star-trees (`src/star_tree/merge.rs`) merge
   their base rows and dictionaries and build the tree over the result; inverted files
   (`merge_inverted_indexes`) merge value by value, shifting each part's row numbers by the rows

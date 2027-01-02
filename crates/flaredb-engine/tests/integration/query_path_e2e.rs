@@ -4598,7 +4598,7 @@ async fn indexes_merged_from_parts_serve_queries_with_the_same_answers() {
             .settings(),
     )
     .unwrap();
-    assert_eq!(limits.rows, 1_000, "the indexes were built in parts");
+    assert_eq!(limits.rows(), 1_000, "the indexes were built in parts");
 
     for sql in [
         "SELECT country, SUM(clicks), COUNT(*) FROM t GROUP BY country",
