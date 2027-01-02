@@ -308,7 +308,8 @@ impl EngineState {
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone())
-                .with_memory_pool(Arc::clone(&memory_pool)),
+                .with_memory_pool(Arc::clone(&memory_pool))
+                .with_merges(Arc::clone(&iceberg_sink)),
             memory_pool,
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,

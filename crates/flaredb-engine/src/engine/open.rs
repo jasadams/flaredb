@@ -23,6 +23,7 @@ use crate::health::{HealthRegistry, RecoveryRegistry, TaskHealthRegistry};
 use crate::iceberg_sink::{IcebergSink, IcebergSinkConfig};
 use crate::indexer::IndexerStatus;
 use crate::ingestion::transform::TransformConfig;
+use crate::merge::MergeConfig;
 use crate::object_storage::ObjectStorageConfig;
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::StarTreeConfig;
@@ -440,6 +441,14 @@ impl Engine {
             );
         }
 
+        // Files saved or left unmerged before this start.
+        for table in catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?
+            .list_tables()
+        {
+            state.indexer.queue().request_merge(table);
+        }
         state.indexer.start();
         if let Some(handle) = state.indexer.take_handle() {
             spawn_task_monitor("indexer", handle, &task_health);
@@ -676,6 +685,21 @@ impl Engine {
         let cleared = indexes::clear_bloom(&self.catalog, &self.state.iceberg_sink, table).await;
         self.state.indexer.cancel_stale_jobs();
         cleared
+    }
+
+    /// Set the size a table's merged files stop at, for later merges; `None`
+    /// is the default limits.
+    ///
+    /// # Errors
+    /// The table does not exist or the change cannot be saved.
+    pub async fn set_merge_config(
+        &mut self,
+        table: &str,
+        config: Option<MergeConfig>,
+    ) -> Result<()> {
+        indexes::set_merge_config(&self.catalog, &self.state.iceberg_sink, table, config).await?;
+        self.state.indexer.queue().request_merge(table);
+        Ok(())
     }
 
     /// Set the columns derived from others as rows arrive.

@@ -1656,6 +1656,7 @@ pub async fn put_native_s3_segment(
     .await
     .expect("upload the segment object");
     flaredb_engine::catalog::SegmentMetadata {
+        sorted: None,
         id: segment_id.clone(),
         row_count: batch.num_rows(),
         size_bytes,

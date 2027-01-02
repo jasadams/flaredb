@@ -12,6 +12,7 @@ use crate::indexer::{
     BackgroundIndexer, IndexAction, IndexJob, TableIndexInfo, collect_inverted_index_jobs,
 };
 use crate::ingestion::transform::TransformConfig;
+use crate::merge::MergeConfig;
 use crate::star_tree::StarTreeConfig;
 
 /// What setting a star-tree config did.
@@ -251,6 +252,22 @@ pub async fn clear_bloom(
 ) -> Result<()> {
     sink.update_table_config(catalog, table_name, |settings| {
         settings.bloom_columns = None;
+    })
+    .await
+}
+
+/// Set the size a table's merged files stop at; `None` is the default limits.
+///
+/// # Errors
+/// The table does not exist or Iceberg cannot be updated.
+pub async fn set_merge_config(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
+    table_name: &str,
+    config: Option<MergeConfig>,
+) -> Result<()> {
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.merge = config;
     })
     .await
 }

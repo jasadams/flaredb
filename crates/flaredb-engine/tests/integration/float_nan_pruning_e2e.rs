@@ -400,6 +400,7 @@ fn saved_session(
                     .file_metadata()
                     .num_rows();
             let metadata = flaredb_engine::catalog::SegmentMetadata {
+                sorted: None,
                 id: format!("s{index}"),
                 row_count: usize::try_from(rows).expect("rows"),
                 size_bytes: std::fs::metadata(path).expect("size").len(),

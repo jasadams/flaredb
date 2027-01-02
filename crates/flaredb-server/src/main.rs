@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
             #[cfg(feature = "http")]
             process,
         );
-        return run_prompt(engine, &cli).await;
+        return Box::pin(run_prompt(engine, &cli)).await;
     }
 
     if !listeners.any() {
@@ -1844,6 +1844,7 @@ mod tests {
                 sorted_column: None,
             }),
             upsert_config: None,
+            merge_config: None,
         };
 
         let updated =
@@ -1935,6 +1936,7 @@ mod tests {
             cat.add_segment(
                 "test_table",
                 flaredb_engine::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg_001".to_owned(),
                     row_count: 100,
                     size_bytes: 1024,
@@ -1980,6 +1982,7 @@ mod tests {
                 sorted_column: None,
             }),
             upsert_config: None,
+            merge_config: None,
         };
 
         sync_index_config_from_file(&catalog_arc, &table_config, &sink, &Default::default())
@@ -2092,6 +2095,7 @@ mod tests {
         cat.add_segment(
             table,
             flaredb_engine::catalog::SegmentMetadata {
+                sorted: None,
                 id: seg_id.to_owned(),
                 row_count: 3,
                 size_bytes: 1024,
@@ -2136,6 +2140,7 @@ mod tests {
             .add_segment(
                 table,
                 flaredb_engine::catalog::SegmentMetadata {
+                    sorted: None,
                     id: seg_id.to_owned(),
                     row_count: record.row_count,
                     size_bytes: 1024,
@@ -2290,6 +2295,7 @@ mod tests {
             cat.add_segment(
                 "events",
                 flaredb_engine::catalog::SegmentMetadata {
+                    sorted: None,
                     id: "seg_001".to_owned(),
                     row_count: 2,
                     size_bytes: 1024,

@@ -171,6 +171,7 @@ impl SimpleSnapshotProducer {
                     ManifestContentType::Data,
                     group.partition_spec.spec_id(),
                     group.data_files.iter().copied(),
+                    None,
                 )
                 .await?,
             );

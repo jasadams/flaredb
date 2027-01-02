@@ -54,6 +54,11 @@ Merging is automatic. One optional table setting controls the size of a merged f
   five times its largest file. The second rule is ClickHouse's. It stops a large file being
   rewritten each time a few small ones arrive: a row is rewritten once per fivefold growth, so
   about twice for 500,000-row saves, and about four times for 10,000-row saves.
+- A full file is skipped and does not end a run: the files on either side of it are neighbours.
+  Otherwise small files holding a few late rows would stay between full ones for ever. So a merged
+  file can now and then cover a longer period.
+- Where memory limits a merge to k files, the factor is the smaller of five and (k + 1) / 2,
+  because few files can never total five times the largest.
 - One merge runs at a time in the process, after any waiting index build.
 
 Arcstream's 370 files become about 37 full ones plus a handful of recent ones.
@@ -91,12 +96,46 @@ Druid merges its indexes this way.
 - The Parquet writer holds one row group at a time. Today that is up to 1 million rows whatever
   their width. Merged files end a row group at 64 MB, or 250,000 rows if sooner (250,000 rows cut
   the writer's share from 58 MB to 15 MB and did not make the file larger).
+  The writer holds about three times the row group it is writing, so under a small memory limit a
+  row group ends sooner, at an eighth of the merge's share (about 22 MB at `--memory-limit 896M`).
+  Rows of about 65 bytes reach 250,000 rows first and are not affected.
+- Wide rows are read and written in batches of at most 1 MB rather than 1,024 rows.
 - Each open input costs about 4 MB at 19 columns. A merge takes fewer inputs when the table is
   wide, never fewer than two. That means more merges, not more memory.
 
 **Limit.** A merge plans to use at most 20% of `--memory-limit` and its memory is counted in the
 shared pool. If the pool cannot give it, the merge stops, removes its file and tries again later.
 Queries and loading come first.
+
+**Wide tables may go over the share (owner's decision, 2027-01-02).** On a small memory limit a
+merge of a wide table may go slightly over the 20% share, because a merge never takes fewer than
+two files. Such a merge is charged what it needs, and runs if the shared pool can give it. Saving
+is unchanged. Measured on the real server at `--memory-limit 1G` (share 205 MiB), as the rise of
+anonymous memory above idle during a merge of default saves. "Held" is with jemalloc returning
+freed pages at once, "resident" is with jemalloc as shipped:
+
+| Table | Charged | Held | Resident |
+|---|---|---|---|
+| Arcstream (19 columns) | 149 MiB | 91–98 MiB | 141–149 MiB |
+| 101 mixed columns, about 1 KB a row | 247 MiB | 199–211 MiB | 282 MiB |
+| 200 long strings, about 40 KB a row | 276 MiB | 243–258 MiB | 389–421 MiB |
+
+Each open input of the 1 KB table holds about 67 MiB of dictionary pages.
+
+The charge for the 1 KB table fits the share from a limit of about 1,364 MiB, calculated from the
+measured charges and the plan's formula (a larger limit gives longer row groups, so the charge
+grows too). Measured on either side: at 1300M it is charged 268 MiB against a share of 260, and at
+1400M 276 MiB against 280, where it holds 273 MiB.
+
+Smaller row groups cost queries at a very small limit. On one merged file of about 510 MB of the
+1 KB table (median ms):
+
+| Query | 64 MB row groups | 1G limit (26 MB) | 256M limit (6 MB) |
+|---|---|---|---|
+| Filter on the sorted column | 4.4 | 4.6 | 5.3 |
+| Filter on a string column | 6.0 | 6.9 | 11.4 |
+| Group-by that no index answers | 13.4 | 14.8 | 18.7 |
+| Scan of 10 columns | 30.3 | 28.7 | 31.5 |
 
 **One remaining case.** Building a tree's star nodes reads a node's whole row range, 33 MB here.
 In a table whose tree hardly shrinks the rows this could be hundreds of MB. A node's children are

@@ -423,6 +423,29 @@ pub fn sealed_parquet_segment_with(
     )
 }
 
+/// Something a test has run in the middle of a catalog call.
+#[derive(Default)]
+struct CatalogHook(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl CatalogHook {
+    fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.0.lock().expect("catalog hook lock") = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        let hook = self.0.lock().expect("catalog hook lock").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+impl std::fmt::Debug for CatalogHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CatalogHook")
+    }
+}
+
 /// An Iceberg catalog that delegates every call to `inner` except
 /// `update_table`, which can be made to fail once with a chosen error kind, and
 /// `load_table`, which can be made to fail from a successful update on.
@@ -433,6 +456,10 @@ pub fn sealed_parquet_segment_with(
 #[derive(Debug)]
 pub struct CommitFaultCatalog {
     inner: Arc<dyn iceberg::Catalog>,
+    /// Run once at the next `load_table`, and at the next `update_table`.
+    on_load: CatalogHook,
+    on_update: CatalogHook,
+    fail_after_update: std::sync::atomic::AtomicBool,
     fail_update: std::sync::Mutex<Option<iceberg::ErrorKind>>,
     fail_loads_after_update: std::sync::atomic::AtomicBool,
     fail_loads: std::sync::atomic::AtomicBool,
@@ -443,6 +470,9 @@ impl CommitFaultCatalog {
     pub fn new(inner: Arc<dyn iceberg::Catalog>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            on_load: CatalogHook::default(),
+            on_update: CatalogHook::default(),
+            fail_after_update: std::sync::atomic::AtomicBool::new(false),
             fail_update: std::sync::Mutex::new(None),
             fail_loads_after_update: std::sync::atomic::AtomicBool::new(false),
             fail_loads: std::sync::atomic::AtomicBool::new(false),
@@ -459,6 +489,23 @@ impl CommitFaultCatalog {
     pub fn restore_loads(&self) {
         self.fail_loads
             .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Run `hook` at the next `load_table`.
+    pub fn on_next_load(&self, hook: impl FnOnce() + Send + 'static) {
+        self.on_load.set(hook);
+    }
+
+    /// Run `hook` at the next `update_table`, before it is applied.
+    pub fn on_next_update(&self, hook: impl FnOnce() + Send + 'static) {
+        self.on_update.set(hook);
+    }
+
+    /// Apply the next `update_table` and then report that its outcome is
+    /// unknown.
+    pub fn lose_next_update_response(&self) {
+        self.fail_after_update
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fail the next `update_table` with `kind`.
@@ -518,6 +565,7 @@ impl iceberg::Catalog for CommitFaultCatalog {
         &self,
         table: &iceberg::TableIdent,
     ) -> iceberg::Result<iceberg::table::Table> {
+        self.on_load.run();
         if self.fail_loads.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(iceberg::Error::new(
                 iceberg::ErrorKind::Unexpected,
@@ -565,7 +613,17 @@ impl iceberg::Catalog for CommitFaultCatalog {
                 "commit refused for a seal orphan-cleanup test",
             ));
         }
+        self.on_update.run();
         let updated = self.inner.update_table(commit).await?;
+        if self
+            .fail_after_update
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "the response of the commit was lost, for test",
+            ));
+        }
         if self
             .fail_loads_after_update
             .swap(false, std::sync::atomic::Ordering::SeqCst)

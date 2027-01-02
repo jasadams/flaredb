@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::catalog::BloomFilterColumnConfig;
 use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::ingestion::transform::TransformConfig;
+use crate::merge::MergeConfig;
 use crate::star_tree::StarTreeConfig;
 use crate::upsert::UpsertConfig;
 
@@ -39,6 +40,9 @@ pub const PROP_TRANSFORMS: &str = "flaredb.config.transforms";
 /// group id, limits, format).
 pub const PROP_INGESTION: &str = "flaredb.config.ingestion";
 
+/// Iceberg **table** property carrying the size merged files stop at.
+pub const PROP_MERGE_CONFIG: &str = "flaredb.config.merge";
+
 /// Every table setting. `None` is "not configured".
 #[derive(Debug, Clone, Default)]
 pub struct TableSettings {
@@ -51,6 +55,8 @@ pub struct TableSettings {
     pub no_dictionary_columns: Option<Vec<String>>,
     pub transforms: Option<Vec<TransformConfig>>,
     pub ingestion: Option<IngestionConfig>,
+    /// Absent means the default limits.
+    pub merge: Option<MergeConfig>,
 }
 
 /// The JSON form of a table's ingestion source in its property. Sizes and
@@ -178,6 +184,7 @@ impl TableSettings {
                     .transpose()?
                     .as_ref(),
             )?,
+            encode(PROP_MERGE_CONFIG, self.merge.as_ref())?,
         ])
     }
 
@@ -210,6 +217,7 @@ impl TableSettings {
             ingestion: decode::<IngestionConfigDef>(table, properties, PROP_INGESTION)?
                 .map(|def| def.to_config(table))
                 .transpose()?,
+            merge: decode(table, properties, PROP_MERGE_CONFIG)?,
         })
     }
 }
@@ -249,7 +257,17 @@ mod tests {
             no_dictionary_columns: Some(vec!["city".to_owned()]),
             transforms: None,
             ingestion: Some(ingestion),
+            merge: Some(MergeConfig {
+                max_file_rows: std::num::NonZeroU64::new(1_000),
+                max_file_bytes: std::num::NonZeroU64::new(2_000),
+            }),
         }
+    }
+
+    fn decoded_merge(properties: &HashMap<String, String>) -> Option<MergeConfig> {
+        TableSettings::from_properties("t", properties)
+            .unwrap()
+            .merge
     }
 
     #[test]
@@ -263,7 +281,8 @@ mod tests {
     fn every_setting_round_trips_through_its_property() {
         let settings = full();
         let properties = settings.to_properties().unwrap();
-        assert_eq!(properties.len(), 7, "one property per configured setting");
+        assert_eq!(properties.len(), 8, "one property per configured setting");
+        assert_eq!(decoded_merge(&properties), settings.merge);
         let decoded = TableSettings::from_properties("t", &properties).unwrap();
         assert_eq!(decoded.to_properties().unwrap(), properties);
         assert_eq!(decoded.inverted_columns, settings.inverted_columns);

@@ -92,6 +92,7 @@ fn settings_from_file(config: &TableConfig) -> Result<TableSettings> {
         no_dictionary_columns: None,
         transforms: config.transform_configs.clone(),
         ingestion: ingestion_config(config)?,
+        merge: config.merge_config,
     })
 }
 
@@ -299,8 +300,11 @@ async fn load_table_config_file<S: std::hash::BuildHasher + Sync>(
     Ok(FileOutcome::Created)
 }
 
-/// Make an existing table's inverted, bloom and star-tree settings those of its
-/// config file, in one Iceberg commit. Returns whether anything changed.
+/// Make an existing table's index and merge settings those of its config file.
+///
+/// They change in one Iceberg commit. A file without an `indexConfig`
+/// leaves the indexes as they are, and one without a `mergeConfig` the merge
+/// limits. Returns whether anything changed.
 pub async fn sync_index_config_from_file(
     catalog: &RwLock<Catalog>,
     config: &TableConfig,
@@ -308,12 +312,6 @@ pub async fn sync_index_config_from_file(
     notices: &Notices,
 ) -> Result<bool> {
     let table_name = &config.table_name;
-    let Some(ref ic) = config.index_config else {
-        return Ok(false);
-    };
-    let desired_inverted = ic.inverted_index_columns.clone();
-    let desired_bloom = ic.bloom_filter_column_configs();
-    let desired_star_tree = ic.star_tree_config.clone();
     let current = catalog
         .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
@@ -321,6 +319,17 @@ pub async fn sync_index_config_from_file(
         .with_context(|| format!("table '{table_name}' not found"))?
         .settings()
         .clone();
+    let mut desired = current.clone();
+    if let Some(ref ic) = config.index_config {
+        desired
+            .inverted_columns
+            .clone_from(&ic.inverted_index_columns);
+        desired.bloom_columns = ic.bloom_filter_column_configs();
+        desired.star_tree.clone_from(&ic.star_tree_config);
+    }
+    if config.merge_config.is_some() {
+        desired.merge = config.merge_config;
+    }
 
     let describe = |label: &str, set: bool| {
         notices.info(format_args!(
@@ -328,24 +337,29 @@ pub async fn sync_index_config_from_file(
             if set { "Updating" } else { "Clearing" }
         ));
     };
-    let inverted_changed = desired_inverted != current.inverted_columns;
+    let inverted_changed = desired.inverted_columns != current.inverted_columns;
     if inverted_changed {
-        describe("inverted indexes", desired_inverted.is_some());
+        describe("inverted indexes", desired.inverted_columns.is_some());
     }
-    let bloom_changed = desired_bloom != current.bloom_columns;
+    let bloom_changed = desired.bloom_columns != current.bloom_columns;
     if bloom_changed {
-        describe("bloom filters", desired_bloom.is_some());
+        describe("bloom filters", desired.bloom_columns.is_some());
     }
-    let star_tree_changed = desired_star_tree != current.star_tree;
+    let star_tree_changed = desired.star_tree != current.star_tree;
     if star_tree_changed {
-        describe("star-tree config", desired_star_tree.is_some());
+        describe("star-tree config", desired.star_tree.is_some());
     }
-    let changed = inverted_changed || bloom_changed || star_tree_changed;
+    let merge_changed = desired.merge != current.merge;
+    if merge_changed {
+        describe("merge limits", true);
+    }
+    let changed = inverted_changed || bloom_changed || star_tree_changed || merge_changed;
     if changed {
         sink.update_table_config(catalog, table_name, |settings| {
-            settings.inverted_columns = desired_inverted;
-            settings.bloom_columns = desired_bloom;
-            settings.star_tree = desired_star_tree;
+            settings.inverted_columns = desired.inverted_columns;
+            settings.bloom_columns = desired.bloom_columns;
+            settings.star_tree = desired.star_tree;
+            settings.merge = desired.merge;
         })
         .await?;
     }
@@ -936,5 +950,51 @@ mod tests {
             "{message}"
         );
         assert!(catalog.read().unwrap().get_table("old").is_none());
+    }
+
+    /// A `mergeConfig` changes an existing table's limits in Iceberg, with or
+    /// without an `indexConfig`; a file without one leaves them.
+    #[tokio::test]
+    async fn a_merge_config_changes_an_existing_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let sink = sink(directory.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(directory.path())));
+        let mut config = config("merged", None);
+        config.ingestion_config = None;
+        register_table_config(
+            &config,
+            &catalog,
+            &sink,
+            &test_pk_index(),
+            &Notices::default(),
+        )
+        .await
+        .unwrap();
+
+        config.merge_config =
+            serde_json::from_value(serde_json::json!({"maxFileRows": 10, "maxFileBytes": "1MB"}))
+                .unwrap();
+        let notices = Notices::default();
+        for changed in [true, false] {
+            let updated = sync_index_config_from_file(&catalog, &config, &sink, &notices)
+                .await
+                .unwrap();
+            assert_eq!(updated, changed);
+        }
+
+        let (_, stored) = sink.table_definition("merged").await.unwrap();
+        assert_eq!(stored.merge, config.merge_config);
+
+        config.merge_config = None;
+        let updated = sync_index_config_from_file(&catalog, &config, &sink, &notices)
+            .await
+            .unwrap();
+        assert!(!updated, "a file without limits leaves them");
+        let cat = catalog.read().unwrap();
+        let limits = cat.get_table("merged").unwrap().settings().merge.unwrap();
+        assert_eq!(
+            (limits.max_file_rows(), limits.max_file_bytes()),
+            (10, 1 << 20)
+        );
     }
 }

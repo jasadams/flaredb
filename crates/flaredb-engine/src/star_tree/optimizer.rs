@@ -2591,6 +2591,7 @@ mod tests {
         // Create catalog with table and segment.
         let row_count = batch.num_rows();
         let seg_meta = crate::catalog::SegmentMetadata {
+            sorted: None,
             id: segment_id,
             row_count,
             size_bytes: std::fs::metadata(&parquet_path).expect("meta").len(),

@@ -406,12 +406,12 @@ FLA-200 baseline: Done when also checks Q35 and Q36 (tenant event list, about 9.
 ### Phase 5: Crates
 
 - Split into the three crates.
-- Compaction, retention and snapshot expiry are **not** in this phase (open decision 2,
-  decided 2026-12-12: wait for upstream iceberg-rust). Until then a table's data files,
-  snapshots and, once FLA-254 lands, delete files grow without bound. A user who needs
-  maintenance sooner can run it from another Iceberg engine (for example Spark's
-  `rewrite_data_files` and `expire_snapshots`) through a REST catalog, which principle 9
-  already requires FlareDB to tolerate.
+- Compaction, retention and snapshot expiry are **not** in this phase (open decision 2).
+  Merging of small files came later, as its own design
+  ([`2027-01-02-file-merging-design.md`](2027-01-02-file-merging-design.md)). Maintenance by
+  another Iceberg engine is not supported: startup reads only the history FlareDB writes, and
+  a table whose history holds another tool's commit (Spark's `rewrite_data_files`, for
+  example) is left unavailable.
 
 Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`.
 
@@ -1249,21 +1249,12 @@ These are flagged, not resolved here.
    the REST catalog. Rejected: the `iceberg-rust` SQL catalog, because it uses SQLite through
    `sqlx` (C code, against the pure-Rust policy); and REST only, because it breaks a single
    binary on a laptop. Built in Phase 2 (FLA-224 and FLA-226).
-2. **Compaction mechanism. Decided 2026-12-12 (Jason): wait for upstream.** The pinned
-   iceberg-rust has `fast_append` and `expire_snapshots` (metadata only; it removes no
-   files) but no released rewrite, overwrite or delete commit action; upstream's rewrite
-   commit (PR #3046) is unmerged. FlareDB will not add one to its vendored fork for now,
-   and will add it later only if table growth becomes a real problem. Options considered:
-   a narrow rewrite/replace commit in the fork, run in-process (rejected for now as early
-   machinery); maintenance by an external Iceberg engine (always possible under principle
-   9). When this is revisited, three points from the 2026-12-12 discussion still apply:
-   snapshot expiry can be bounded by the query timeout (FLA-243), so files older than the
-   timeout plus a margin are safe to remove without reader-retirement machinery; index
-   sidecars for rewritten files are rebuilt, not migrated, as Pinot's merge tasks do; and a
-   rewrite only replaces old files while streaming only adds new ones, so Iceberg's
-   optimistic commit lets both proceed. The unmerged branch
-   `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite action worth
-   reviewing then.
+2. **Compaction mechanism. Decided 2027-01-02 (Jason): merge in the server**
+   ([`2027-01-02-file-merging-design.md`](2027-01-02-file-merging-design.md)), replacing the
+   2026-12-12 decision to wait for upstream iceberg-rust. The commit is the rewrite action of
+   upstream PR #3585, vendored until a release has it (`vendor/iceberg-rust/PATCHES.md`).
+   Append-only tables are merged, by themselves; indexes are merged, not rebuilt; deleting
+   replaced files and snapshots, and merging upsert tables, are separate parts.
 3. **Read replica. Decided 2026-12-09 (Jason):** removed in Phase 2 (FLA-225), with
    its CLI mode, code and tests. It is restored after Phase 3, on the snapshot model.
 4. **Upsert primary-key and validity memory. Decided 2026-12-12 (Jason): in scope, end of

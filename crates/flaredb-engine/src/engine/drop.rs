@@ -22,6 +22,8 @@ pub async fn drop_table_command(
     table_name: &str,
     state: &mut EngineState,
 ) -> Result<()> {
+    // A merge commits to the table and reads its folder.
+    let merges_blocked = state.indexer.block_merges(table_name).await;
     let written = state
         .active_ingestions
         .get(table_name)
@@ -94,7 +96,11 @@ pub async fn drop_table_command(
         .is_none()
     {
         state.stop_recovery_pending.remove(table_name);
+        state.indexer.merge_resolved(table_name);
     }
+    drop(merges_blocked);
+    // A refused DROP leaves a table that may have files to merge.
+    state.indexer.queue().request_merge(table_name);
     dropped
 }
 
@@ -117,7 +123,8 @@ struct RefusedDropRestore<'a> {
 /// Put back what [`drop_table_command`] stopped before a refused Iceberg drop.
 ///
 /// A writer was aborted, so memory may lag a seal that committed before the
-/// abort: rebuild the table from Iceberg first. A program's own writer stays
+/// abort, and a merge cancelled during its commit may have landed: either way
+/// the table is rebuilt from Iceberg first. A program's own writer stays
 /// closed, its unsaved rows discarded. A streaming table restarts
 /// through the normal start path and the DROP checks that all its partitions
 /// registered; a failed restart stops its new source, restores the captured
@@ -126,7 +133,9 @@ async fn restore_after_refused_drop(
     restore: RefusedDropRestore<'_>,
     state: &mut EngineState,
 ) -> Result<()> {
-    let Some(streaming) = restore.written else {
+    // A merge cancelled during its commit may have landed: only Iceberg tells.
+    let unresolved = state.indexer.merge_unresolved(restore.table_name);
+    if restore.written.is_none() && !unresolved {
         restore_captured_provider(
             restore.ctx,
             restore.table_name,
@@ -142,7 +151,8 @@ async fn restore_after_refused_drop(
             restore.data_dir,
             restore.table_name,
         );
-    };
+    }
+    let streaming = restore.written == Some(true);
     if let Err(error) =
         rebuild_table_from_iceberg(restore.catalog, restore.data_dir, state, restore.table_name)
             .await
@@ -161,6 +171,7 @@ async fn restore_after_refused_drop(
             )),
         };
     }
+    state.indexer.merge_resolved(restore.table_name);
     if let Err(error) = refresh_captured_provider(
         restore.provider_handle.as_ref(),
         restore.catalog,
@@ -472,4 +483,114 @@ pub(crate) fn cleanup_dropped_table(
         }
     }
     crate::health::remove(recovery, table_name)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::os::unix::fs::PermissionsExt;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    use crate::engine::{Engine, EngineOptions};
+    use crate::iceberg_sink::{RowGroupLimit, SegmentWriteConfig};
+    use crate::merge::MergeConfig;
+    use crate::table_settings::TableSettings;
+
+    /// A merge cancelled during its commit may have landed or not, and memory
+    /// holds the old files either way: a refused DROP reads the table from
+    /// Iceberg again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_drop_after_an_unresolved_merge_reads_the_table_from_iceberg() {
+        for landed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let data_dir = directory.path().join("data");
+            let mut engine = Engine::open(EngineOptions::new(&data_dir)).await.unwrap();
+            let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+            let settings = TableSettings {
+                // Every file is full, so nothing merges by itself.
+                merge: Some(MergeConfig {
+                    max_file_rows: NonZeroU64::new(1),
+                    max_file_bytes: None,
+                }),
+                ..TableSettings::default()
+            };
+            engine.create_table("t", &schema, settings).await.unwrap();
+            for id in 0..3 {
+                let csv = directory.path().join(format!("{id}.csv"));
+                std::fs::write(&csv, format!("id\n{id}\n")).unwrap();
+                engine
+                    .load(csv.to_str().unwrap(), "t", |_| {})
+                    .await
+                    .unwrap();
+            }
+            let replaced: Vec<String> = engine
+                .catalog()
+                .read()
+                .unwrap()
+                .get_table("t")
+                .unwrap()
+                .segments()
+                .iter()
+                .map(|segment| segment.parquet_location.clone())
+                .collect();
+            let sink = std::sync::Arc::clone(&engine.parts().3.iceberg_sink);
+            if landed {
+                let schema = sink.data_file_schema("t").await.unwrap();
+                let rows = datafusion::arrow::array::RecordBatch::try_new(
+                    schema,
+                    vec![std::sync::Arc::new(
+                        datafusion::arrow::array::Int64Array::from(vec![0, 1, 2]),
+                    )],
+                )
+                .unwrap();
+                let file = sink
+                    .write_data_file(
+                        "t",
+                        futures::stream::iter([Ok(rows)]),
+                        SegmentWriteConfig::default(),
+                        RowGroupLimit {
+                            rows: 10,
+                            bytes: 1 << 20,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                sink.commit_merge("t", &replaced, file, "t__merge__test", None)
+                    .await
+                    .unwrap();
+            }
+            engine
+                .parts()
+                .3
+                .indexer
+                .merge_control()
+                .begin("t")
+                .await
+                .unwrap()
+                .leave_unresolved();
+
+            // The catalog's pointer directory is read-only: the drop is refused.
+            let pointers = data_dir.join("iceberg_catalog/tables");
+            let mode = |mode| {
+                std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode(0o555);
+            let refused = engine.drop_table("t").await;
+            mode(0o755);
+
+            assert!(refused.is_err());
+            let segments = engine
+                .catalog()
+                .read()
+                .unwrap()
+                .get_table("t")
+                .unwrap()
+                .segments()
+                .len();
+            assert_eq!(segments, if landed { 1 } else { 3 }, "landed {landed}");
+            assert!(!engine.parts().3.indexer.merge_unresolved("t"));
+            engine.shutdown().await;
+        }
+    }
 }

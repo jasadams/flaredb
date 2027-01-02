@@ -295,10 +295,7 @@ impl TableCore {
         if let Ok(cat) = self.parts.catalog.read()
             && let Some(table) = cat.get_table(&self.parts.table_name)
         {
-            #[allow(clippy::cast_precision_loss)]
-            let segment_count = table.segments().len() as f64;
-            metrics::gauge!("flaredb_segments_total", "table" => self.parts.table_name.clone())
-                .set(segment_count);
+            super::record_segment_count(&self.parts.table_name, table.segments().len());
         }
     }
 

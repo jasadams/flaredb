@@ -427,6 +427,7 @@ mod tests {
     /// Helper: create a `SegmentMetadata` for testing.
     fn test_segment(id: &str) -> SegmentMetadata {
         SegmentMetadata {
+            sorted: None,
             id: id.to_owned(),
             row_count: 1000,
             size_bytes: 50_000,

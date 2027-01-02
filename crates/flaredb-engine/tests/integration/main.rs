@@ -46,6 +46,7 @@ mod inlist_null_e2e;
 mod join_cancel_e2e;
 mod load_file_e2e;
 mod managed_point_filter_pushdown;
+mod merge_e2e;
 mod minmax_dynamic_filter_e2e;
 mod mutable_provider_index_cache;
 mod mutable_provider_upsert_validity_fla127;
