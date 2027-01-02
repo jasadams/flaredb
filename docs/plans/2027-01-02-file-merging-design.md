@@ -1,6 +1,7 @@
 # Merging small files
 
-Status: proposed 2027-01-02, waiting for Jason's approval. Nothing here is built.
+Status: part 1 (indexes in bounded memory) approved by Jason 2027-01-02 (FLA-284). The rest is proposed and
+waiting for approval.
 Replaces open decision 2 of `2026-12-05-back-to-basics-design.md` once approved.
 
 ## Why
@@ -103,17 +104,28 @@ In a table whose tree hardly shrinks the rows this could be hundreds of MB. A no
 each already sorted, so this becomes a streamed merge as well. This is a change to the existing
 builder, and it makes ordinary saves lighter too. Not measured.
 
-**Rebuilding an index on a merged file.** An index is rebuilt from rows when its settings change
-or the local index files are lost. Today that loads the whole file, so merging would turn a small
-problem into the 2.4 GB one. The rebuild will read 100,000 rows at a time, build a small index for
-each part, and merge those with the code above. This must ship **before** any file is merged.
+**Rebuilding an index from rows.** Merging files never does this. It is needed when there is no
+usable index to merge: its settings changed, or the local index files are lost. Today it loads the
+whole file. Measured on the real server with Arcstream's production settings (`--memory-limit 896M`),
+rebuilding one star-tree:
 
-**Ordinary saves have the same waste.** Of the 2.4 GB, 1.74 GB is the rows themselves, unpacked:
-54 bytes a row on disk, 348 in memory, because every repeated string is written out in full. The
-build unpacks every column, although Arcstream's indexes use 10 of 19. A save does the same to
-its 500,000 rows, about 174 MB by the same figures, and none of those rows are counted against
-`--memory-limit`. So part 1 covers saves too: unpack only the columns the indexes use, a part at a
-time, and count them.
+| Rows in the file | Server idle | While rebuilding |
+|---|---|---|
+| 500,000 | 24 MB | 275 MB |
+| 2,000,000 | 14 MB | 978 MB, over the limit |
+
+The rebuild will read the rows **a part at a time, build an index for each part, and merge the
+parts** with the code above. A part is as large as one of the table's saves: its existing
+`maxRowsPerSegment` / `maxSegmentBytes` limits (500,000 rows or 128 MiB by default), whichever comes
+first. So there is no new setting, wide tables get fewer rows per part, and rebuilding a big file
+costs about as much as rebuilding a small one plus the merge, whatever its size. This must ship
+**before** any file is merged.
+
+**Saves have the same waste.** Of the 2.4 GB, 1.74 GB is the rows themselves, unpacked: 54 bytes a
+row on disk, 348 in memory, because every repeated string is written out in full. The build unpacks
+every column, although Arcstream's indexes use 10 of 19. A save does the same to its 500,000 rows,
+about 174 MB by the same figures (not measured in a save), and the rows are not counted against
+`--memory-limit`. So part 1 covers saves too: load only the columns the indexes use, and count them.
 
 ## Swapping the files
 
@@ -181,7 +193,7 @@ Pinot also has a separate task for this. Until then upsert tables are not merged
 
 | | Part | Done when |
 |---|---|---|
-| 1 | Build indexes in parts, by merging indexes: saves, loads and rebuilds | An index on a 5-million-row file builds within 20% of an 896 MB limit, and is identical to today's; a save unpacks only the indexed columns, in parts, and counts them |
+| 1 | Build indexes in parts, by merging indexes: saves, loads and rebuilds | The "done when" list of FLA-284 |
 | 2 | Vendored commit; startup understands merges and removed snapshots | A table with merged files and expired snapshots restarts with the same rows and Kafka positions |
 | 3 | The merging itself, with `mergeConfig` | The 247-file test table merges by itself while loading and under queries; results never change; queries still use the indexes; speed matches the table at the top |
 | 4 | Removing old snapshots and files | Disk returns to one copy after a day; a quiet partition keeps its place |
