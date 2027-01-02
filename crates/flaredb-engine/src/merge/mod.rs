@@ -13,4 +13,4 @@ mod tests;
 
 pub use config::{DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILE_ROWS, MergeConfig};
 pub(crate) use control::{Blocked, MergeControl};
-pub(crate) use run::Merger;
+pub(crate) use run::{MergeOutcome, Merger};

@@ -25,7 +25,7 @@ use crate::index_memory::{BuildMemory, Held};
 pub const DOCS_PER_CHUNK: usize = 1000;
 
 /// Maximum bytes for the per-index chunk cache (1 MB).
-const CHUNK_CACHE_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const CHUNK_CACHE_BYTES: usize = 1024 * 1024;
 
 /// Rows handed to the accumulators at a time, and groups they hold before
 /// their states are written.
@@ -127,7 +127,7 @@ impl FileMetricReader {
         Self {
             file,
             columns,
-            chunk_cache: Mutex::new(ChunkCache::new(CHUNK_CACHE_MAX_BYTES)),
+            chunk_cache: Mutex::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
         }
     }
 
@@ -186,7 +186,7 @@ impl FileMetricReader {
             .iter()
             .map(|c| c.chunks.len() * std::mem::size_of::<ChunkEntry>())
             .sum();
-        dir_bytes + CHUNK_CACHE_MAX_BYTES
+        dir_bytes + CHUNK_CACHE_BYTES
     }
 }
 

@@ -1437,18 +1437,6 @@ impl IcebergSink {
         Ok(file)
     }
 
-    /// Whether the data file at `url` is live in `table`.
-    ///
-    /// # Errors
-    /// The table or its manifests cannot be read.
-    pub async fn is_live_data_file(&self, table: &str, url: &str) -> Result<bool> {
-        let tbl = self.load_required_table(table).await?;
-        Ok(live_data_entries(&tbl)
-            .await?
-            .iter()
-            .any(|(entry, _)| entry.file_path() == url))
-    }
-
     /// Remove the snapshots `snapshot_ids` from `table`'s metadata, never the
     /// current one, writing every stream position the table holds to its
     /// `flaredb.kafka.offsets` property in the same commit, also when there is
@@ -1982,7 +1970,6 @@ pub(crate) async fn stream_pk_columns_bounded(
     Ok(())
 }
 
-/// A data file just written or added, as the catalog names it.
 /// `column` and its field id in `table`, when it is a column of the table:
 /// the order a file of it records when written for a sorted column.
 fn sort_field<'a>(table: &Table, column: Option<&'a str>) -> Option<(&'a str, i32)> {
@@ -1991,8 +1978,8 @@ fn sort_field<'a>(table: &Table, column: Option<&'a str>) -> Option<(&'a str, i3
     Some((column, field.id))
 }
 
-/// A file as a segment records it; `order` is the column its rows are in the
-/// order of ([`sort_field`]).
+/// A data file just written or added, as a segment records it; `order` is the
+/// column its rows are in the order of ([`sort_field`]).
 fn committed_file(
     data_file: &iceberg::spec::DataFile,
     order: Option<(&str, i32)>,

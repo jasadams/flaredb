@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Default)]
 pub struct MergeControl {
     /// Held by the merge that is running.
-    running: tokio::sync::Mutex<()>,
+    running: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<State>,
 }
 
@@ -27,22 +27,22 @@ struct State {
 
 /// The right to run a merge.
 #[derive(Debug)]
-pub struct Running<'a> {
-    control: &'a MergeControl,
+pub struct Running {
+    control: Arc<MergeControl>,
     table: String,
     /// Cancelled when the merge has to end.
     pub cancel: CancellationToken,
-    _slot: tokio::sync::MutexGuard<'a, ()>,
+    _slot: tokio::sync::OwnedMutexGuard<()>,
 }
 
-impl Running<'_> {
+impl Running {
     /// The merge ends without knowing whether its commit landed.
     pub(crate) fn leave_unresolved(&self) {
         self.control.state().unresolved.insert(self.table.clone());
     }
 }
 
-impl Drop for Running<'_> {
+impl Drop for Running {
     fn drop(&mut self) {
         self.control.state().current = None;
     }
@@ -75,8 +75,8 @@ impl MergeControl {
     }
 
     /// Start a merge of `table`, unless none may run on it.
-    pub(crate) async fn begin(&self, table: &str) -> Option<Running<'_>> {
-        let running = self.running.lock().await;
+    pub(crate) async fn begin(self: &Arc<Self>, table: &str) -> Option<Running> {
+        let running = Arc::clone(&self.running).lock_owned().await;
         let cancel = CancellationToken::new();
         {
             let mut state = self.state();
@@ -89,11 +89,16 @@ impl MergeControl {
             state.current = Some((table.to_owned(), cancel.clone()));
         }
         Some(Running {
-            control: self,
+            control: Arc::clone(self),
             table: table.to_owned(),
             cancel,
             _slot: running,
         })
+    }
+
+    /// Whether a merge is running.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.try_lock().is_err()
     }
 
     /// Cancel a merge of `table`, wait for it to end, and let none start while
@@ -180,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_merge_starts_while_unresolved_or_after_shutdown() {
-        let control = MergeControl::default();
+        let control = Arc::new(MergeControl::default());
         control.begin("a").await.unwrap().leave_unresolved();
         assert!(control.is_unresolved("a"));
         assert!(control.begin("a").await.is_none());

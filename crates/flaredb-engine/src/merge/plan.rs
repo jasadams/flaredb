@@ -6,6 +6,7 @@ use datafusion::parquet::file::metadata::ParquetMetaData;
 
 use super::rows::batch_rows;
 use crate::iceberg_sink::RowGroupLimit;
+use crate::star_tree::builder::CHUNK_CACHE_BYTES;
 
 /// Where a merged file ends a row group, when memory allows.
 const ROW_GROUP_ROWS: usize = 250_000;
@@ -135,7 +136,10 @@ pub(super) struct Plan {
     pub batch_rows: usize,
     /// What the row merge is charged for, the row maps included.
     pub rows_bytes: u64,
-    /// What is still held while the indexes are merged.
+    /// What the row maps hold, still charged while the indexes are merged.
+    pub map_bytes: u64,
+    /// The row maps and the star-trees being merged. The star-tree merge
+    /// charges the trees itself; they are here to choose the inputs.
     pub index_bytes: u64,
 }
 
@@ -178,7 +182,9 @@ pub(super) fn plan(
     let mut fit = 0;
     for input in inputs {
         rows_bytes += input.rows.reader;
-        index_bytes += input.star_tree;
+        if input.star_tree > 0 {
+            index_bytes += input.star_tree + CHUNK_CACHE_BYTES as u64;
+        }
         if share.is_none_or(|share| rows_bytes.max(index_bytes) <= share) {
             fit += 1;
         }
@@ -190,6 +196,7 @@ pub(super) fn plan(
         },
         batch_rows,
         rows_bytes,
+        map_bytes,
         index_bytes,
     };
     (plan, fit.max(2))
@@ -221,10 +228,10 @@ mod tests {
         assert_eq!(all.row_group.rows, ROW_GROUP_ROWS);
 
         // The row group ends at an eighth of the share and is charged three
-        // times over.
+        // times over: 30 MB here, as 250,000 rows of 40 bytes end it sooner.
         let (eighth, fit) = plan(&inputs, 1_000, Some(96 * MB), true);
         assert_eq!(eighth.row_group.bytes, 12 * 1024 * 1024);
-        assert_eq!(fit, 9);
+        assert_eq!(fit, 6);
         let (small, fit) = plan(&inputs, 1_000, Some(MB), true);
         assert_eq!(fit, 2);
         assert_eq!(small.row_group.bytes, 1024 * 1024);

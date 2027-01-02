@@ -18,6 +18,7 @@ use crate::index_parts::{PartLimits, SegmentRows};
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
 use crate::index_state::{IndexState, SidecarKind};
 use crate::ingestion::flush::IndexFailure;
+use crate::merge::MergeOutcome;
 use crate::merge::{Blocked, MergeControl, Merger};
 use crate::star_tree::StarTreeConfig;
 
@@ -109,19 +110,86 @@ pub(crate) fn needs_build(
     state.is_none_or(|state| state.config_hash != config_hash || !state.files_exist(segment_dir))
 }
 
+/// The indexes a table asks of each file, with the hash of each configuration.
+#[derive(Debug, Clone)]
+pub(crate) struct Wanted {
+    pub star_tree: Option<(StarTreeConfig, String)>,
+    pub inverted: Option<(Vec<String>, String)>,
+    pub range: Option<(Vec<String>, String)>,
+}
+
+impl Wanted {
+    pub(crate) fn of(name: &str, table: &crate::catalog::TableMetadata) -> Self {
+        Self {
+            star_tree: wanted_star_tree(name, table.star_tree_config(), table.schema()),
+            inverted: wanted_columns(
+                table.inverted_index_columns(),
+                crate::catalog::compute_inverted_index_hash,
+            ),
+            range: wanted_columns(
+                table.range_index_columns(),
+                crate::catalog::compute_range_index_hash,
+            ),
+        }
+    }
+
+    /// Whether every index is built for `segment` and matches the settings.
+    pub(crate) fn built(
+        &self,
+        segment: &crate::catalog::SegmentMetadata,
+        table_dir: &Path,
+    ) -> bool {
+        let directory = table_dir.join(&segment.id);
+        let indexes = &segment.indexes;
+        [
+            (
+                self.star_tree.as_ref().map(|(_, hash)| hash),
+                &indexes.star_tree,
+            ),
+            (
+                self.inverted.as_ref().map(|(_, hash)| hash),
+                &indexes.inverted,
+            ),
+            (self.range.as_ref().map(|(_, hash)| hash), &indexes.range),
+        ]
+        .into_iter()
+        .all(|(hash, state)| hash.is_none_or(|hash| !needs_build(state.as_ref(), hash, &directory)))
+    }
+}
+
+fn wanted_star_tree(
+    table: &str,
+    config: Option<&StarTreeConfig>,
+    schema: &SchemaRef,
+) -> Option<(StarTreeConfig, String)> {
+    let config = config?;
+    // A config naming a column the table lacks cannot be built.
+    match config.config_hash(schema) {
+        Ok(hash) => Some((config.clone(), hash)),
+        Err(error) => {
+            tracing::warn!(table, "star-tree config not usable: {error:#}");
+            None
+        }
+    }
+}
+
+fn wanted_columns(
+    columns: Option<&[String]>,
+    hash: fn(&[String]) -> String,
+) -> Option<(Vec<String>, String)> {
+    // An empty column list asks for no index, as at seal.
+    columns
+        .filter(|columns| !columns.is_empty())
+        .map(|columns| (columns.to_vec(), hash(columns)))
+}
+
 /// The star-tree builds the table's segments are missing.
 #[must_use]
 pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref config) = table.star_tree_config else {
+    let Some((config, config_hash)) =
+        wanted_star_tree(&table.name, table.star_tree_config.as_ref(), &table.schema)
+    else {
         return Vec::new();
-    };
-    // A config naming a column the table lacks cannot be built.
-    let config_hash = match config.config_hash(&table.schema) {
-        Ok(hash) => hash,
-        Err(error) => {
-            tracing::warn!(table = %table.name, "star-tree config not usable: {error:#}");
-            return Vec::new();
-        }
     };
     table
         .segments
@@ -147,11 +215,12 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
 /// The inverted-index builds the table's segments are missing.
 #[must_use]
 pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    // An empty column list asks for no index, as at seal.
-    let Some(columns) = table.inverted_columns.as_ref().filter(|c| !c.is_empty()) else {
+    let Some((columns, config_hash)) = wanted_columns(
+        table.inverted_columns.as_deref(),
+        crate::catalog::compute_inverted_index_hash,
+    ) else {
         return Vec::new();
     };
-    let config_hash = crate::catalog::compute_inverted_index_hash(columns);
     table
         .segments
         .iter()
@@ -176,11 +245,12 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
 /// The range-index builds the table's segments are missing.
 #[must_use]
 pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    // An empty column list asks for no index, as at seal.
-    let Some(columns) = table.range_columns.as_ref().filter(|c| !c.is_empty()) else {
+    let Some((columns, config_hash)) = wanted_columns(
+        table.range_columns.as_deref(),
+        crate::catalog::compute_range_index_hash,
+    ) else {
         return Vec::new();
     };
-    let config_hash = crate::catalog::compute_range_index_hash(columns);
     table
         .segments
         .iter()
@@ -242,7 +312,7 @@ const MAX_RETRY_DELAY: Duration = Duration::from_mins(5);
 /// How long a job waits after its `failures`th failure: one second, doubling up
 /// to five minutes (`ClickHouse`'s policy for failed mutations,
 /// `PartMutationBackoffPolicy`, with a base of one second).
-fn retry_delay(failures: u32) -> Duration {
+pub(crate) fn retry_delay(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(31);
     Duration::from_secs(1_u64 << doublings).min(MAX_RETRY_DELAY)
 }
@@ -681,7 +751,6 @@ impl BackgroundIndexer {
             object_store_config: object_store_config.clone(),
             memory_pool: Arc::clone(&memory_pool),
             control: Arc::clone(&self.merging),
-            input_limits: Arc::default(),
         });
 
         let handle = tokio::spawn(async move {
@@ -691,7 +760,10 @@ impl BackgroundIndexer {
                     if shutdown.load(Ordering::SeqCst) {
                         break;
                     }
+                    // A merge whose commit is being repeated keeps the next
+                    // one waiting; index jobs go on.
                     if let Some(merger) = &merger
+                        && !merger.control.is_running()
                         && let Some((table, failures)) = queue.pop_due_merge()
                     {
                         run_merge(merger, &queue, &table, failures).await;
@@ -802,18 +874,51 @@ impl BackgroundIndexer {
 }
 
 /// Merge one run of `table`'s files. After one the table is looked at again;
-/// after a failure, later.
+/// after a failure, later. A commit whose outcome is unknown is repeated in a
+/// task of its own, so index jobs do not wait for it.
 pub(crate) async fn run_merge(merger: &Merger, queue: &IndexQueue, table: &str, failures: u32) {
     match merger.merge_table(table).await {
-        Ok(Some(segment)) => {
-            // The settings may have changed since the merge last read them.
-            let queued =
-                queue.submit_unbuilt(&merger.catalog, &merger.data_dir, table, &segment, &[]);
-            if let Err(error) = queued {
-                tracing::error!(table, "could not queue after a merge: {error:#}");
-            }
+        Ok(MergeOutcome::CommitUnknown(commit)) => {
+            let catalog = Arc::clone(&merger.catalog);
+            let data_dir = merger.data_dir.clone();
+            let queue = queue.clone();
+            let table = table.to_owned();
+            tokio::spawn(async move {
+                let outcome = commit.settle().await;
+                after_merge(&catalog, &data_dir, &queue, &table, failures, outcome);
+            });
         }
-        Ok(None) => {}
+        outcome => after_merge(
+            &merger.catalog,
+            &merger.data_dir,
+            queue,
+            table,
+            failures,
+            outcome,
+        ),
+    }
+}
+
+/// Queue what a merge of `table` leaves to do.
+fn after_merge(
+    catalog: &RwLock<Catalog>,
+    data_dir: &Path,
+    queue: &IndexQueue,
+    table: &str,
+    failures: u32,
+    outcome: anyhow::Result<MergeOutcome>,
+) {
+    let queued = match outcome {
+        // The settings may have changed since the merge last read them.
+        Ok(MergeOutcome::Merged(segment)) => {
+            queue.submit_unbuilt(catalog, data_dir, table, &segment, &[])
+        }
+        // What the changed settings ask for is built before the next merge.
+        Ok(MergeOutcome::Outdated) => {
+            queue.request_merge(table);
+            queue.submit_missing(catalog, data_dir, table)
+        }
+        Ok(MergeOutcome::Nothing | MergeOutcome::CommitUnknown(_)) => return,
         Err(error) => {
             if failures == 0 {
                 tracing::error!(
@@ -823,12 +928,13 @@ pub(crate) async fn run_merge(merger: &Merger, queue: &IndexQueue, table: &str, 
             } else {
                 tracing::debug!(table, failures, "a merge of files failed again: {error:#}");
             }
-            // It may have failed on a missing index file.
-            if let Err(error) = queue.submit_missing(&merger.catalog, &merger.data_dir, table) {
-                tracing::error!(table, "could not queue after a failed merge: {error:#}");
-            }
             queue.retry_merge(table, failures);
+            // It may have failed on a missing index file.
+            queue.submit_missing(catalog, data_dir, table)
         }
+    };
+    if let Err(error) = queued {
+        tracing::error!(table, "could not queue after a merge: {error:#}");
     }
 }
 

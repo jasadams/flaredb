@@ -12,7 +12,7 @@ use datafusion::execution::memory_pool::UnboundedMemoryPool;
 use iceberg::CatalogBuilder as _;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 
-use super::{MergeConfig, MergeControl, Merger};
+use super::{MergeConfig, MergeControl, MergeOutcome, Merger};
 use crate::catalog::{Catalog, SegmentMetadata};
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use crate::index_state::SegmentIndexes;
@@ -130,7 +130,6 @@ async fn setup() -> Setup {
         object_store_config: None,
         memory_pool: Arc::new(UnboundedMemoryPool::default()),
         control: Arc::new(MergeControl::default()),
-        input_limits: Arc::default(),
     };
     Setup {
         directory,
@@ -201,8 +200,20 @@ impl Setup {
     }
 
     async fn merge(&self) -> anyhow::Result<Option<String>> {
-        self.merger.merge_table(TABLE).await
+        merge(&self.merger).await
     }
+}
+
+/// One merge, followed to the end of its commit: the merged segment's id.
+async fn merge(merger: &Merger) -> anyhow::Result<Option<String>> {
+    let mut outcome = merger.merge_table(TABLE).await?;
+    if let MergeOutcome::CommitUnknown(commit) = outcome {
+        outcome = commit.settle().await?;
+    }
+    Ok(match outcome {
+        MergeOutcome::Merged(segment) => Some(segment),
+        _ => None,
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -251,7 +262,7 @@ async fn a_cancelled_commit_of_unknown_outcome_keeps_its_file_and_folder() {
             setup.fault.fail_next_update(iceberg::ErrorKind::Unexpected);
         }
         let merger = setup.merger.clone();
-        let merging = tokio::spawn(async move { merger.merge_table(TABLE).await });
+        let merging = tokio::spawn(async move { merge(&merger).await });
         // The first wait before the commit is repeated is a second.
         while setup.index_folders() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -333,4 +344,34 @@ async fn an_index_asked_for_during_the_commit_is_queued_for_the_merged_file() {
     run_merge(&setup.merger, &queue, TABLE, 0).await;
     setup.assert_merged().await;
     assert_eq!(queue.pending_for_table(TABLE), 1);
+}
+
+/// The worker is free while a commit of unknown outcome is repeated, and no
+/// other merge starts meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_is_repeated_without_holding_the_worker() {
+    let setup = setup().await;
+    setup.fault.fail_next_update(iceberg::ErrorKind::Unexpected);
+    let queue = IndexQueue::default();
+    run_merge(&setup.merger, &queue, TABLE, 0).await;
+    // The first wait before the commit is repeated is a second.
+    assert!(setup.merger.control.is_running());
+    assert_eq!(setup.segments().len(), 3);
+    while setup.merger.control.is_running() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    setup.assert_merged().await;
+}
+
+/// Shutdown ends a commit that is being repeated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_ends_a_commit_that_is_being_repeated() {
+    let setup = setup().await;
+    setup.fault.fail_next_update(iceberg::ErrorKind::Unexpected);
+    run_merge(&setup.merger, &IndexQueue::default(), TABLE, 0).await;
+    setup.merger.control.shut_down().await;
+    assert!(!setup.merger.control.is_running());
+    assert!(setup.merger.control.is_unresolved(TABLE));
+    assert_eq!(setup.segments().len(), 3);
+    assert_eq!(setup.data_files().len(), 4);
 }

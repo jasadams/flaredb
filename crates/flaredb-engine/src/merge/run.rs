@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -18,21 +18,21 @@ use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderO
 use tokio_util::sync::CancellationToken;
 
 use super::control::{MergeControl, Running};
-use super::indexes::{IndexMerge, Wanted};
+use super::indexes::IndexMerge;
 use super::plan::{Input, InputCost, Plan, plan};
 use super::rows::{RowMap, merge_rows};
 use super::select::{Candidate, Limits, Lowest, select};
 use crate::catalog::{Catalog, SegmentMetadata, TableMetadata};
+use crate::durable_file::sync_directory;
 use crate::iceberg_sink::{CommittedDataFile, IcebergSink, MergeRefused, SegmentWriteConfig};
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
 use crate::index_state::{INDEX_RECORD_VERSION, IndexRecord, SegmentIndexes};
-use crate::indexer::index_source_rows;
+use crate::indexer::{Wanted, index_source_rows, retry_delay};
 use crate::ingestion::live_table::{LiveTableRegistry, get_live_table};
 use crate::object_storage::ObjectStorageConfig;
+use crate::write::record_segment_count;
 
 /// The first and longest wait before a commit of unknown outcome is repeated.
-const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_MOST: Duration = Duration::from_secs(300);
 /// Bytes of an input in object storage copied at a time.
 const COPY_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -46,9 +46,6 @@ pub struct Merger {
     pub object_store_config: Option<Arc<ObjectStorageConfig>>,
     pub memory_pool: Arc<dyn MemoryPool>,
     pub control: Arc<MergeControl>,
-    /// The most inputs of each table that fitted the memory share, where that
-    /// limited a run.
-    pub input_limits: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 /// A table as a merge of it started.
@@ -84,25 +81,131 @@ struct Prepared {
     folder: PathBuf,
 }
 
+/// What a look at a table for files to merge did.
+pub(crate) enum MergeOutcome {
+    /// The segment that took the place of the files merged.
+    Merged(String),
+    /// There was nothing to merge, or the merge was called off.
+    Nothing,
+    /// The table's settings changed while the merge ran; it was thrown away.
+    Outdated,
+    /// The merge is prepared and the outcome of its commit is unknown. It still
+    /// holds the right to merge until [`UnsettledCommit::settle`] ends.
+    CommitUnknown(Box<UnsettledCommit>),
+}
+
+/// A merge on its way into the table.
+pub(crate) struct UnsettledCommit {
+    merger: Merger,
+    view: View,
+    /// The data files and segments the merged file replaces.
+    replaced: Vec<String>,
+    replaced_ids: Vec<String>,
+    prepared: Prepared,
+    segment_id: String,
+    running: Running,
+    started: Instant,
+    attempts: u32,
+}
+
+impl UnsettledCommit {
+    /// Repeat the commit, after a growing wait, until its outcome is known.
+    ///
+    /// When the merge is called off first, whether it landed is left for the
+    /// next read of the table from Iceberg, and its file and index folder stay.
+    ///
+    /// # Errors
+    /// The commit was refused. The table is as it was.
+    pub(crate) async fn settle(mut self: Box<Self>) -> Result<MergeOutcome> {
+        loop {
+            let wait = retry_delay(self.attempts);
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.running.cancel.cancelled() => break,
+            }
+            match self.attempt().await? {
+                Attempt::Committed => return self.finish(),
+                Attempt::CalledOff => break,
+                Attempt::Unknown => {}
+            }
+        }
+        self.running.leave_unresolved();
+        Ok(MergeOutcome::Nothing)
+    }
+
+    /// Send the commit once.
+    async fn attempt(&mut self) -> Result<Attempt> {
+        let name = &self.view.name;
+        let commit = self.merger.sink.commit_merge(
+            name,
+            &self.replaced,
+            self.prepared.file.clone(),
+            &self.segment_id,
+            Some(self.view.table.table_uuid()),
+        );
+        let outcome = tokio::select! {
+            outcome = commit => outcome,
+            () = self.running.cancel.cancelled() => return Ok(Attempt::CalledOff),
+        };
+        let Err(error) = outcome else {
+            return Ok(Attempt::Committed);
+        };
+        if error.is::<MergeRefused>() {
+            // The file is already removed.
+            std::fs::remove_dir_all(&self.prepared.folder)
+                .with_context(|| format!("remove {}", self.prepared.folder.display()))?;
+            return Err(error);
+        }
+        self.attempts += 1;
+        tracing::warn!(
+            table = name,
+            attempts = self.attempts,
+            "the outcome of a merge's commit is unknown and it will be tried again: {error:#}"
+        );
+        Ok(Attempt::Unknown)
+    }
+
+    /// Put the committed merge in the place of its inputs.
+    fn finish(self) -> Result<MergeOutcome> {
+        let name = &self.view.name;
+        let id = self.prepared.segment.id.clone();
+        self.merger
+            .swap(name, &self.replaced_ids, self.prepared.segment)?;
+        tracing::info!(
+            table = name,
+            segment = id,
+            files = self.replaced_ids.len(),
+            seconds = self.started.elapsed().as_secs_f64(),
+            "merged files",
+        );
+        Ok(MergeOutcome::Merged(id))
+    }
+}
+
+enum Attempt {
+    Committed,
+    Unknown,
+    CalledOff,
+}
+
 impl Merger {
-    /// Merge one run of `table`'s files. Returns the merged segment's id, or
-    /// `None` when there is nothing to merge or the merge was called off.
+    /// Merge one run of `table`'s files.
     ///
     /// # Errors
     /// The merge failed or was refused memory. The table is as it was.
-    pub(crate) async fn merge_table(&self, table: &str) -> Result<Option<String>> {
+    pub(crate) async fn merge_table(&self, table: &str) -> Result<MergeOutcome> {
         let Some(running) = self.control.begin(table).await else {
-            return Ok(None);
+            return Ok(MergeOutcome::Nothing);
         };
-        let result = self.run(table, &running).await;
-        match result {
+        let cancel = running.cancel.clone();
+        match self.run(table, running).await {
             // Whatever failed once the merge was called off is of no account.
-            Err(_) if running.cancel.is_cancelled() => Ok(None),
+            Err(_) if cancel.is_cancelled() => Ok(MergeOutcome::Nothing),
             result => result,
         }
     }
 
-    async fn run(&self, name: &str, running: &Running<'_>) -> Result<Option<String>> {
+    async fn run(&self, name: &str, running: Running) -> Result<MergeOutcome> {
         let table = {
             let catalog = self
                 .catalog
@@ -111,17 +214,17 @@ impl Merger {
             match catalog.get_table(name) {
                 // Upsert tables are not merged.
                 Some(table) if table.upsert_config().is_none() => table.clone(),
-                _ => return Ok(None),
+                _ => return Ok(MergeOutcome::Nothing),
             }
         };
         let view = View {
             name: name.to_owned(),
-            wanted: Wanted::of(&table)?,
+            wanted: Wanted::of(name, &table),
             table_dir: self.data_dir.join("tables").join(name),
             table,
         };
-        let Some(chosen) = self.choose(name, &view).await? else {
-            return Ok(None);
+        let Some(chosen) = self.choose(name, &view, &running.cancel).await? else {
+            return Ok(MergeOutcome::Nothing);
         };
 
         let memory = MemoryConsumer::new("merge").register(&self.memory_pool);
@@ -133,7 +236,7 @@ impl Merger {
             planned_bytes = chosen.plan.rows_bytes.max(chosen.plan.index_bytes),
             "merging files",
         );
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let (file, maps) = self
             .write_rows(name, &view, &chosen, &running.cancel)
             .await?;
@@ -160,30 +263,42 @@ impl Merger {
         };
         drop(memory);
 
-        if running.cancel.is_cancelled() || !self.unchanged(name, &view.table)? {
+        if running.cancel.is_cancelled() {
             self.discard(name, &prepared).await?;
-            return Ok(None);
+            return Ok(MergeOutcome::Nothing);
         }
-        if !self
-            .commit(name, &view, &replaced, &prepared, running)
-            .await?
-        {
-            return Ok(None);
+        if !self.unchanged(name, &view.table)? {
+            self.discard(name, &prepared).await?;
+            return Ok(MergeOutcome::Outdated);
         }
-        let id = prepared.segment.id.clone();
-        self.swap(name, &replaced_ids, prepared.segment)?;
-        tracing::info!(
-            table = name,
-            segment = id,
-            files = replaced_ids.len(),
-            seconds = started.elapsed().as_secs_f64(),
-            "merged files",
-        );
-        Ok(Some(id))
+        let mut commit = Box::new(UnsettledCommit {
+            merger: self.clone(),
+            segment_id: format!("{name}__merge__{}", uuid::Uuid::now_v7()),
+            view,
+            replaced,
+            replaced_ids,
+            prepared,
+            running,
+            started,
+            attempts: 0,
+        });
+        match commit.attempt().await? {
+            Attempt::Committed => commit.finish(),
+            Attempt::Unknown => Ok(MergeOutcome::CommitUnknown(commit)),
+            Attempt::CalledOff => {
+                commit.running.leave_unresolved();
+                Ok(MergeOutcome::Nothing)
+            }
+        }
     }
 
     /// Choose the files to merge, as many as fit the memory share.
-    async fn choose(&self, name: &str, view: &View) -> Result<Option<Chosen>> {
+    async fn choose(
+        &self,
+        name: &str,
+        view: &View,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Chosen>> {
         let settings = view.table.settings();
         let limits = {
             let merge = settings.merge.unwrap_or_default();
@@ -212,26 +327,29 @@ impl Merger {
             MemoryLimit::Finite(limit) => Some(limit as u64 / 5),
             MemoryLimit::Infinite | MemoryLimit::Unknown => None,
         };
-        let limit_of = || {
-            self.input_limits
-                .lock()
-                .map_err(|error| anyhow::anyhow!("merge limits poisoned: {error}"))
-        };
-        let mut max_inputs = limit_of()?.get(name).copied().unwrap_or(usize::MAX);
+        let mut max_inputs = usize::MAX;
         let copies = IndexStaging::new_in(&self.data_dir.join(INDEX_BUILD_DIR))?;
         let mut opened: HashMap<String, (PathBuf, InputCost)> = HashMap::new();
-        loop {
+        'select: loop {
             let Some(run) = select(&candidates, limits, max_inputs) else {
                 return Ok(None);
             };
+            let sorted = candidates[run[0]].order.is_some();
             let mut inputs = Vec::with_capacity(run.len());
             let mut paths = Vec::with_capacity(run.len());
+            let mut total = 0;
+            let mut planned = None;
+            // Files are opened one at a time, so that none is opened past
+            // those that fit the memory share.
             for &position in &run {
                 let segment = &segments[position];
                 if !opened.contains_key(&segment.id) {
                     let path = match segment.local_parquet_path() {
                         Some(path) => path,
-                        None => self.copy_input(name, segment, copies.path()).await?,
+                        None => tokio::select! {
+                            path = self.copy_input(name, segment, copies.path()) => path?,
+                            () = cancel.cancelled() => return Ok(None),
+                        },
                     };
                     let file =
                         File::open(&path).with_context(|| format!("open {}", path.display()))?;
@@ -253,17 +371,13 @@ impl Merger {
                             .unwrap_or(0)
                     }),
                 });
-            }
-            let sorted = candidates[run[0]].order.is_some();
-            let total = run.iter().map(|&position| candidates[position].rows).sum();
-            let (plan, fit) = plan(&inputs, total, share, sorted);
-            if fit < run.len() {
-                max_inputs = fit;
-                limit_of()?.insert(name.to_owned(), fit);
-                continue;
-            }
-            if run.len() < max_inputs {
-                limit_of()?.remove(name);
+                total += candidates[position].rows;
+                let (plan, fit) = plan(&inputs, total, share, sorted);
+                if fit < inputs.len() {
+                    max_inputs = fit;
+                    continue 'select;
+                }
+                planned = Some(plan);
             }
             return Ok(Some(Chosen {
                 segments: run
@@ -272,7 +386,7 @@ impl Merger {
                     .collect(),
                 paths,
                 sorted_column: column.filter(|_| sorted).map(str::to_owned),
-                plan,
+                plan: planned.context("a merge of no files")?,
                 copies,
             }));
         }
@@ -390,7 +504,7 @@ impl Merger {
         } = chosen;
         drop(copies);
         memory.free();
-        reserve(memory, plan.index_bytes)?;
+        reserve(memory, plan.map_bytes)?;
 
         let CommittedDataFile {
             id,
@@ -443,7 +557,7 @@ impl Merger {
         std::fs::create_dir_all(&view.table_dir)?;
         std::fs::rename(staging.path(), &folder)
             .with_context(|| format!("put the index folder at {}", folder.display()))?;
-        File::open(&view.table_dir).and_then(|directory| directory.sync_all())?;
+        sync_directory(&view.table_dir)?;
         Ok(Prepared {
             file,
             segment,
@@ -481,55 +595,6 @@ impl Merger {
             .with_context(|| format!("remove {}", prepared.folder.display()))
     }
 
-    /// Commit the merge, repeating a commit whose outcome is unknown until it
-    /// is known. `false` when the merge was called off first: whether it landed
-    /// is then left for the next read of the table from Iceberg, and its file
-    /// and index folder stay.
-    async fn commit(
-        &self,
-        name: &str,
-        view: &View,
-        replaced: &[String],
-        prepared: &Prepared,
-        running: &Running<'_>,
-    ) -> Result<bool> {
-        let segment_id = format!("{name}__merge__{}", uuid::Uuid::now_v7());
-        let mut wait = RETRY_FIRST;
-        loop {
-            let commit = self.sink.commit_merge(
-                name,
-                replaced,
-                prepared.file.clone(),
-                &segment_id,
-                Some(view.table.table_uuid()),
-            );
-            let outcome = tokio::select! {
-                outcome = commit => outcome,
-                () = running.cancel.cancelled() => break,
-            };
-            let Err(error) = outcome else {
-                return Ok(true);
-            };
-            if error.is::<MergeRefused>() {
-                // The file is already removed.
-                std::fs::remove_dir_all(&prepared.folder)
-                    .with_context(|| format!("remove {}", prepared.folder.display()))?;
-                return Err(error);
-            }
-            tracing::warn!(
-                table = name,
-                "the outcome of a merge's commit is unknown; trying again in {wait:?}: {error:#}"
-            );
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = running.cancel.cancelled() => break,
-            }
-            wait = (wait * 2).min(RETRY_MOST);
-        }
-        running.leave_unresolved();
-        Ok(false)
-    }
-
     /// Put the merged segment in the place of its inputs, in one step for
     /// queries. Index folders of the inputs stay: a running query may read
     /// them.
@@ -547,7 +612,15 @@ impl Merger {
         match provider {
             Some(provider) => provider.with_publication(&self.catalog, name, change),
             None => change(),
+        }?;
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        if let Some(table) = catalog.get_table(name) {
+            record_segment_count(name, table.segments().len());
         }
+        Ok(())
     }
 }
 

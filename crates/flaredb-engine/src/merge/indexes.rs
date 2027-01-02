@@ -12,66 +12,15 @@ use roaring::RoaringBitmap;
 use tokio_util::sync::CancellationToken;
 
 use super::rows::RowMap;
-use crate::catalog::{
-    SegmentMetadata, TableMetadata, compute_inverted_index_hash, compute_range_index_hash,
-};
+use crate::catalog::{SegmentMetadata, TableMetadata};
 use crate::index_build::IndexBuild;
 use crate::index_memory::BuildMemory;
 use crate::index_parts::{PartLimits, SegmentRows};
 use crate::index_state::{IndexState, SegmentIndexes, SidecarKind};
-use crate::indexer::needs_build;
+use crate::indexer::Wanted;
 use crate::inverted_index::{InvertedInput, merge_inverted_indexes};
-use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::merge::merge_star_trees;
-
-/// The indexes a table asks of each file, with the hash of each configuration.
-#[derive(Debug, Clone)]
-pub(super) struct Wanted {
-    pub star_tree: Option<(StarTreeConfig, String)>,
-    pub inverted: Option<(Vec<String>, String)>,
-    pub range: Option<(Vec<String>, String)>,
-}
-
-impl Wanted {
-    pub(super) fn of(table: &TableMetadata) -> Result<Self> {
-        let columns = |names: Option<&[String]>, hash: fn(&[String]) -> String| {
-            names
-                .filter(|names| !names.is_empty())
-                .map(|names| (names.to_vec(), hash(names)))
-        };
-        Ok(Self {
-            star_tree: table
-                .star_tree_config()
-                .map(|config| {
-                    let hash = config.config_hash(table.schema())?;
-                    anyhow::Ok((config.clone(), hash))
-                })
-                .transpose()?,
-            inverted: columns(table.inverted_index_columns(), compute_inverted_index_hash),
-            range: columns(table.range_index_columns(), compute_range_index_hash),
-        })
-    }
-
-    /// Whether every index is built for `segment` and matches the settings.
-    pub(super) fn built(&self, segment: &SegmentMetadata, table_dir: &Path) -> bool {
-        let directory = table_dir.join(&segment.id);
-        let indexes = &segment.indexes;
-        [
-            (
-                self.star_tree.as_ref().map(|(_, hash)| hash),
-                &indexes.star_tree,
-            ),
-            (
-                self.inverted.as_ref().map(|(_, hash)| hash),
-                &indexes.inverted,
-            ),
-            (self.range.as_ref().map(|(_, hash)| hash), &indexes.range),
-        ]
-        .into_iter()
-        .all(|(hash, state)| hash.is_none_or(|hash| !needs_build(state.as_ref(), hash, &directory)))
-    }
-}
 
 /// The generation of a merged file's index files: it has had no others.
 const GENERATION: u64 = 1;

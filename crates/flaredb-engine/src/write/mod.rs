@@ -847,3 +847,10 @@ fn input_schema(schema: &SchemaRef, transforms: Option<&[TransformConfig]>) -> S
         },
     )
 }
+
+/// Report how many segments `table` has.
+pub(crate) fn record_segment_count(table: &str, segments: usize) {
+    // A gauge is a float; no table has more segments than one holds exactly.
+    let segments = f64::from(u32::try_from(segments).unwrap_or(u32::MAX));
+    metrics::gauge!("flaredb_segments_total", "table" => table.to_owned()).set(segments);
+}
