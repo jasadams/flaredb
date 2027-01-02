@@ -621,15 +621,21 @@ to later merges. There is no node-wide setting and no switch.
   full file or their total is at least five times the largest (ClickHouse's rule). Where the
   number of inputs is what ends a run, the factor is half of one more than that number.
 - **Running** (`run.rs`): one merge at a time, on the background indexer's worker, when no index
-  build is due. Inputs are read side by side in batches of 1,024 rows (`rows.rs`) and written as
-  one file with row groups of at most 250,000 rows or 64 MiB. Star-tree and inverted indexes are
+  build is due. Inputs are read side by side in batches of at most 1,024 rows
+  or 1 MiB (`rows.rs`) and written as one file with row groups of at most 250,000 rows or
+  64 MiB, less under a small memory limit (below). Star-tree and inverted indexes are
   merged from the inputs' (`indexes.rs`); range indexes are built from the merged file.
 - **Swap**: the index folder is put in place, then one Iceberg `replace` commit, then one
   catalog change, so a query sees the old files or the new one. A commit whose outcome is unknown
-  is repeated; a merge that fails is tried again after a growing wait.
-- **Memory**: a merge plans from the inputs' footers to use at most a fifth of `--memory-limit`,
-  taking fewer inputs for wide tables (never fewer than two), and counts it in the shared pool.
-- **Stopping** (`control.rs`): a DROP and a shutdown cancel the merge and wait for it. A DROP
+  is repeated in a task of its own, which keeps the one-merge slot while index builds go on; a
+  merge that fails is tried again after a growing wait.
+- **Memory** (`plan.rs`): a merge plans from the inputs' footers to use at most a fifth of
+  `--memory-limit`, and counts it in the shared pool. Footers are read one input at a time, and
+  fewer inputs are taken when the next would not fit, never fewer than two. The Parquet writer
+  holds about three times the row group it is writing, so a row group ends at an eighth of the
+  share when that is under 64 MiB. Two inputs of very wide rows (hundreds of long strings) need
+  more than a fifth of a small limit: they are charged what they need, and the pool decides.
+- **Stopping** (`control.rs`): DROP and a shutdown cancel the merge, a repeated commit included, and wait for it. A DROP
   that Iceberg then refuses reads the table from Iceberg again if the merge was cancelled
   during its commit.
 
