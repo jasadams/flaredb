@@ -75,6 +75,13 @@ revision does not have and whose `Transaction::commit` never calls `cleanup`. So
 commit that is retried or refused leaves metadata files behind, as an append does.
 Drop this when the pinned revision includes a release that has `RewriteFilesAction`.
 
+## 7. Snapshot properties on a rewrite (ours)
+
+`transaction/rewrite.rs`, `public-api.txt`: `RewriteFilesAction::set_snapshot_properties`,
+as on fast append and row delta. This is our addition, not part of #3585: a merge
+carries its segment id in the snapshot summary. Drop it only when a release's rewrite
+action can set snapshot properties; a release that has #3585 alone is not enough.
+
 ## Size
 
 Added production lines (test modules excluded):
@@ -89,7 +96,8 @@ Added production lines (test modules excluded):
 | #4041 | 0 | 9 |
 | Unused-code warning | 1 | 1 |
 | Rewrite files | 0 | 218 |
-| **Total** | **730** | **723** |
+| Rewrite snapshot properties | 0 | 12 |
+| **Total** | **730** | **735** |
 
 ## Integration and verification
 

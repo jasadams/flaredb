@@ -24,6 +24,8 @@
 //! The resulting snapshot uses [`Operation::Replace`] to indicate that files
 //! were reorganised without changing the data.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 
 use crate::error::{Result, invalid_data};
@@ -74,6 +76,7 @@ pub struct RewriteFilesAction {
     added_data_files: Vec<DataFile>,
     deleted_data_files: Vec<DataFile>,
     starting_snapshot_id: Option<i64>,
+    snapshot_properties: HashMap<String, String>,
 }
 
 impl RewriteFilesAction {
@@ -82,6 +85,7 @@ impl RewriteFilesAction {
             added_data_files: Vec::new(),
             deleted_data_files: Vec::new(),
             starting_snapshot_id: None,
+            snapshot_properties: HashMap::new(),
         }
     }
 
@@ -106,6 +110,12 @@ impl RewriteFilesAction {
     /// Typically this is the merged output of the files being deleted.
     pub fn add_file(mut self, file: DataFile) -> Self {
         self.added_data_files.push(file);
+        self
+    }
+
+    /// Set snapshot summary properties.
+    pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
+        self.snapshot_properties = snapshot_properties;
         self
     }
 
@@ -179,6 +189,7 @@ impl TransactionAction for RewriteFilesAction {
         MergingSnapshotProducer::new(
             MergingIntent::builder()
                 .operation(Operation::Replace)
+                .snapshot_properties(self.snapshot_properties.clone())
                 .added_data_files(self.added_data_files.clone())
                 .removed_data_files(self.deleted_data_files.clone())
                 .fail_missing_delete_paths(true)
