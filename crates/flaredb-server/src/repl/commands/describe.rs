@@ -942,7 +942,8 @@ mod tests {
         .await
         .context("the records were not consumed")??;
 
-        let running = server.describe("profiles").await?;
+        // The rows can all be in one partition before the other has connected.
+        let running = described(&server, "profiles", "State:       running (2 partitions)").await?;
         for expected in [
             "Saved data files:  0 B",
             "Rows a query sees:           2",
