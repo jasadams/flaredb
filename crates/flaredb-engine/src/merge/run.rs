@@ -82,7 +82,7 @@ struct Prepared {
 }
 
 /// What a look at a table for files to merge did.
-pub(crate) enum MergeOutcome {
+pub enum MergeOutcome {
     /// The segment that took the place of the files merged.
     Merged(String),
     /// There was nothing to merge, or the merge was called off.
@@ -95,7 +95,7 @@ pub(crate) enum MergeOutcome {
 }
 
 /// A merge on its way into the table.
-pub(crate) struct UnsettledCommit {
+pub struct UnsettledCommit {
     merger: Merger,
     view: View,
     /// The data files and segments the merged file replaces.
@@ -123,7 +123,8 @@ impl UnsettledCommit {
                 () = tokio::time::sleep(wait) => {}
                 () = self.running.cancel.cancelled() => break,
             }
-            match self.attempt().await? {
+            let attempt = self.attempt().await?;
+            match attempt {
                 Attempt::Committed => return self.finish(),
                 Attempt::CalledOff => break,
                 Attempt::Unknown => {}
@@ -282,7 +283,8 @@ impl Merger {
             started,
             attempts: 0,
         });
-        match commit.attempt().await? {
+        let attempt = commit.attempt().await?;
+        match attempt {
             Attempt::Committed => commit.finish(),
             Attempt::Unknown => Ok(MergeOutcome::CommitUnknown(commit)),
             Attempt::CalledOff => {
@@ -344,12 +346,13 @@ impl Merger {
             for &position in &run {
                 let segment = &segments[position];
                 if !opened.contains_key(&segment.id) {
-                    let path = match segment.local_parquet_path() {
-                        Some(path) => path,
-                        None => tokio::select! {
+                    let path = if let Some(path) = segment.local_parquet_path() {
+                        path
+                    } else {
+                        tokio::select! {
                             path = self.copy_input(name, segment, copies.path()) => path?,
                             () = cancel.cancelled() => return Ok(None),
-                        },
+                        }
                     };
                     let file =
                         File::open(&path).with_context(|| format!("open {}", path.display()))?;
@@ -613,12 +616,14 @@ impl Merger {
             Some(provider) => provider.with_publication(&self.catalog, name, change),
             None => change(),
         }?;
-        let catalog = self
+        let segments = self
             .catalog
             .read()
-            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-        if let Some(table) = catalog.get_table(name) {
-            record_segment_count(name, table.segments().len());
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?
+            .get_table(name)
+            .map(|table| table.segments().len());
+        if let Some(segments) = segments {
+            record_segment_count(name, segments);
         }
         Ok(())
     }

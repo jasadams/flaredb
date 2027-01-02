@@ -7,11 +7,12 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use flaredb_engine::catalog::{BloomFilterColumnConfig, SegmentMetadata};
 use flaredb_engine::engine::{Engine, EngineOptions, MemoryBudget};
+use flaredb_engine::ingestion::transform::{TransformConfig, TransformExpression};
 use flaredb_engine::merge::MergeConfig;
 use flaredb_engine::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use flaredb_engine::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -362,4 +363,125 @@ fn index_folders(data: &Path, table: &str) -> usize {
     std::fs::read_dir(data.join("tables").join(table))
         .unwrap()
         .count()
+}
+
+/// New limits apply to the next merge, on a table that nothing else touches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_limits_apply_to_the_next_merge() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = open(directory.path(), None).await;
+    engine
+        .create_table("events", &schema(), settings(true, true, 1))
+        .await
+        .unwrap();
+    for number in 0..4 {
+        load(&mut engine, directory.path(), "events", number).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(segments(&engine, "events").len(), 4, "every file is full");
+
+    engine
+        .set_merge_config("events", Some(limit(800)))
+        .await
+        .unwrap();
+    let merged = wait_for_merges(&engine, "events", 1).await;
+    assert_eq!(merged[0].row_count, 800);
+    engine.shutdown().await;
+}
+
+/// A merged file's columns are written as an ordinary save writes them: its
+/// declared types, its derived column and its column without a dictionary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_file_is_written_as_a_save_writes_it() {
+    let schema = Schema::new(vec![
+        Field::new(
+            "at",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        ),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("small", DataType::UInt16, false),
+        Field::new("narrow", DataType::Int32, true),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = open(directory.path(), None).await;
+    for (table, rows) in [("merged", 120), ("plain", 1)] {
+        let settings = TableSettings {
+            sorted_column: Some("at".to_owned()),
+            no_dictionary_columns: Some(vec!["name".to_owned()]),
+            transforms: Some(vec![TransformConfig {
+                derived_column: "prefix".to_owned(),
+                expression: TransformExpression::Substr {
+                    column: "name".to_owned(),
+                    start: 0,
+                    length: 2,
+                },
+            }]),
+            merge: Some(limit(rows)),
+            ..TableSettings::default()
+        };
+        engine.create_table(table, &schema, settings).await.unwrap();
+    }
+    for number in 0..3 {
+        let mut csv = "at,name,small,narrow\n".to_owned();
+        for row in 0..40 {
+            writeln!(
+                csv,
+                "2026-03-01T00:00:{:02}.{number:03},n{}-{row},{},{}",
+                (row * 7) % 40,
+                row % 5,
+                row + number,
+                if row % 9 == 0 {
+                    String::new()
+                } else {
+                    format!("-{row}")
+                }
+            )
+            .unwrap();
+        }
+        let path = directory.path().join(format!("typed{number}.csv"));
+        std::fs::write(&path, csv).unwrap();
+        for table in ["merged", "plain"] {
+            engine
+                .load(path.to_str().unwrap(), table, |_| {})
+                .await
+                .unwrap();
+        }
+    }
+    let merged = wait_for_merges(&engine, "merged", 1).await;
+    let saved = segments(&engine, "plain");
+    assert_eq!(shape(&merged[0]), shape(&saved[0]));
+    for query in [
+        "SELECT * FROM {t} ORDER BY at, name",
+        "SELECT prefix, COUNT(*), SUM(small) AS s, SUM(narrow) AS n FROM {t} GROUP BY prefix ORDER BY prefix",
+    ] {
+        assert_eq!(
+            answer(&engine, &query.replace("{t}", "merged")).await,
+            answer(&engine, &query.replace("{t}", "plain")).await
+        );
+    }
+    engine.shutdown().await;
+}
+
+/// How a segment's data file holds each column: its stored and Arrow types,
+/// and whether it has a dictionary.
+fn shape(segment: &SegmentMetadata) -> Vec<String> {
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let file = std::fs::File::open(&segment.parquet_location).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let group = reader.metadata().row_group(0);
+    reader
+        .schema()
+        .fields()
+        .iter()
+        .zip(group.columns())
+        .map(|(field, column)| {
+            format!(
+                "{field:?} {:?} dictionary={}",
+                column.column_type(),
+                column.dictionary_page_offset().is_some()
+            )
+        })
+        .collect()
 }

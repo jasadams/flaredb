@@ -375,3 +375,41 @@ async fn shutdown_ends_a_commit_that_is_being_repeated() {
     assert_eq!(setup.segments().len(), 3);
     assert_eq!(setup.data_files().len(), 4);
 }
+
+/// A stop or a DROP while a merge is writing: it waits for the merge, which
+/// ends without a trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_or_drop_while_a_merge_writes_leaves_no_trace() {
+    for stop in [false, true] {
+        let setup = setup().await;
+        let (entered, writing) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        setup.fault.on_next_load(move || {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        let merger = setup.merger.clone();
+        let merging = tokio::spawn(async move { merge(&merger).await });
+        writing.await.unwrap();
+
+        let control = Arc::clone(&setup.merger.control);
+        let waiting = tokio::spawn(async move {
+            if stop {
+                control.shut_down().await;
+                None
+            } else {
+                Some(control.block(TABLE).await)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the merge is still writing");
+        release.send(()).unwrap();
+
+        assert_eq!(merging.await.unwrap().unwrap(), None);
+        let blocked = waiting.await.unwrap();
+        setup.assert_untouched().await;
+        drop(blocked);
+        // A dropped block lets the table merge again; a stop does not.
+        assert_eq!(setup.merge().await.unwrap().is_some(), !stop);
+    }
+}
