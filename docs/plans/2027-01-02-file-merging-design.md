@@ -102,6 +102,30 @@ Druid merges its indexes this way.
 shared pool. If the pool cannot give it, the merge stops, removes its file and tries again later.
 Queries and loading come first.
 
+**Wide tables and the share (open).** A merge always takes two inputs, and for wide rows two cost
+more than a fifth of a small limit. Whether such a table must stay within the share is not yet
+decided. Measured on the real server at `--memory-limit 1G` (share 205 MiB), as the rise of
+anonymous memory above idle during a merge of default saves. "Held" is with jemalloc returning
+freed pages at once, "resident" is with jemalloc as shipped:
+
+| Table | Charged | Held | Resident |
+|---|---|---|---|
+| Arcstream (19 columns) | 149 MiB | 91–98 MiB | 141–149 MiB |
+| 101 mixed columns, about 1 KB a row | 247 MiB | 209–211 MiB | 282 MiB |
+| 200 long strings, about 40 KB a row | 276 MiB | 243–258 MiB | 389–421 MiB |
+
+Each open input of the 1 KB table holds about 67 MiB of dictionary pages.
+
+Smaller row groups cost queries at a very small limit. On one merged file of about 510 MB of the
+1 KB table (median ms):
+
+| Query | 64 MB row groups | 1G limit (26 MB) | 256M limit (6 MB) |
+|---|---|---|---|
+| Filter on the sorted column | 4.4 | 4.6 | 5.3 |
+| Filter on a string column | 6.0 | 6.9 | 11.4 |
+| Group-by that no index answers | 13.4 | 14.8 | 18.7 |
+| Scan of 10 columns | 30.3 | 28.7 | 31.5 |
+
 **One remaining case.** Building a tree's star nodes reads a node's whole row range, 33 MB here.
 In a table whose tree hardly shrinks the rows this could be hundreds of MB. A node's children are
 each already sorted, so this becomes a streamed merge as well. This is a change to the existing
