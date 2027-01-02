@@ -371,21 +371,20 @@ pub async fn list_object_keys(
 
 // ─── Streaming reads (no local persistence) ─────────────────────────────────
 
-/// Stream an S3-backed segment's record batches into memory, optionally
-/// projecting to a subset of columns.
+/// Stream a Parquet file of object storage a batch at a time.
 ///
-/// Reads ranges from object storage via the async Parquet reader — no local
-/// file is ever written. Used by the background indexer (full read to rebuild an
-/// index) and startup PK-index recovery (PK-column projection). Returns the
-/// (possibly projected) Arrow schema alongside the batches.
-pub async fn read_record_batches(
+/// Only the columns `columns` names from the file's schema are read, with
+/// ranged reads. Nothing is copied to
+/// local disk; what is held is the current batch and the compressed column
+/// chunks of the row group it comes from.
+///
+/// # Errors
+/// The URL is malformed, a named column is not in the file, or a read fails.
+pub async fn record_batch_stream(
     config: &ObjectStorageConfig,
     parquet_location: &str,
-    projection: Option<&[String]>,
-) -> Result<(
-    datafusion::arrow::datatypes::SchemaRef,
-    Vec<datafusion::arrow::array::RecordBatch>,
-)> {
+    columns: impl FnOnce(&datafusion::arrow::datatypes::Schema) -> Vec<String>,
+) -> Result<futures::stream::BoxStream<'static, Result<datafusion::arrow::array::RecordBatch>>> {
     use crate::parquet_object_reader::ObjectStoreParquetReader;
     use futures::StreamExt as _;
     use parquet::arrow::ProjectionMask;
@@ -401,39 +400,27 @@ pub async fn read_record_batches(
         .with_context(|| format!("failed to stat S3 object for key '{key}'"))?;
     let reader = ObjectStoreParquetReader::new(store, obj_path).with_file_size(head.size);
 
-    let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
+    let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .with_context(|| format!("failed to open Parquet stream for {parquet_location}"))?;
-
-    if let Some(columns) = projection {
-        let arrow_schema = builder.schema();
-        let indices = columns
-            .iter()
-            .map(|c| {
-                arrow_schema
-                    .index_of(c)
-                    .with_context(|| format!("column '{c}' not in segment '{parquet_location}'"))
-            })
-            .collect::<Result<Vec<usize>>>()?;
-        let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
-        builder = builder.with_projection(mask);
-    }
-
-    let mut stream = builder
+    let schema = builder.schema();
+    let indices = columns(schema)
+        .iter()
+        .map(|column| {
+            schema
+                .index_of(column)
+                .with_context(|| format!("column '{column}' not in segment '{parquet_location}'"))
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+    let stream = builder
+        .with_projection(mask)
         .build()
         .with_context(|| format!("failed to build Parquet stream for {parquet_location}"))?;
-
-    let mut batches = Vec::new();
-    while let Some(batch) = stream.next().await {
-        batches
-            .push(batch.with_context(|| format!("failed to read batch from {parquet_location}"))?);
-    }
-
-    let schema = batches.first().map_or_else(
-        || stream.schema().clone(),
-        datafusion::arrow::array::RecordBatch::schema,
-    );
-    Ok((schema, batches))
+    let location = parquet_location.to_owned();
+    Ok(stream
+        .map(move |batch| batch.with_context(|| format!("failed to read batch from {location}")))
+        .boxed())
 }
 
 /// Extract the object store key from an S3 URL.

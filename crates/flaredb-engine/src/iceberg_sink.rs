@@ -1654,7 +1654,7 @@ fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
 /// Read a committed Iceberg data file's primary-key columns (in physical row
 /// order) via the table's `FileIO`. Backend-agnostic: works for the live S3
 /// object store AND a local-FS / in-memory test catalog (unlike the S3-only
-/// `read_record_batches`). Row positions are preserved through the projection, so
+/// `record_batch_stream`). Row positions are preserved through the projection, so
 /// the doc-ids derived from the rebuilt PK index align with the validity bitmap
 /// applied on the full scan.
 pub(crate) async fn read_pk_columns_via_file_io(

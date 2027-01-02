@@ -19,9 +19,6 @@ fn parquet_row_group_size() -> usize {
 
 use crate::catalog::BloomFilterColumnConfig;
 use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
-use crate::star_tree::StarTreeConfig;
-use crate::star_tree::builder::StarTreeBuilder;
-use crate::star_tree::memory::BuildMemory;
 
 /// Build `WriterProperties` with bloom filter settings for the given columns.
 ///
@@ -223,67 +220,6 @@ pub async fn read_source_batches(
     }
 }
 
-/// Build and persist a star-tree index from in-memory record batches.
-///
-/// Reads no file: the caller supplies the segment's rows, read from its
-/// committed data file (the background indexer streams S3-backed segments from
-/// object storage into memory rather than copying them to local disk).
-pub fn build_star_tree_from_batches(
-    segment_dir: &Path,
-    raw_batches: Vec<datafusion::arrow::array::RecordBatch>,
-    config: &StarTreeConfig,
-    transforms: Option<&[TransformConfig]>,
-    file_name: &str,
-    scratch: &Path,
-    memory: &BuildMemory,
-) -> Result<u64> {
-    if raw_batches.is_empty() {
-        // Empty segment — nothing to index.
-        return Ok(0);
-    }
-
-    // Apply transforms if provided, so that derived columns (e.g. event_date)
-    // are available as star-tree dimensions even when the Parquet file was
-    // written before transforms were configured.
-    //
-    // Skip transforms whose derived column already exists in the Parquet —
-    // segments flushed after transforms were configured already have those
-    // columns baked in. Re-deriving them would produce duplicate columns.
-    let batches = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
-        let existing_schema = raw_batches[0].schema();
-        let missing: Vec<TransformConfig> = transforms
-            .iter()
-            .filter(|tc| existing_schema.index_of(&tc.derived_column).is_err())
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            raw_batches
-        } else {
-            raw_batches
-                .iter()
-                .map(|b| apply_transforms(b, &missing))
-                .collect::<Result<Vec<_>>>()
-                .context("failed to apply transforms during star-tree build")?
-        }
-    } else {
-        raw_batches
-    };
-
-    StarTreeBuilder::build_file(
-        &batches,
-        config,
-        &segment_dir.join(file_name),
-        scratch,
-        memory,
-    )
-    .with_context(|| {
-        format!(
-            "failed to build star-tree index for segment: {}",
-            segment_dir.display()
-        )
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -291,23 +227,9 @@ pub fn build_star_tree_from_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::SegmentMetadata;
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::parquet::file::reader::FileReader;
     use tempfile::TempDir;
-
-    /// Read every batch of the sealed data file of `metadata`.
-    fn read_sealed_batches(metadata: &SegmentMetadata) -> Vec<RecordBatch> {
-        datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(crate::test_utils::sealed_data_file(metadata))
-                .expect("open the sealed data file"),
-        )
-        .expect("create reader builder")
-        .build()
-        .expect("build reader")
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .expect("read the sealed data file")
-    }
 
     #[tokio::test]
     async fn seal_segment_from_csv() {
@@ -373,146 +295,6 @@ mod tests {
             .expect("should read back Parquet file");
         let verify_count = verify_df.count().await.expect("should count rows");
         assert_eq!(verify_count, 15, "re-read Parquet should contain 15 rows");
-    }
-
-    #[tokio::test]
-    async fn build_star_tree_from_sealed_batches_creates_index() {
-        use crate::star_tree::config::{AggregationFunction, MetricAggregation};
-
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-        let csv_dir = tmp.path().join("csvs");
-        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
-
-        let csv_path = csv_dir.join("cities.csv");
-        std::fs::write(
-            &csv_path,
-            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
-        )
-        .expect("write CSV");
-
-        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
-            data_dir,
-            "cities",
-            &csv_path,
-            Default::default(),
-            Default::default(),
-        )
-        .await;
-
-        let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
-
-        // Before: no star-tree index.
-        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, 1);
-        assert!(
-            !segment_dir.join(&filename).exists(),
-            "no star-tree index should exist before build"
-        );
-
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
-            max_leaf_records: 10_000,
-        };
-
-        let index_size = build_star_tree_from_batches(
-            &segment_dir,
-            read_sealed_batches(&metadata),
-            &config,
-            None,
-            &filename,
-            &segment_dir,
-            &BuildMemory::unbounded(),
-        )
-        .expect("build_star_tree_from_batches should succeed");
-
-        // After: star-tree index exists and is non-empty.
-        let idx_path = segment_dir.join(&filename);
-        assert!(
-            idx_path.exists(),
-            "the recorded index should exist after build"
-        );
-        assert!(index_size > 0, "returned index size should be non-zero");
-        assert_eq!(
-            std::fs::metadata(&idx_path).unwrap().len(),
-            index_size,
-            "returned size should match actual file size on disk"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_star_tree_from_sealed_batches_atomic_write_no_tmp_file_remains() {
-        use crate::star_tree::config::{AggregationFunction, MetricAggregation};
-
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-        let csv_dir = tmp.path().join("csvs");
-        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
-
-        let csv_path = csv_dir.join("cities.csv");
-        std::fs::write(
-            &csv_path,
-            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
-        )
-        .expect("write CSV");
-
-        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
-            data_dir,
-            "cities",
-            &csv_path,
-            Default::default(),
-            Default::default(),
-        )
-        .await;
-
-        let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
-
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
-            max_leaf_records: 10_000,
-        };
-
-        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, 2);
-        let index_size = build_star_tree_from_batches(
-            &segment_dir,
-            read_sealed_batches(&metadata),
-            &config,
-            None,
-            &filename,
-            &segment_dir,
-            &BuildMemory::unbounded(),
-        )
-        .expect("build_star_tree_from_batches should succeed");
-
-        // The temporary file must not remain after a successful build.
-        let tmp_path = segment_dir.join(format!("{filename}.tmp"));
-        assert!(
-            !tmp_path.exists(),
-            "no temporary index file should remain after a successful build"
-        );
-
-        // The final index file must exist.
-        let idx_path = segment_dir.join(&filename);
-        assert!(idx_path.exists(), "the index should exist after build");
-
-        // The returned size must match the actual file size on disk.
-        let actual_size = std::fs::metadata(&idx_path)
-            .expect("should read index metadata")
-            .len();
-        assert_eq!(
-            index_size, actual_size,
-            "returned size ({index_size}) should match actual file size ({actual_size})"
-        );
-
-        // Sanity: size must be non-zero for a non-empty segment.
-        assert!(index_size > 0, "index size should be non-zero");
     }
 
     #[tokio::test]

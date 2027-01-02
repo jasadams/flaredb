@@ -8,10 +8,10 @@
 //! The build path is almost entirely reuse:
 //! 1. Resolve the snapshot's data files via the Iceberg table scan (which also
 //!    surfaces any delete files — the `MoR` gate).
-//! 2. Stream each data file into Arrow batches with the existing
-//!    [`crate::object_storage::read_record_batches`] ranged reader (no download
-//!    to local disk — compute/storage separation).
-//! 3. Build the index with the existing [`crate::star_tree::builder::StarTreeBuilder`].
+//! 2. Stream the columns the star-tree reads from each data file, with ranged
+//!    reads (no download to local disk — compute/storage separation).
+//! 3. Build the index a part at a time and merge the parts
+//!    ([`crate::star_tree::merge::StarTreeParts`]).
 //! 4. Serialize and write the artifact to `FlareDB`'s **separate** index store
 //!    via [`crate::object_storage::put_object_bytes`] — never the user's data
 //!    bucket.
@@ -32,13 +32,15 @@
 //! query-time).
 //! Append-only snapshots take the unchanged raw-streaming path.
 
+use crate::index_memory::BuildMemory;
+use crate::index_parts::{Batches, Columns, PartLimits, converted, for_each_part, open_object};
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
-use crate::star_tree::memory::BuildMemory;
 use datafusion::execution::memory_pool::MemoryPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::StreamExt as _;
 use iceberg::arrow::ArrowReaderOptions;
@@ -48,8 +50,8 @@ use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
 use crate::iceberg_startree::registry::{IcebergStarTreeRegistry, IndexStore};
 use crate::object_storage::ObjectStorageConfig;
-use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::config::StarTreeConfig;
+use crate::star_tree::merge::StarTreeParts;
 
 /// A foreign Iceberg table's current snapshot, resolved for star-tree building:
 /// its id, its live data-file URLs, and whether it is merge-on-read.
@@ -228,40 +230,48 @@ pub async fn resolve_supported_snapshot(
     })
 }
 
-/// Read a snapshot's POST-DELETE rows via iceberg-rust's delete-applying reader
-/// ([`iceberg::scan::TableScan::to_arrow`]). Used for merge-on-read snapshots,
-/// where reading the raw data files would include rows the snapshot's delete
-/// files remove. Streams from object storage through iceberg-rust's `FileIO` — no
-/// local copy, consistent with the split index/data model.
-async fn read_postdelete_batches(
+/// Stream a snapshot's POST-DELETE rows of `columns` via iceberg-rust's
+/// delete-applying reader ([`iceberg::scan::TableScan::to_arrow`]). Used for
+/// merge-on-read snapshots, where reading the raw data files would include rows
+/// the snapshot's delete files remove. Streams from object storage through
+/// iceberg-rust's `FileIO` — no local copy, consistent with the split
+/// index/data model.
+fn postdelete_batches<'a>(
     catalog: &Arc<dyn Catalog>,
     namespace: &str,
     table: &str,
     snapshot_id: i64,
-) -> Result<Vec<RecordBatch>> {
+    columns: &'a Columns,
+    names: &[String],
+    runtime: tokio::runtime::Handle,
+) -> Result<Batches<'a>> {
     let ident = TableIdent::new(NamespaceIdent::new(namespace.to_owned()), table.to_owned());
-    let loaded = catalog
-        .load_table(&ident)
-        .await
-        .with_context(|| format!("failed to load Iceberg table '{namespace}.{table}'"))?;
-    let scan = loaded
-        .scan()
-        .snapshot_id(snapshot_id)
-        .build()
-        .with_context(|| format!("failed to build post-delete scan for '{namespace}.{table}'"))?;
-    let mut stream = scan
-        .to_arrow(ArrowReaderOptions::default())
-        .await
-        .with_context(|| {
-            format!("failed to open post-delete Arrow stream for '{namespace}.{table}'")
-        })?;
-    let mut batches = Vec::new();
-    while let Some(batch) = stream.next().await {
-        batches.push(batch.with_context(|| {
-            format!("error reading post-delete batch for '{namespace}.{table}'")
-        })?);
-    }
-    Ok(batches)
+    let mut stream = runtime.block_on(async {
+        let loaded = catalog
+            .load_table(&ident)
+            .await
+            .with_context(|| format!("failed to load Iceberg table '{namespace}.{table}'"))?;
+        let scan = loaded
+            .scan()
+            .snapshot_id(snapshot_id)
+            .select(names.iter().map(String::as_str))
+            .build()
+            .with_context(|| {
+                format!("failed to build post-delete scan for '{namespace}.{table}'")
+            })?;
+        scan.to_arrow(ArrowReaderOptions::default())
+            .await
+            .with_context(|| {
+                format!("failed to open post-delete Arrow stream for '{namespace}.{table}'")
+            })
+    })?;
+    let shown = format!("{namespace}.{table}");
+    let batches = std::iter::from_fn(move || {
+        runtime.block_on(stream.next()).map(|batch| {
+            batch.with_context(|| format!("error reading post-delete batch for '{shown}'"))
+        })
+    });
+    Ok(converted(batches, columns))
 }
 
 /// Derive an [`ObjectStorageConfig`] for reading a specific `s3://bucket/key`
@@ -270,7 +280,7 @@ async fn read_postdelete_batches(
 ///
 /// Iceberg data files live in the user's warehouse bucket, which generally
 /// differs from `FlareDB`'s own segment bucket; the existing
-/// [`crate::object_storage::read_record_batches`] keys off `config.bucket`, so
+/// [`crate::object_storage::record_batch_stream`] keys off `config.bucket`, so
 /// we point a per-file config at the data file's bucket while keeping the single
 /// shared credential source (the auth bridge from Phase 0).
 fn read_config_for_url(base: &ObjectStorageConfig, url: &str) -> Result<ObjectStorageConfig> {
@@ -286,23 +296,21 @@ fn read_config_for_url(base: &ObjectStorageConfig, url: &str) -> Result<ObjectSt
     })
 }
 
-/// Stream every data file of `snapshot` into Arrow batches.
+/// Stream `columns` of every data file of a snapshot, one file after another.
 ///
-/// Reuses the owned indexer's ranged-read streaming verbatim — no data file is
-/// copied to local disk.
-async fn stream_snapshot_batches(
-    base_config: &ObjectStorageConfig,
-    data_files: &[String],
-) -> Result<Vec<RecordBatch>> {
-    let mut all = Vec::new();
-    for url in data_files {
-        let cfg = read_config_for_url(base_config, url)?;
-        let (_schema, batches) = crate::object_storage::read_record_batches(&cfg, url, None)
-            .await
-            .with_context(|| format!("failed to stream Iceberg data file '{url}' for star-tree"))?;
-        all.extend(batches);
-    }
-    Ok(all)
+/// No data file is copied to local disk.
+fn snapshot_batches<'a>(
+    base_config: &'a ObjectStorageConfig,
+    data_files: &'a [String],
+    columns: &'a Columns,
+    runtime: tokio::runtime::Handle,
+) -> Batches<'a> {
+    Box::new(data_files.iter().flat_map(move |url| {
+        read_config_for_url(base_config, url)
+            .and_then(|config| open_object(&config, url, columns, runtime.clone()))
+            .with_context(|| format!("failed to stream Iceberg data file '{url}' for star-tree"))
+            .unwrap_or_else(|error| Box::new(std::iter::once(Err(error))))
+    }))
 }
 
 /// The object-store key under which one build's artifact is written.
@@ -403,34 +411,10 @@ impl IcebergStarTreeBuildJob {
             );
         }
 
-        // 2. Read rows → batches (no local copy). Merge-on-read snapshots stream
-        //    POST-DELETE rows through iceberg-rust's delete-applying reader so a
-        //    deleted row never reaches the index; append-only snapshots take the
-        //    unchanged raw-streaming path.
-        let batches = if snapshot.is_merge_on_read {
-            read_postdelete_batches(&catalog, &self.namespace, &self.table, snapshot.snapshot_id)
-                .await?
-        } else {
-            stream_snapshot_batches(&object_store, &snapshot.data_files).await?
-        };
-        if batches.is_empty() {
-            bail!("Iceberg table '{qualified}' produced no rows to index");
-        }
-
-        // 3. Build the star-tree off the async runtime (CPU-heavy), into a
-        //    file under the data directory.
-        let schema = batches[0].schema();
-        let config = self.config.clone();
-        let staging = IndexStaging::new_in(&self.resources.data_dir.join(INDEX_BUILD_DIR))?;
-        let memory = BuildMemory::limited(&self.resources.memory_pool);
-        let (staging, artifact) = tokio::task::spawn_blocking(move || {
-            let artifact = staging.path().join("star-tree.idx");
-            StarTreeBuilder::build_to(&batches, &config, &artifact, staging.path(), &memory)?;
-            Ok::<_, anyhow::Error>((staging, artifact))
-        })
-        .await
-        .context("star-tree build task panicked")?
-        .with_context(|| format!("star-tree build failed for '{qualified}'"))?;
+        // 2 and 3. Read the columns the tree needs and build it.
+        let snapshot_id = snapshot.snapshot_id;
+        let (staging, artifact, schema) =
+            self.build_artifact(catalog, object_store, snapshot).await?;
 
         // 4. Upload to the SEPARATE index store.
         let config_hash = self.config.config_hash(&schema)?;
@@ -440,7 +424,7 @@ impl IcebergStarTreeBuildJob {
             &self.catalog_name,
             &self.namespace,
             &self.table,
-            snapshot.snapshot_id,
+            snapshot_id,
             &config_hash,
             &build_id,
         );
@@ -455,7 +439,7 @@ impl IcebergStarTreeBuildJob {
         let url = artifact_url(&store, &key);
         if !registry.mark_ready(
             &qualified,
-            snapshot.snapshot_id,
+            snapshot_id,
             &self.config,
             Arc::from(url.as_str()),
         ) {
@@ -466,13 +450,69 @@ impl IcebergStarTreeBuildJob {
                 })?;
             tracing::info!(
                 table = %qualified,
-                snapshot = snapshot.snapshot_id,
+                snapshot = snapshot_id,
                 build_id = %build_id,
                 "discarded star-tree build: its config was replaced while building"
             );
         }
 
-        Ok(snapshot.snapshot_id)
+        Ok(snapshot_id)
+    }
+
+    /// Read the columns the tree needs from `snapshot` and build it, a part at a
+    /// time, into a file under the data directory (off the async runtime:
+    /// CPU-heavy). Merge-on-read snapshots stream POST-DELETE rows through
+    /// iceberg-rust's delete-applying reader so a deleted row never reaches the
+    /// index; append-only snapshots read the data files. Returns the directory
+    /// that holds the file, the file and the schema of the rows.
+    async fn build_artifact(
+        &self,
+        catalog: Arc<dyn Catalog>,
+        object_store: Arc<ObjectStorageConfig>,
+        snapshot: SnapshotPlan,
+    ) -> Result<(IndexStaging, PathBuf, SchemaRef)> {
+        let qualified = self.qualified();
+        let config = self.config.clone();
+        let staging = IndexStaging::new_in(&self.resources.data_dir.join(INDEX_BUILD_DIR))?;
+        let memory = BuildMemory::limited(&self.resources.memory_pool);
+        let limits = PartLimits::node_default()?;
+        let namespace = self.namespace.clone();
+        let table = self.table.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let shown = qualified.clone();
+        tokio::task::spawn_blocking(move || {
+            let names: Vec<String> = Columns::star_tree_names(&config).collect();
+            let columns = Columns::new(names.clone(), None, None);
+            let batches = if snapshot.is_merge_on_read {
+                postdelete_batches(
+                    &catalog,
+                    &namespace,
+                    &table,
+                    snapshot.snapshot_id,
+                    &columns,
+                    &names,
+                    runtime,
+                )?
+            } else {
+                snapshot_batches(&object_store, &snapshot.data_files, &columns, runtime)
+            };
+            let artifact = staging.path().join("star-tree.idx");
+            let mut parts = StarTreeParts::new(&config, staging.path(), &memory)?;
+            let mut schema = None;
+            for_each_part(batches, limits, &memory, |part| {
+                if schema.is_none() {
+                    schema = part.first().map(RecordBatch::schema);
+                }
+                parts.add(part)
+            })?;
+            let schema = schema
+                .with_context(|| format!("Iceberg table '{shown}' produced no rows to index"))?;
+            parts.finish(&artifact)?;
+            Ok::<_, anyhow::Error>((staging, artifact, schema))
+        })
+        .await
+        .context("star-tree build task panicked")?
+        .with_context(|| format!("star-tree build failed for '{qualified}'"))
     }
 }
 

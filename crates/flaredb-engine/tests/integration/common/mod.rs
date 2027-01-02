@@ -344,6 +344,7 @@ impl OptimizationTestHarness {
             index_second_segment: true,
             inverted_index_columns: None,
             range_index_columns: None,
+            part_rows: None,
             bloom_columns: None,
             source_file: None,
             mutable_segment_csv: None,
@@ -543,6 +544,9 @@ pub struct HarnessBuilder {
     pub index_second_segment: bool,
     pub inverted_index_columns: Option<Vec<String>>,
     pub range_index_columns: Option<Vec<String>>,
+    /// The table's save limit in rows, which is also the size of the parts its
+    /// indexes are built in. `None` keeps the node's default.
+    pub part_rows: Option<usize>,
     /// Columns to write Parquet bloom filters for (and register in the catalog).
     pub bloom_columns: Option<Vec<String>>,
     /// A ready-made source file (for example Parquet with column types a CSV
@@ -625,6 +629,11 @@ impl HarnessBuilder {
         self
     }
 
+    pub const fn part_rows(mut self, rows: usize) -> Self {
+        self.part_rows = Some(rows);
+        self
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the builder wires the full production-mirroring session in one place; splitting would scatter the cache/registry wiring across functions"
@@ -671,6 +680,16 @@ impl HarnessBuilder {
                     bloom_columns: bloom_cfgs.clone(),
                     range_columns: self.range_index_columns.clone(),
                     transforms: self.transform_configs.clone(),
+                    ingestion: self.part_rows.map(|rows| {
+                        let mut config = flaredb_engine::ingestion::config::IngestionConfig::new(
+                            "unused:9092".to_owned(),
+                            "unused".to_owned(),
+                            self.table_name.clone(),
+                            "unused".to_owned(),
+                        );
+                        config.max_rows_per_segment = rows;
+                        config
+                    }),
                     ..Default::default()
                 },
             )
@@ -883,6 +902,8 @@ pub async fn seal_test_segment(
             memory_pool: unbounded_pool(),
             deletes: &[],
             key_columns: None,
+            part_limits: flaredb_engine::index_parts::PartLimits::node_default()
+                .expect("save limits"),
         },
     )
     .await
@@ -952,16 +973,27 @@ pub async fn build_star_tree_for_sealed_segment(
         .expect("catalog write")
         .advance_segment_index_generation(table, segment_id, SidecarKind::StarTree, generation)
         .expect("consume the generation");
-    let size = flaredb_engine::segment::build_star_tree_from_batches(
-        segment_dir,
-        batches,
-        config,
-        transforms,
-        &filename,
-        segment_dir,
-        &flaredb_engine::star_tree::memory::BuildMemory::unbounded(),
-    )
-    .expect("star-tree build should succeed");
+    let batches: Vec<_> = batches
+        .iter()
+        .map(|batch| {
+            let missing: Vec<_> = transforms
+                .unwrap_or_default()
+                .iter()
+                .filter(|transform| batch.schema().index_of(&transform.derived_column).is_err())
+                .cloned()
+                .collect();
+            flaredb_engine::ingestion::transform::apply_transforms(batch, &missing)
+                .expect("apply transforms")
+        })
+        .collect();
+    let memory = flaredb_engine::index_memory::BuildMemory::unbounded();
+    let mut parts =
+        flaredb_engine::star_tree::merge::StarTreeParts::new(config, segment_dir, &memory)
+            .expect("start the build");
+    parts.add(&batches).expect("index the rows");
+    let size = parts
+        .publish(&segment_dir.join(&filename))
+        .expect("star-tree build should succeed");
     let config_hash = table_config_hash(catalog, table, config);
     // Record the generation exactly as the background indexer does, so catalog
     // resolution finds this file.
@@ -1553,6 +1585,8 @@ pub async fn seal_with(
             deletes: &[],
             memory_pool: unbounded_pool(),
             key_columns: None,
+            part_limits: flaredb_engine::index_parts::PartLimits::node_default()
+                .expect("save limits"),
         },
     )
     .await

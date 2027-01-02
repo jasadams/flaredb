@@ -288,6 +288,8 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
             deletes: &[],
             memory_pool: crate::common::unbounded_pool(),
             key_columns: None,
+            part_limits: flaredb_engine::index_parts::PartLimits::node_default()
+                .expect("save limits"),
         },
     )
     .await

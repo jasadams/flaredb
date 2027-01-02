@@ -20,7 +20,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::row::{Row, RowConverter, SortField};
+use datafusion::arrow::row::{Row, RowConverter, Rows, SortField};
 
 /// Bytes buffered before they are written, and read at a time when streaming.
 pub(super) const BUFFER_BYTES: usize = 256 * 1024;
@@ -95,6 +95,13 @@ impl RecordLayout {
     /// The encoded state columns of a whole row.
     pub(super) fn state_bytes<'a>(&self, row: &'a [u8]) -> &'a [u8] {
         &row[self.dimensions * 4 + 4..]
+    }
+
+    /// The state columns `states`, encoded row by row as a record holds them.
+    pub(super) fn state_rows(&self, states: &[ArrayRef]) -> Result<Rows> {
+        self.converter
+            .convert_columns(states)
+            .context("encode star-tree states")
     }
 
     /// The state columns of encoded states, as arrays.
@@ -202,29 +209,81 @@ impl RecordFile {
         mut visit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         self.flush_before(extent)?;
-        let mut window: Vec<u8> = Vec::new();
-        let mut consumed = 0;
-        let mut next = extent.start;
-        loop {
-            if let Some(length) = layout.row_length(&window[consumed..]) {
-                visit(&window[consumed..consumed + length])?;
-                consumed += length;
-                continue;
-            }
-            if next == extent.end {
-                break;
-            }
-            window.drain(..consumed);
-            consumed = 0;
-            let held = window.len();
-            let take = usize::try_from((extent.end - next).min(BUFFER_BYTES as u64))?;
-            window.resize(held + take, 0);
-            self.file
-                .read_exact_at(&mut window[held..], next)
-                .context("read star-tree record file")?;
-            next += take as u64;
+        let mut cursor = RowCursor::new(extent);
+        while cursor.advance(layout, &self.file)? {
+            visit(cursor.row())?;
         }
-        anyhow::ensure!(consumed == window.len(), "star-tree row range is truncated");
         Ok(())
+    }
+
+    /// Write out what is buffered and give the buffer back, until the next
+    /// append.
+    pub(super) fn release_buffer(&mut self) -> Result<()> {
+        self.flush()?;
+        self.buffer = Vec::new();
+        Ok(())
+    }
+
+    /// The file and the rows of `extent` in it, to be read one row at a time
+    /// once nothing more will be appended. The write buffer is given back.
+    pub(super) fn into_rows(mut self, extent: Extent) -> Result<(File, RowCursor)> {
+        self.flush()?;
+        Ok((self.file, RowCursor::new(extent)))
+    }
+}
+
+/// The rows of one range of a record file, pulled one at a time through a
+/// window of [`BUFFER_BYTES`] (more only for a longer row).
+#[derive(Debug)]
+pub(super) struct RowCursor {
+    window: Vec<u8>,
+    /// Where the current row starts and ends in the window.
+    current: std::ops::Range<usize>,
+    /// The next byte of the file to read, and where the range ends.
+    next: u64,
+    end: u64,
+}
+
+impl RowCursor {
+    const fn new(extent: Extent) -> Self {
+        Self {
+            window: Vec::new(),
+            current: 0..0,
+            next: extent.start,
+            end: extent.end,
+        }
+    }
+
+    /// Move to the next row. `false` at the end of the range.
+    pub(super) fn advance(&mut self, layout: &RecordLayout, file: &File) -> Result<bool> {
+        let mut consumed = self.current.end;
+        loop {
+            if let Some(length) = layout.row_length(&self.window[consumed..]) {
+                self.current = consumed..consumed + length;
+                return Ok(true);
+            }
+            if self.next == self.end {
+                anyhow::ensure!(
+                    consumed == self.window.len(),
+                    "star-tree row range is truncated"
+                );
+                self.current = consumed..consumed;
+                return Ok(false);
+            }
+            self.window.drain(..consumed);
+            consumed = 0;
+            self.current = 0..0;
+            let held = self.window.len();
+            let take = usize::try_from((self.end - self.next).min(BUFFER_BYTES as u64))?;
+            self.window.resize(held + take, 0);
+            file.read_exact_at(&mut self.window[held..], self.next)
+                .context("read star-tree record file")?;
+            self.next += take as u64;
+        }
+    }
+
+    /// The row [`Self::advance`] moved to.
+    pub(super) fn row(&self) -> &[u8] {
+        &self.window[self.current.clone()]
     }
 }

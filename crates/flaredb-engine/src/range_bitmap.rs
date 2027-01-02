@@ -103,6 +103,13 @@ impl RangeBitmapBuilder {
         }
     }
 
+    /// Bytes the rows added so far take.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.slices.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<u64>()
+            + self.row_map.capacity() * std::mem::size_of::<u32>()
+    }
+
     /// Append a non-null column value, which must lie within the bounds given
     /// to [`Self::for_values`].
     pub fn add_value(&mut self, value: i64) {

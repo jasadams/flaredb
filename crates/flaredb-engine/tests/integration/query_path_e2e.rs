@@ -7,6 +7,7 @@
 //! The harness inspects the physical plan via `extract_query_path()` without
 //! executing the query. This is fast and decoupled from result verification.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::common;
@@ -4518,5 +4519,104 @@ async fn ordering_by_a_filtered_column_needs_no_sort() {
             .indent(false)
             .to_string();
         assert!(!plan.contains("SortExec"), "{sql}\n{plan}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-284 — indexes built a part at a time and merged
+// ---------------------------------------------------------------------------
+
+/// 3,500 rows in parts of 1,000 (the smallest save limit a table can set).
+/// Values recur across the parts, `FR` and `late` occur only in the last, and
+/// there are nulls in a dimension and in a metric.
+fn parts_csv() -> String {
+    let mut csv = String::from("country,browser,user,clicks,latency\n");
+    for i in 0..3_500 {
+        let country = if i >= 3_100 && i % 5 == 0 {
+            "FR"
+        } else {
+            ["US", "UK", "DE", ""][i % 4]
+        };
+        let browser = ["Chrome", "Firefox", "Safari"][i % 3];
+        let user = if i >= 3_200 && i % 7 == 0 {
+            "late".to_owned()
+        } else {
+            format!("u{}", i % 6)
+        };
+        let clicks = if i % 13 == 0 {
+            String::new()
+        } else {
+            (i % 11).to_string()
+        };
+        writeln!(csv, "{country},{browser},{user},{clicks},{}", i % 100).unwrap();
+    }
+    csv
+}
+
+async fn parts_harness(indexed: bool) -> OptimizationTestHarness {
+    let builder = OptimizationTestHarness::builder().table("t", &parts_csv());
+    if !indexed {
+        return builder.build().await;
+    }
+    builder
+        .part_rows(1_000)
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "browser".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "clicks".to_owned(),
+                    functions: vec![
+                        AggregationFunction::Sum,
+                        AggregationFunction::Min,
+                        AggregationFunction::Max,
+                    ],
+                },
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 1,
+        })
+        .inverted_index_columns(vec!["user".to_owned()])
+        .range_index_columns(vec!["latency".to_owned()])
+        .build()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexes_merged_from_parts_serve_queries_with_the_same_answers() {
+    let indexed = parts_harness(true).await;
+    let scan = parts_harness(false).await;
+    let limits = flaredb_engine::index_parts::PartLimits::for_table(
+        indexed
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .unwrap()
+            .settings(),
+    )
+    .unwrap();
+    assert_eq!(limits.rows, 1_000, "the indexes were built in parts");
+
+    for sql in [
+        "SELECT country, SUM(clicks), COUNT(*) FROM t GROUP BY country",
+        "SELECT country, browser, MIN(clicks), MAX(clicks) FROM t GROUP BY country, browser",
+        "SELECT SUM(clicks) FROM t WHERE country = 'US' AND browser = 'Chrome'",
+        "SELECT browser, COUNT(*) FROM t WHERE country = 'FR' GROUP BY browser",
+    ] {
+        indexed.assert_uses_index(sql).await;
+        assert!(assert_matches_plain_scan(&indexed, &scan, sql).await > 0);
+    }
+    for sql in [
+        // `u1` occurs in every part, `late` only in the last.
+        "SELECT COUNT(*) FROM t WHERE user = 'u1'",
+        "SELECT COUNT(*) FROM t WHERE user = 'late'",
+        "SELECT COUNT(*) FROM t WHERE latency >= 55",
+        "SELECT COUNT(*) FROM t WHERE user = 'u2' AND latency < 50",
+    ] {
+        indexed.assert_inverted_count(sql).await;
+        assert_eq!(assert_matches_plain_scan(&indexed, &scan, sql).await, 1);
     }
 }

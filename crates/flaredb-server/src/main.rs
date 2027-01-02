@@ -2419,6 +2419,8 @@ mod tests {
                         datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
                     ) as Arc<dyn MemoryPool>),
                     key_columns: None,
+                    part_limits: flaredb_engine::index_parts::PartLimits::node_default()
+                        .expect("save limits"),
                 },
             )
             .await

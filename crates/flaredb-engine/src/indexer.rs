@@ -8,16 +8,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
-use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
+use crate::index_build::IndexBuild;
+use crate::index_memory::BuildMemory;
+use crate::index_parts::{PartLimits, SegmentRows};
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
 use crate::index_state::{IndexState, SidecarKind};
 use crate::ingestion::flush::IndexFailure;
-use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
-use crate::star_tree::memory::BuildMemory;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -843,17 +843,24 @@ async fn run_index_job(
     // The rebuild of a segment's index has to finish, so it is counted and
     // never refused.
     let memory = BuildMemory::counted(memory_pool);
-    let batches = load_index_source_batches(&source, object_store_config, &job.action).await?;
+    let rows = index_source_rows(&source, object_store_config)?;
+    let limits = PartLimits::for_table(source.table.settings())?;
+    let scratch = data_dir.join(INDEX_BUILD_DIR);
     let build_job = job.clone();
     let build_table = source.table.clone();
     let (staging, index_size) = tokio::task::spawn_blocking(move || {
         let size = build_staged_index(
             staging.path(),
             &build_job.action,
-            &build_table,
-            batches,
+            &IndexBuild {
+                rows,
+                schema: build_table.schema(),
+                transforms: build_table.transform_configs(),
+                limits,
+                scratch: &scratch,
+                memory: &memory,
+            },
             generation,
-            &memory,
         )?;
         Ok::<_, anyhow::Error>((staging, size))
     })
@@ -938,82 +945,40 @@ fn clear_deleted_star_tree(
     Ok(())
 }
 
-async fn load_index_source_batches(
+/// Where the rows of the job's segment are.
+fn index_source_rows(
     source: &IndexSource,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-    action: &IndexAction,
-) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
-    if matches!(action, IndexAction::DeleteStarTree) {
-        return Ok(Vec::new());
+) -> anyhow::Result<SegmentRows<'static>> {
+    if let Some(path) = source.segment.local_parquet_path() {
+        return Ok(SegmentRows::File(path));
     }
-    let batches = if let Some(path) = source.segment.local_parquet_path() {
-        tokio::task::spawn_blocking(move || {
-            read_segment_batches_from_path(&path).map(|(_, batches)| batches)
-        })
-        .await
-        .context("index data read panicked")??
-    } else {
-        let config =
-            object_store_config.context("remote index job requires object storage config")?;
-        crate::object_storage::read_record_batches(config, &source.segment.parquet_location, None)
-            .await?
-            .1
-    };
-    // Iceberg stores some types wider than the table declares them. An index
-    // records the types it was built from, so build from the table's. Each
-    // original is released as its copy is made.
-    crate::blocking::in_place(|| {
-        batches
-            .into_iter()
-            .map(|batch| crate::iceberg_schema::cast_batch_to_schema(&batch, source.table.schema()))
-            .collect()
+    let config = object_store_config.context("remote index job requires object storage config")?;
+    Ok(SegmentRows::Object {
+        config: config.clone(),
+        location: source.segment.parquet_location.clone(),
+        runtime: tokio::runtime::Handle::current(),
     })
 }
 
 fn build_staged_index(
     directory: &Path,
     action: &IndexAction,
-    table: &crate::catalog::TableMetadata,
-    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    build: &IndexBuild<'_>,
     generation: u64,
-    memory: &BuildMemory,
 ) -> anyhow::Result<Option<u64>> {
     match action {
         IndexAction::StarTree { config, .. } => {
             let filename = SidecarKind::StarTree.file_name(None, generation);
-            crate::segment::build_star_tree_from_batches(
-                directory,
-                batches,
-                config,
-                table.transform_configs(),
-                &filename,
-                directory,
-                memory,
-            )
-            .map(Some)
+            build.star_tree(config, &directory.join(filename)).map(Some)
         }
         IndexAction::InvertedIndex { columns, .. } => {
-            let schema = batches
-                .first()
-                .context("inverted source has no batches")?
-                .schema();
-            for column in columns {
-                schema
-                    .index_of(column)
-                    .with_context(|| format!("inverted column {column} absent from source"))?;
-            }
-            inverted_index::build_and_write(
-                directory,
-                &batches,
-                columns,
-                &SidecarKind::Inverted.file_name(None, generation),
-            )?;
+            let filename = SidecarKind::Inverted.file_name(None, generation);
+            build.inverted(columns, &directory.join(filename))?;
             Ok(None)
         }
         IndexAction::RangeIndex { columns, .. } => {
-            crate::ingestion::flush::build_range_indexes_from_batches(
-                &batches, directory, columns, generation,
-            )?;
+            build.range(columns, directory, generation)?;
             Ok(None)
         }
         IndexAction::DeleteStarTree => Ok(None),
@@ -1207,47 +1172,13 @@ fn attach_staged_index(
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn read_segment_batches_from_path(
-    parquet_path: &Path,
-) -> anyhow::Result<(
-    datafusion::arrow::datatypes::SchemaRef,
-    Vec<datafusion::arrow::record_batch::RecordBatch>,
-)> {
-    let file = std::fs::File::open(parquet_path)
-        .with_context(|| format!("failed to open Parquet file: {}", parquet_path.display()))?;
-
-    let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file).with_context(|| {
-        format!(
-            "failed to create Parquet reader: {}",
-            parquet_path.display()
-        )
-    })?;
-
-    let schema = reader_builder.schema().clone();
-    let reader = reader_builder
-        .build()
-        .with_context(|| format!("failed to build Parquet reader: {}", parquet_path.display()))?;
-
-    let mut batches = Vec::new();
-    for batch_result in reader {
-        let batch = batch_result
-            .with_context(|| format!("failed to read batch from: {}", parquet_path.display()))?;
-        batches.push(batch);
-    }
-
-    Ok((schema, batches))
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     /// Helper: create a `BackgroundIndexer` with a temporary catalog.
     fn create_test_indexer(data_dir: &std::path::Path) -> BackgroundIndexer {
@@ -1839,8 +1770,12 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("temporary directory");
         let directory = temp.path().join("tables/cities/seg1");
         write_test_parquet_with_strings(&directory.join("data.parquet"));
-        let (schema, _) = read_segment_batches_from_path(&directory.join("data.parquet"))
-            .expect("fixture schema");
+        let schema = ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(directory.join("data.parquet")).expect("fixture file"),
+        )
+        .expect("fixture schema")
+        .schema()
+        .clone();
         let mut catalog = Catalog::new(temp.path());
         catalog.create_table("cities", schema).expect("table");
         let columns = vec!["city".to_owned(), "country".to_owned()];
@@ -1883,17 +1818,19 @@ mod tests {
     ) -> tempfile::TempDir {
         let staging = tempfile::TempDir::new_in(directory.parent().expect("table directory"))
             .expect("staging");
-        let (_, batches) = read_segment_batches_from_path(
-            &source.segment.local_parquet_path().expect("local source"),
-        )
-        .expect("source rows");
+        let memory = BuildMemory::unbounded();
         build_staged_index(
             staging.path(),
             &job.action,
-            &source.table,
-            batches,
+            &IndexBuild {
+                rows: SegmentRows::File(source.segment.local_parquet_path().expect("local source")),
+                schema: source.table.schema(),
+                transforms: None,
+                limits: PartLimits::node_default().expect("save limits"),
+                scratch: staging.path(),
+                memory: &memory,
+            },
             generation,
-            &BuildMemory::unbounded(),
         )
         .expect("build staged index");
         staging
@@ -1975,8 +1912,6 @@ mod tests {
     #[test]
     fn missing_physical_column_cannot_publish_inverted_hash() {
         let (_temp, _catalog, directory, job) = staged_inverted_fixture();
-        let (_, batches) =
-            read_segment_batches_from_path(&directory.join("data.parquet")).expect("source");
         let staging = tempfile::TempDir::new().expect("staging");
         let action = IndexAction::InvertedIndex {
             columns: vec!["missing".to_owned()],
@@ -1991,7 +1926,15 @@ mod tests {
             .expect("table")
             .clone();
         let memory = BuildMemory::unbounded();
-        assert!(build_staged_index(staging.path(), &action, &table, batches, 1, &memory).is_err());
+        let build = IndexBuild {
+            rows: SegmentRows::File(directory.join("data.parquet")),
+            schema: table.schema(),
+            transforms: None,
+            limits: PartLimits::node_default().expect("save limits"),
+            scratch: staging.path(),
+            memory: &memory,
+        };
+        assert!(build_staged_index(staging.path(), &action, &build, 1).is_err());
         assert!(
             !staging
                 .path()

@@ -1370,6 +1370,8 @@ impl UpsertWriter {
                 deletes: &replaced.deletes,
                 memory_pool: common::unbounded_pool(),
                 key_columns: None,
+                part_limits: flaredb_engine::index_parts::PartLimits::node_default()
+                    .expect("save limits"),
             },
         )
         .await

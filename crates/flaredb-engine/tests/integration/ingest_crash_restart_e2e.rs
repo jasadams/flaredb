@@ -340,6 +340,8 @@ impl Rig {
                 deletes,
                 memory_pool: unbounded_pool(),
                 key_columns: None,
+                part_limits: flaredb_engine::index_parts::PartLimits::node_default()
+                    .expect("save limits"),
             },
         )
         .await

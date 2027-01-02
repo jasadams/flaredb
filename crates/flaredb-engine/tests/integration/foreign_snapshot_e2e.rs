@@ -716,7 +716,7 @@ async fn upload_foreign_artifact(
         config,
         tmp.path(),
         &std::env::temp_dir(),
-        &flaredb_engine::star_tree::memory::BuildMemory::unbounded(),
+        &flaredb_engine::index_memory::BuildMemory::unbounded(),
     )
     .expect("build artifact index");
     let bytes = std::fs::read(tmp.path()).expect("read artifact");

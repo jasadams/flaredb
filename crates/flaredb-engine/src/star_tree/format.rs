@@ -18,8 +18,8 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::dictionary::DimensionDictionary;
-use super::memory::BuildMemory;
 use super::records::{Extent, RecordFile, RecordLayout};
+use crate::index_memory::BuildMemory;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 

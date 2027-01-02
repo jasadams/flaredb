@@ -1,0 +1,9 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT SUM(clicks) FROM t WHERE country = 'US' AND browser = 'Chrome'"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.clicks)]
+  StarTreeStatsExec
+    CooperativeExec
+      StarTreeStateExec: table=t, segments=1, indexed=1

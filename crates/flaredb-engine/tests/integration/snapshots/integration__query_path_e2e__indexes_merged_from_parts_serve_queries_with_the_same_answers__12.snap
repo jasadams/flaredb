@@ -1,0 +1,11 @@
+---
+source: crates/flaredb-engine/tests/integration/common/mod.rs
+description: "SELECT browser, COUNT(*) FROM t WHERE country = 'FR' GROUP BY browser"
+expression: text
+---
+ProjectionExec: expr=[browser@0 as browser, count(Int64(1))@1 as count(*)]
+  AggregateExec: mode=FinalPartitioned, gby=[browser@0 as browser], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([browser@0], 4), input_partitions=4
+      AggregateExec: mode=Partial, gby=[browser@0 as browser], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[browser], file_type=parquet, predicate=country@0 = FR, pruning_predicate=country_null_count@2 != row_count@3 AND country_min@0 <= FR AND FR <= country_max@1, required_guarantees=[country in (FR)]

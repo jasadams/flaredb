@@ -13,6 +13,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::{Partition, PartitionState, PartitionStats, TableCore, WriteError};
 use crate::iceberg_sink::{OffsetWatermark, PositionDeletes, SegmentWriteConfig};
+use crate::index_parts::PartLimits;
 use crate::ingestion::flush::{
     SealIndexConfig, SealInput, SealedSegment, seal_segment, streaming_segment_id,
 };
@@ -406,6 +407,10 @@ impl TableCore {
                     deletes,
                     memory_pool: &parts.memory_pool,
                     key_columns: None,
+                    part_limits: PartLimits {
+                        rows: parts.limits.max_rows,
+                        bytes: parts.limits.max_bytes,
+                    },
                 },
             )
         })

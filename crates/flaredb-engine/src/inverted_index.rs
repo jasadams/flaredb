@@ -43,6 +43,8 @@ use roaring::RoaringBitmap;
 use xxhash_rust::xxh64::xxh64;
 
 use crate::index_cache::{IndexFileGeneration, InvertedIndexCache};
+use crate::index_memory::BuildMemory;
+use crate::index_staging::IndexStaging;
 
 /// Magic bytes identifying a `FlareDB` inverted index file, plus a format version byte.
 const MAGIC: &[u8; 6] = b"FLIDX\x03";
@@ -151,42 +153,100 @@ impl InvertedIndex {
             let mut values: Vec<_> = value_map.iter().collect();
             values.sort_unstable_by_key(|(value, _)| value.as_str());
 
-            let mut buffer = Vec::new();
-            let mut bitmaps = Vec::with_capacity(values.len());
-            for (_, bitmap) in &values {
-                buffer.clear();
-                bitmap
-                    .serialize_into(&mut buffer)
-                    .context("failed to serialize RoaringBitmap")?;
-                bitmaps.push(output.append(&buffer)?);
+            let mut column = ColumnWriter::default();
+            for (value, bitmap) in values {
+                column.value(&mut output, value, bitmap)?;
             }
-
-            let mut block_list = Vec::new();
-            put_count(&mut block_list, values.len().div_ceil(BLOCK_VALUES))?;
-            for (block, extents) in values
-                .chunks(BLOCK_VALUES)
-                .zip(bitmaps.chunks(BLOCK_VALUES))
-            {
-                buffer.clear();
-                put_count(&mut buffer, block.len())?;
-                for ((value, _), extent) in block.iter().zip(extents) {
-                    put_str(&mut buffer, value)?;
-                    extent.put(&mut buffer);
-                }
-                let extent = output.append(&buffer)?;
-                put_str(&mut block_list, block[0].0)?;
-                extent.put(&mut block_list);
-            }
-            put_str(&mut directory, name)?;
-            output.append(&block_list)?.put(&mut directory);
+            column.finish(&mut output, name, &mut directory)?;
         }
+        finish_file(&mut output, &directory)
+    }
 
-        let mut trailer = Vec::with_capacity(TRAILER_BYTES);
-        output.append(&directory)?.put(&mut trailer);
-        trailer.extend_from_slice(MAGIC);
-        output.append(&trailer)?;
+    /// Roughly what this holds in memory.
+    fn estimated_byte_size(&self) -> usize {
+        self.columns
+            .values()
+            .flatten()
+            .map(|(value, bitmap)| {
+                value.len()
+                    + std::mem::size_of::<(String, RoaringBitmap)>()
+                    + bitmap.serialized_size()
+            })
+            .sum()
+    }
+}
+
+/// The values of one column as they are written, in value order. Each value
+/// block follows its bitmaps, so only the block list is kept.
+#[derive(Default)]
+struct ColumnWriter {
+    block: Vec<u8>,
+    first: Box<str>,
+    in_block: usize,
+    block_list: Vec<u8>,
+    blocks: usize,
+}
+
+impl ColumnWriter {
+    fn value<W: Write>(
+        &mut self,
+        output: &mut Output<'_, W>,
+        value: &str,
+        bitmap: &RoaringBitmap,
+    ) -> Result<()> {
+        let mut bytes = Vec::with_capacity(bitmap.serialized_size());
+        bitmap
+            .serialize_into(&mut bytes)
+            .context("failed to serialize RoaringBitmap")?;
+        let extent = output.append(&bytes)?;
+        if self.in_block == 0 {
+            self.first = value.into();
+        }
+        put_str(&mut self.block, value)?;
+        extent.put(&mut self.block);
+        self.in_block += 1;
+        if self.in_block == BLOCK_VALUES {
+            self.end_block(output)?;
+        }
         Ok(())
     }
+
+    fn end_block<W: Write>(&mut self, output: &mut Output<'_, W>) -> Result<()> {
+        let mut block = Vec::with_capacity(4 + self.block.len());
+        put_count(&mut block, self.in_block)?;
+        block.append(&mut self.block);
+        put_str(&mut self.block_list, &self.first)?;
+        output.append(&block)?.put(&mut self.block_list);
+        self.in_block = 0;
+        self.blocks += 1;
+        Ok(())
+    }
+
+    fn finish<W: Write>(
+        mut self,
+        output: &mut Output<'_, W>,
+        name: &str,
+        directory: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.in_block > 0 {
+            self.end_block(output)?;
+        }
+        let mut block_list = Vec::with_capacity(4 + self.block_list.len());
+        put_count(&mut block_list, self.blocks)?;
+        block_list.append(&mut self.block_list);
+        put_str(directory, name)?;
+        output.append(&block_list)?.put(directory);
+        Ok(())
+    }
+}
+
+/// The directory and the trailer that end a file.
+fn finish_file<W: Write>(output: &mut Output<'_, W>, directory: &[u8]) -> Result<()> {
+    let mut trailer = Vec::with_capacity(TRAILER_BYTES);
+    output.append(directory)?.put(&mut trailer);
+    trailer.extend_from_slice(MAGIC);
+    output.append(&trailer)?;
+    Ok(())
 }
 
 /// A writer that knows where the next bytes go.
@@ -519,6 +579,292 @@ fn unreadable(path: &Path, error: &anyhow::Error) -> anyhow::Error {
 }
 
 // ---------------------------------------------------------------------------
+// Building in parts
+// ---------------------------------------------------------------------------
+
+/// An inverted index being built from a segment's rows a part at a time.
+///
+/// Each part is indexed on its own and written to a temporary file; the files
+/// are then merged. Parts must be added in the data file's row order, since
+/// the index names rows by their place in it.
+#[derive(Debug)]
+pub struct InvertedParts<'a> {
+    columns: &'a [String],
+    staging: IndexStaging,
+    memory: &'a BuildMemory,
+    /// Each part's file and the row number of its first row.
+    parts: Vec<(PathBuf, u32)>,
+    rows: u32,
+}
+
+impl<'a> InvertedParts<'a> {
+    /// A build of `columns` with no part yet. Temporary files go in a private
+    /// directory under `scratch`, removed when this is dropped.
+    ///
+    /// # Errors
+    /// The directory cannot be created.
+    pub fn new(columns: &'a [String], scratch: &Path, memory: &'a BuildMemory) -> Result<Self> {
+        Ok(Self {
+            columns,
+            staging: IndexStaging::new_in(scratch)?,
+            memory,
+            parts: Vec::new(),
+            rows: 0,
+        })
+    }
+
+    /// Index the next rows of the segment.
+    ///
+    /// # Errors
+    /// There are more rows than a bitmap holds, writing fails, or `memory`
+    /// refuses.
+    pub fn add(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        if rows == 0 {
+            return Ok(());
+        }
+        let index = InvertedIndex::build(batches, self.columns)?;
+        let held = self.memory.buffer();
+        held.set(index.estimated_byte_size())?;
+        let path = self
+            .staging
+            .path()
+            .join(format!("part-{}", self.parts.len()));
+        write_file(&path, |writer| index.write_to(writer))?;
+        self.parts.push((path, self.rows));
+        self.rows = u32::try_from(rows)
+            .ok()
+            .and_then(|rows| self.rows.checked_add(rows))
+            .context("row count exceeds u32 for inverted index")?;
+        Ok(())
+    }
+
+    /// Merge the parts into the index file at `path`. With no rows it covers no
+    /// column.
+    ///
+    /// # Errors
+    /// A file operation fails, or `memory` refuses.
+    pub fn publish(self, path: &Path) -> Result<()> {
+        let temporary = temporary_path(path);
+        if self.parts.is_empty() {
+            let empty = InvertedIndex::build(&[], self.columns)?;
+            write_file(&temporary, |writer| empty.write_to(writer))?;
+        } else if let [(part, _)] = self.parts.as_slice() {
+            std::fs::rename(part, &temporary).context("move the inverted index part")?;
+            File::open(&temporary)
+                .and_then(|file| file.sync_all())
+                .context("failed to fsync temp inverted index file")?;
+        } else {
+            let shifts: Vec<_> = self
+                .parts
+                .iter()
+                .map(|&(_, first)| move |rows: RoaringBitmap| shift(rows, first))
+                .collect();
+            let inputs: Vec<_> = self
+                .parts
+                .iter()
+                .zip(&shifts)
+                .map(|((part, _), rows)| InvertedInput { path: part, rows })
+                .collect();
+            write_file(&temporary, |writer| {
+                merge_inverted_indexes(&inputs, writer, self.memory)
+            })?;
+        }
+        std::fs::rename(&temporary, path).with_context(|| {
+            format!(
+                "failed to rename inverted index: {} -> {}",
+                temporary.display(),
+                path.display()
+            )
+        })
+    }
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Create the file at `path`, give it to `write` and sync it.
+fn write_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
+    let file = File::create(path).with_context(|| {
+        format!(
+            "failed to create temp inverted index file: {}",
+            path.display()
+        )
+    })?;
+    let mut writer = BufWriter::new(file);
+    write(&mut writer).context("failed to write inverted index")?;
+    writer
+        .into_inner()
+        .context("failed to flush temp inverted index file")?
+        .sync_all()
+        .context("failed to fsync temp inverted index file")
+}
+
+fn shift(rows: RoaringBitmap, by: u32) -> RoaringBitmap {
+    if by == 0 {
+        return rows;
+    }
+    // A part's rows plus its first row stay within the segment's u32 count.
+    rows.into_iter().map(|row| row + by).collect()
+}
+
+/// One index to merge: its file, and what its row numbers become in the
+/// merged index.
+pub struct InvertedInput<'a> {
+    pub path: &'a Path,
+    pub rows: &'a dyn Fn(RoaringBitmap) -> RoaringBitmap,
+}
+
+impl std::fmt::Debug for InvertedInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InvertedInput")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One input's values of one column, read a block at a time.
+struct Values<'a> {
+    file: &'a File,
+    file_len: u64,
+    blocks: std::slice::Iter<'a, Block>,
+    /// The values of the current block not yet merged, the last first.
+    block: Vec<(Box<str>, Extent)>,
+    block_bytes: usize,
+}
+
+impl Values<'_> {
+    /// Read the next block when the current one is used up.
+    fn refill(&mut self) -> Result<()> {
+        if !self.block.is_empty() {
+            return Ok(());
+        }
+        self.block_bytes = 0;
+        let Some(block) = self.blocks.next() else {
+            return Ok(());
+        };
+        let bytes = block.extent.read(self.file, self.file_len)?;
+        let mut input = Input(&bytes);
+        for _ in 0..input.count()? {
+            self.block.push((input.str()?.into(), input.extent()?));
+        }
+        self.block.reverse();
+        self.block_bytes =
+            bytes.len() + self.block.capacity() * std::mem::size_of::<(Box<str>, Extent)>();
+        Ok(())
+    }
+
+    fn head(&self) -> Option<&str> {
+        self.block.last().map(|(value, _)| &**value)
+    }
+}
+
+/// Merge index files, which index the same columns, into one.
+///
+/// In the file written to `writer` each value holds the rows every input holds
+/// for it. One block of
+/// values per input and one value's rows are in memory at a time.
+///
+/// # Errors
+/// An input cannot be read or indexes other columns, writing fails, or
+/// `memory` refuses.
+pub fn merge_inverted_indexes<W: Write>(
+    inputs: &[InvertedInput<'_>],
+    writer: &mut W,
+    memory: &BuildMemory,
+) -> Result<()> {
+    let open = inputs
+        .iter()
+        .map(|input| {
+            let file = File::open(input.path)
+                .with_context(|| format!("failed to open {}", input.path.display()))?;
+            let directory = InvertedDirectory::read(&file)?;
+            Ok((file, directory))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (_, first) = open.first().context("no inverted indexes to merge")?;
+    let names: Vec<&str> = first
+        .columns
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    ensure!(
+        open.iter().all(|(_, directory)| directory
+            .columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .eq(names.iter().copied())),
+        "the inverted indexes to merge do not index the same columns"
+    );
+    let directories = memory.buffer();
+    directories.set(
+        open.iter()
+            .map(|(_, directory)| directory.estimated_byte_size())
+            .sum(),
+    )?;
+
+    let mut output = Output {
+        writer,
+        position: 0,
+    };
+    output.append(MAGIC)?;
+    let mut directory = Vec::new();
+    put_count(&mut directory, names.len())?;
+    let held = memory.buffer();
+    for name in names {
+        let mut values = open
+            .iter()
+            .map(|(file, held)| {
+                let mut values = Values {
+                    file,
+                    file_len: held.file_len,
+                    blocks: held.blocks(name).context("column is not indexed")?.iter(),
+                    block: Vec::new(),
+                    block_bytes: 0,
+                };
+                values.refill()?;
+                Ok(values)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut column = ColumnWriter::default();
+        while let Some(value) = values
+            .iter()
+            .filter_map(Values::head)
+            .min()
+            .map(Box::<str>::from)
+        {
+            let mut merged = RoaringBitmap::new();
+            for (input, values) in inputs.iter().zip(&mut values) {
+                if values.head() != Some(&*value) {
+                    continue;
+                }
+                let (_, extent) = values.block.pop().context("a value vanished")?;
+                let bytes = extent.read(values.file, values.file_len)?;
+                let rows = RoaringBitmap::deserialize_from(bytes.as_slice())
+                    .context("failed to deserialize RoaringBitmap")?;
+                merged |= (input.rows)(rows);
+                values.refill()?;
+            }
+            held.set(
+                values
+                    .iter()
+                    .map(|values| values.block_bytes)
+                    .sum::<usize>()
+                    + merged.serialized_size()
+                    + column.block_list.capacity()
+                    + column.block.capacity(),
+            )?;
+            column.value(&mut output, &value, &merged)?;
+        }
+        column.finish(&mut output, name, &mut directory)?;
+    }
+    finish_file(&mut output, &directory)
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -602,44 +948,24 @@ fn add_array_to_value_map(
     )
 }
 
-/// Build an inverted index from record batches and write it to disk.
+/// Build the inverted index of `batches` as one part ([`InvertedParts`]) into
+/// `file_name` in `directory`.
 ///
-/// This is the canonical entry point for constructing and persisting an
-/// inverted index during segment creation (both the offline segment writer
-/// and the streaming ingestion flush path). `file_name` is the generation's
-/// recorded sidecar name inside `segment_dir`.
+/// For tests and tools: it counts no memory. The server builds with
+/// [`InvertedParts`].
+///
+/// # Errors
+/// As [`InvertedParts::add`] and [`InvertedParts::publish`].
 pub fn build_and_write(
-    segment_dir: &std::path::Path,
+    directory: &Path,
     batches: &[RecordBatch],
     columns: &[String],
     file_name: &str,
 ) -> Result<()> {
-    let index = InvertedIndex::build(batches, columns)?;
-    let final_path = segment_dir.join(file_name);
-    let tmp_path = segment_dir.join(format!("{file_name}.tmp"));
-    let file = File::create(&tmp_path).with_context(|| {
-        format!(
-            "failed to create temp inverted index file: {}",
-            tmp_path.display()
-        )
-    })?;
-    let mut writer = BufWriter::new(file);
-    index
-        .write_to(&mut writer)
-        .context("failed to write inverted index")?;
-    writer
-        .into_inner()
-        .context("failed to flush temp inverted index file")?
-        .sync_all()
-        .context("failed to fsync temp inverted index file")?;
-    std::fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "failed to rename inverted index: {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
-    Ok(())
+    let memory = BuildMemory::unbounded();
+    let mut parts = InvertedParts::new(columns, directory, &memory)?;
+    parts.add(batches)?;
+    parts.publish(&directory.join(file_name))
 }
 
 /// Check if a data type is supported for inverted indexing.
@@ -940,5 +1266,62 @@ mod tests {
         assert!(!is_indexable_type(&DataType::Boolean));
         assert!(!is_indexable_type(&DataType::Binary));
         assert!(!is_indexable_type(&DataType::Date32));
+    }
+    /// Values that fill several blocks, some only in some parts, some on both
+    /// sides of a boundary, with NULLs: the merged parts answer as one index of
+    /// all the rows does.
+    #[test]
+    fn merged_parts_hold_the_rows_one_build_holds() {
+        let part = |number: usize| {
+            let rows = 2_000;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Utf8, true),
+                Field::new("id", DataType::Int64, true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from_iter((0..rows).map(|i| {
+                        (i % 9 != 0).then(|| format!("v{}", (i * 3 + number * 500) % 1_700))
+                    }))),
+                    Arc::new(Int64Array::from_iter((0..rows).map(|i| {
+                        (i % 7 != 0).then(|| i64::try_from(i % (10 + number)).unwrap())
+                    }))),
+                ],
+            )
+            .unwrap()
+        };
+        let batches = [part(0), part(1), part(2)];
+        let columns = ["name".to_owned(), "id".to_owned()];
+        let directory = TempDir::new().unwrap();
+        let memory = BuildMemory::unbounded();
+        let mut parts = InvertedParts::new(&columns, directory.path(), &memory).unwrap();
+        for batch in &batches {
+            parts.add(std::slice::from_ref(batch)).unwrap();
+        }
+        let path = directory.path().join("merged.idx");
+        parts.publish(&path).unwrap();
+
+        let whole = InvertedIndex::build(&batches, &columns).unwrap();
+        let reader = InvertedIndexReader::open(&path, &InvertedIndexCache::new(0))
+            .unwrap()
+            .unwrap();
+        for (column, values) in &whole.columns {
+            assert!(values.len() <= 1_700);
+            for (value, rows) in values {
+                let found = reader.lookup(column, &[value.as_str()]).unwrap().unwrap();
+                assert_eq!(found, std::slice::from_ref(rows), "{column} = {value}");
+            }
+        }
+        assert!(whole.columns["name"].len() > 3 * BLOCK_VALUES);
+        let shared = &whole.columns["id"]["1"];
+        assert!(shared.min() < Some(2_000) && shared.max() >= Some(4_000));
+        // The same bytes as one build, since both are written the same way.
+        let mut expected = Vec::new();
+        whole.write_to(&mut expected).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            expected.len() as u64
+        );
     }
 }

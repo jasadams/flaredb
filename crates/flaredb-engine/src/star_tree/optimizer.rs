@@ -2581,7 +2581,7 @@ mod tests {
             &config,
             &seg_dir.join(&filename),
             &seg_dir,
-            &crate::star_tree::memory::BuildMemory::unbounded(),
+            &crate::index_memory::BuildMemory::unbounded(),
         )
         .expect("build star-tree index");
         let index_size = std::fs::metadata(seg_dir.join(&filename))
