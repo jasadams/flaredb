@@ -632,6 +632,10 @@ pub struct BackgroundIndexer {
     memory_pool: Arc<dyn MemoryPool>,
     /// Where merges commit. Without it nothing is merged.
     sink: Option<Arc<IcebergSink>>,
+    /// The running task's means to merge, lent to it for one merge at a time.
+    /// [`Self::shutdown`] takes it back: the task may go on building indexes
+    /// after that, and must not keep the catalog open.
+    merger: Arc<tokio::sync::Mutex<Option<Merger>>>,
     merging: Arc<MergeControl>,
 }
 
@@ -661,6 +665,7 @@ impl BackgroundIndexer {
             object_store_config: None,
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
             sink: None,
+            merger: Arc::default(),
             merging: Arc::new(MergeControl::default()),
         }
     }
@@ -752,6 +757,9 @@ impl BackgroundIndexer {
             memory_pool: Arc::clone(&memory_pool),
             control: Arc::clone(&self.merging),
         });
+        self.merger = Arc::new(tokio::sync::Mutex::new(merger));
+        let merger = Arc::clone(&self.merger);
+        let merging = Arc::clone(&self.merging);
 
         let handle = tokio::spawn(async move {
             loop {
@@ -762,8 +770,8 @@ impl BackgroundIndexer {
                     }
                     // A merge whose commit is being repeated keeps the next
                     // one waiting; index jobs go on.
-                    if let Some(merger) = &merger
-                        && !merger.control.is_running()
+                    if !merging.is_running()
+                        && let Some(merger) = merger.lock().await.as_ref()
                         && let Some((table, failures)) = queue.pop_due_merge()
                     {
                         run_merge(merger, &queue, &table, failures).await;
@@ -825,6 +833,8 @@ impl BackgroundIndexer {
     pub async fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.merging.shut_down().await;
+        // After the merge the task was running has returned it.
+        self.merger.lock().await.take();
 
         if let Some(handle) = self.handle.take() {
             // Await the background task. If it panicked, log but don't

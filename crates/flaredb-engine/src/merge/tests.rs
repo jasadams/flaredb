@@ -413,3 +413,23 @@ async fn a_stop_or_drop_while_a_merge_writes_leaves_no_trace() {
         assert_eq!(setup.merge().await.unwrap().is_some(), !stop);
     }
 }
+
+/// The engine watches the indexer's task itself, so a shutdown does not wait for
+/// that task to end: it still has to give up the catalog the merges commit to,
+/// or the data directory cannot be opened again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_gives_up_the_catalog_of_the_merges() {
+    let setup = setup().await;
+    let mut indexer = crate::indexer::BackgroundIndexer::new(
+        Arc::clone(&setup.merger.catalog),
+        setup.directory.path().to_path_buf(),
+    )
+    .with_merges(Arc::clone(&setup.merger.sink));
+    indexer.start();
+    let task = indexer.take_handle().unwrap();
+    indexer.shutdown().await;
+    drop(indexer);
+    // This test's own handle.
+    assert_eq!(Arc::strong_count(&setup.merger.sink), 1);
+    task.await.unwrap();
+}

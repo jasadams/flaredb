@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
             #[cfg(feature = "http")]
             process,
         );
-        return run_prompt(engine, &cli).await;
+        return Box::pin(run_prompt(engine, &cli)).await;
     }
 
     if !listeners.any() {
