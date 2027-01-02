@@ -10,6 +10,10 @@ FlareDB's *own* sealed segments to an owned Iceberg table; see
 tables only: FlareDB's own tables are read through their own segments and take
 `.index <table> set`.
 
+FlareDB removes the snapshots of its own tables a day after they are replaced, and the
+files only they used: another tool cannot read such a table at a snapshot older than a day.
+Attached tables are never changed (`docs/ARCHITECTURE.md`, section 10).
+
 ## Attach a catalog
 
 In the SQL REPL:

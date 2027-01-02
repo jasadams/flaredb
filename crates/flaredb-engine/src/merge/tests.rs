@@ -284,6 +284,38 @@ async fn a_cancelled_commit_of_unknown_outcome_keeps_its_file_and_folder() {
     }
 }
 
+/// A merge called off while its commit is sent, which did not land: no snapshot
+/// names its file, so the removal of old history cannot find it. It is left, as
+/// after a kill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_called_off_before_it_lands_leaves_a_file_no_removal_finds() {
+    let setup = setup().await;
+    let inputs = setup.data_files();
+    let control = Arc::clone(&setup.merger.control);
+    setup.fault.on_next_update(move || control.cancel_current());
+    setup.fault.fail_next_update(iceberg::ErrorKind::Unexpected);
+    assert_eq!(setup.merge().await.unwrap(), None);
+    assert_eq!(setup.live_files().await, 3);
+    let left: Vec<_> = setup
+        .data_files()
+        .into_iter()
+        .filter(|file| !inputs.contains(file))
+        .collect();
+    assert_eq!(left.len(), 1);
+
+    crate::expiry::expire(
+        &setup.merger.sink,
+        setup.directory.path(),
+        TABLE,
+        much_later(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(left[0].exists());
+    assert_eq!(setup.data_files().len(), 4);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_that_cannot_read_an_input_leaves_no_file() {
     let setup = setup().await;
@@ -416,9 +448,9 @@ async fn a_stop_or_drop_while_a_merge_writes_leaves_no_trace() {
     }
 }
 
-/// The engine watches the indexer's task itself, so a shutdown does not wait for
-/// that task to end: it still has to give up the catalog the merges commit to,
-/// or the data directory cannot be opened again.
+/// The engine watches the indexer's task itself: a shutdown still has to give up
+/// the catalog the merges commit to, or the data directory cannot be opened
+/// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_gives_up_the_catalog_of_the_merges() {
     let setup = setup().await;

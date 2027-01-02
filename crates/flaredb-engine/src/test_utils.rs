@@ -607,13 +607,13 @@ impl iceberg::Catalog for CommitFaultCatalog {
         &self,
         commit: iceberg::TableCommit,
     ) -> iceberg::Result<iceberg::UpdateTableResult> {
+        self.on_update.run();
         if let Some(kind) = self.fail_update.lock().expect("commit fault lock").take() {
             return Err(iceberg::Error::new(
                 kind,
                 "commit refused for a seal orphan-cleanup test",
             ));
         }
-        self.on_update.run();
         let updated = self.inner.update_table(commit).await?;
         if self
             .fail_after_update

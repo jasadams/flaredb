@@ -72,7 +72,7 @@ session has:
 - the session config from `default_session_config()` in `lib.rs` (Parquet filter pushdown,
   filter reordering and page index on, native bloom-on-read off) plus the caller's extensions
   (caches, query timeout, Iceberg sink, read hooks);
-- the optional runtime environment (the shared memory pool, section 11);
+- the optional runtime environment (the shared memory pool, section 12);
 - `StarTreeOptimizer` as an extra logical optimizer rule (section 5);
 - `StarTreeQueryPlanner`, which runs DataFusion's default physical planner with
   `StarTreePlanner` registered as an extension planner;
@@ -106,7 +106,7 @@ table that is ingesting publishes a new one as it changes (`LiveTable`,
   plan no optimizer runs over (the raw scan of a segment whose star-tree is gone at execution)
   sets them itself. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
   DataFusion's plan shape and adds the decoded-column cache. Footers come from DataFusion's
-  file metadata cache (section 11). Each file is handed to DataFusion with the minimum, maximum
+  file metadata cache (section 12). Each file is handed to DataFusion with the minimum, maximum
   and null count of its columns from its footer, so a top-N reads files in the order of their
   ranges and skips those that cannot hold its rows. A bound is given only where no row of the
   file lies outside it: none for a float column that may hold `NaN`, and a timestamp bound is
@@ -438,7 +438,7 @@ files are removed. The segment is then published without the star-tree and retri
   commit and returns its data file without a second one. Nothing else uses that id. The seal
   result is then recorded in the in-memory catalog and the primary-key index and validity are updated
   (`SealedPublication::publish`, `src/ingestion/publish.rs`). In an upsert table the same commit marks the rows
-  it replaces as deleted (section 10). A commit that fails is retried and then stops the
+  it replaces as deleted (section 11). A commit that fails is retried and then stops the
   table's ingestion, and nothing is published; an index that cannot be built does neither
   (section 6).
 - **Recovery** (`src/committed_recovery.rs`, `src/engine/recovery.rs`; tests in
@@ -548,9 +548,10 @@ Two mechanisms record sealed segments, and one small local file records what was
   `replace` snapshot that swaps data files for one written by `write_data_file`, with a segment
   id and no watermark. Saves can commit while one is prepared. The merged file takes the largest
   data sequence number of the files it replaces, so it keeps their place in the commit order.
-  **Removing snapshots** (`remove_snapshots`; nothing calls it yet) writes the offsets the table
-  records to its `flaredb.kafka.offsets` property (empty when it has none) in the same commit as
-  the removal, and never removes the current one. Startup reads the history back to the first
+  **Removing snapshots** (`remove_snapshots`; section 10, Removing old history) writes the
+  offsets the table records to its `flaredb.kafka.offsets` property (empty when it has none) in
+  the same commit as the removal. It takes only the oldest snapshots of the history and never the
+  current one. Startup reads the history back to the first
   removed parent: a history cut short without the property, a `delete` snapshot, or a snapshot
   without a segment id (another tool's commit) leaves the table `Unavailable`. A tool that
   removes snapshots after the property was written is not detected; a partition that has no
@@ -568,10 +569,10 @@ Two mechanisms record sealed segments, and one small local file records what was
 
 `FlareDB`'s own tables are always read through their own segments and indexes; a query never
 reads them back through an Iceberg scan or an Iceberg star-tree, and planning it does not load
-the table from the Iceberg catalog. A sealed data file is never rewritten or deleted in place:
-merging writes a new file and leaves the old ones for the running queries that hold them, and
-nothing deletes them yet. There is no retention, and a bloom config applies to segments sealed after it is
-set. Retention, snapshot expiry and deleting replaced files are not built.
+the table from the Iceberg catalog. A sealed data file is never rewritten in place: merging
+writes a new file and leaves the old ones, which are deleted a day later with the history that
+names them (section 10). There is no retention of rows, and a bloom config applies to segments
+sealed after it is set.
 
 Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
 registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`
@@ -592,17 +593,16 @@ between those two steps. Startup also deletes the local `reader-retirement/` and
 `reader-pending-drops/` directories left by older writers, which nothing reads any more, and
 any `.index-builds/` directory an index build killed part-way left behind.
 
-File lifetime for readers is now Iceberg's own immutability: a committed data file is never
-rewritten or deleted, and an index rebuild writes a new generation under a new name recorded
+File lifetime for readers: a committed data file is never rewritten, and is deleted only a day
+after it was replaced (section 10). An index rebuild writes a new generation under a new name recorded
 in the segment's `indexes.json` instead of replacing a file a running query may have
 resolved. The superseded index files are removed at startup, when no query can be running.
-A query has one timeout at each entry point (section 12): `tokio::time::timeout` over the
+A query has one timeout at each entry point (section 13): `tokio::time::timeout` over the
 one session's planning and execution, or over the whole Flight stream; dropping the future
 or stream cancels DataFusion's work. A native table is captured once per SQL statement
 (`OlapSchema::table`), and the same `TableSnapshot` feeds the `FlareTable` scan and the
 extension planner; a foreign Iceberg table is pinned to its
-snapshot when the statement resolves it (`IcebergStaticTableProvider`). Nothing in production
-expires an Iceberg snapshot or deletes a committed data file.
+snapshot when the statement resolves it (`IcebergStaticTableProvider`).
 
 ## 9. Merging small files
 
@@ -645,7 +645,40 @@ to later merges. There is no node-wide setting and no switch.
   for it. A DROP that Iceberg then refuses reads the table from Iceberg again if the merge was
   cancelled during its commit.
 
-## 10. Upsert validity
+## 10. Removing old history
+
+A snapshot is removed a day after the snapshot that replaced it was committed
+(`src/expiry.rs`), never the current one, for every table `FlareDB` writes, upsert tables
+included; attached tables are never touched. There is no setting. **A `FlareDB` table can
+therefore not be read at a snapshot older than a day**, by `FlareDB` or by any other Iceberg
+tool.
+
+- **When**: saving, merging and starting ask for a look at a table. The background indexer
+  does it when no index build is due, in the slot merges use (so DROP and shutdown stop it and
+  a merge never runs beside it), at most once an hour for each table. A quiet table is looked
+  at again when its next snapshot falls due.
+- **Commit first, files second**: one commit removes the snapshots (section 8). Then the files
+  only they named are deleted: data and delete files, their index folders, manifests and
+  manifest lists. They are found from what the removed history itself records as deleted, not
+  by listing folders, so the cost follows what is removed and not the size of the table.
+  Saves go on meanwhile: no lock is held while files are deleted.
+- **Failures**: a file that cannot be deleted is logged by name and left; the others are still
+  deleted. A process killed between the commit and the deletes leaves files behind, as does a
+  DROP or shutdown that stops the deletes between two batches. A merge called off (DROP,
+  shutdown or kill) while its commit is being sent leaves its file: if the commit did not land,
+  no snapshot names it and no removal finds it; a call-off is logged with the file's name. None
+  of these leaves a remaining snapshot without a file.
+- **Metadata versions**: Iceberg's `write.metadata.delete-after-commit.enabled` is set when a
+  table is created and by the removal commit, so a version is deleted as it falls out of the
+  metadata log (100 versions, Iceberg's default). Versions that fell out before it was set
+  stay: they are the files in the table's `metadata/` folder that are neither the current
+  metadata file nor listed in its metadata log.
+- **Long queries**: nothing holds files for a running query. A query that has run for more
+  than a day since a file it reads was replaced can fail with an error; it does not answer
+  wrongly. `--query-timeout-secs` (default 30) ends server queries long before that. A program
+  that embeds the engine sets its own time limits.
+
+## 11. Upsert validity
 
 Upsert is configured per table (`src/upsert/mod.rs`: `UpsertConfig`, full-row mode,
 primary-key columns, optional comparison column). It is merge-on-write:
@@ -700,7 +733,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   server that dies during a load, before that save, can bring a replaced streamed row back after
   the restart; the load had not reported success.
 
-## 11. Caches and memory
+## 12. Caches and memory
 
 - **Index caches** (`src/index_cache.rs`): byte-bounded LRUs for star-tree, inverted, bloom
   and range indexes (`--index-cache-size`, `--inverted-index-cache-size`,
@@ -811,7 +844,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered
   and is never refused.
 
-## 12. HTTP and Flight APIs
+## 13. HTTP and Flight APIs
 
 - HTTP (`crates/flaredb-server/src/http_api.rs`, `--http host:port`, axum): `POST /query/sql` (JSON result;
   `X-Include-Stats` adds query path and segment counts), `GET /health` (task, recovery and
@@ -837,11 +870,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
   the `--load-tables` directory, not API calls.
 
-## 13. The read replica
+## 14. The read replica
 
 The read replica was removed in Phase 2 (FLA-225) and is to be restored after Phase 3.
 
-## 14. Tests and benchmarks
+## 15. Tests and benchmarks
 
 - `scripts/dev-build cargo test --locked`; layout and commands in `.claude/build-test.md` and
   [`TESTING.md`](TESTING.md). The Iceberg end-to-end tests over the writer's file catalog (local or in-memory `s3://`

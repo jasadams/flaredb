@@ -129,8 +129,20 @@ impl UnsettledCommit {
                 Attempt::Unknown => {}
             }
         }
-        self.running.leave_unresolved();
+        self.leave();
         Ok(MergeOutcome::Nothing)
+    }
+
+    /// Give up on a commit whose outcome is unknown. Its file is named in the
+    /// log: if the commit did not land, no snapshot ever names it and the
+    /// removal of old history cannot find it.
+    fn leave(&mut self) {
+        tracing::warn!(
+            table = self.view.name,
+            called_off_file = self.prepared.file.file_path(),
+            "a merge was called off before the outcome of its commit was known; its file stays"
+        );
+        self.running.leave_unresolved();
     }
 
     /// Send the commit once.
@@ -287,7 +299,7 @@ impl Merger {
             Attempt::Committed => commit.finish(),
             Attempt::Unknown => Ok(MergeOutcome::CommitUnknown(commit)),
             Attempt::CalledOff => {
-                commit.running.leave_unresolved();
+                commit.leave();
                 Ok(MergeOutcome::Nothing)
             }
         }
@@ -598,8 +610,8 @@ impl Merger {
     }
 
     /// Put the merged segment in the place of its inputs, in one step for
-    /// queries. Index folders of the inputs stay: a running query may read
-    /// them.
+    /// queries. Index folders of the inputs stay, for the queries running now;
+    /// they go with the data files a day later (`crate::expiry`).
     fn swap(&self, name: &str, replaced: &[String], merged: SegmentMetadata) -> Result<()> {
         let provider = self
             .providers

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -12,10 +13,13 @@ use flaredb_engine::engine::{Engine, EngineOptions};
 use flaredb_engine::expiry::{RETENTION, expire};
 use flaredb_engine::merge::MergeConfig;
 use flaredb_engine::table_settings::TableSettings;
+use flaredb_engine::upsert::{UpsertConfig, UpsertMode};
 use flaredb_engine::write::SegmentLimits;
 use tokio_util::sync::CancellationToken;
-
-use std::sync::Arc;
+use tracing::field::{Field as LoggedField, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -370,5 +374,329 @@ async fn a_quiet_partition_resumes_at_its_own_place() {
     let partitions = writer.open_partitions(0..2).expect("partitions");
     assert_eq!(partitions[0].saved_offset(), Some(7));
     assert_eq!(partitions[1].saved_offset(), Some(2));
+    engine.shutdown().await;
+}
+
+/// The files of merges called off during their commit, as the merge names them
+/// in the log: no snapshot may name such a file, and then no removal finds it.
+#[derive(Clone, Default)]
+struct CalledOffFiles(Arc<Mutex<BTreeSet<PathBuf>>>);
+
+impl<S: Subscriber> Layer<S> for CalledOffFiles {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        event.record(&mut CalledOffVisitor(&self.0));
+    }
+}
+
+struct CalledOffVisitor<'a>(&'a Mutex<BTreeSet<PathBuf>>);
+
+impl Visit for CalledOffVisitor<'_> {
+    fn record_str(&mut self, field: &LoggedField, value: &str) {
+        if field.name() == "called_off_file" {
+            self.0.lock().expect("files").insert(PathBuf::from(value));
+        }
+    }
+
+    fn record_debug(&mut self, _: &LoggedField, _: &dyn std::fmt::Debug) {}
+}
+
+/// A small repeatable random number generator (splitmix64).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (mixed ^ (mixed >> 31)) % bound
+    }
+}
+
+/// `events` is appended to and merged; `accounts` is an upsert table.
+const TABLES: [&str; 2] = ["events", "accounts"];
+
+/// What the two tables should hold: `events` every row saved, `accounts` the
+/// last city of each id.
+#[derive(Default)]
+struct Expected {
+    events: Vec<(i64, String)>,
+    accounts: std::collections::BTreeMap<i64, String>,
+    offset: i64,
+}
+
+async fn save(engine: &mut Engine, table: &str, random: &mut Random, expected: &mut Expected) {
+    let ids: BTreeSet<i64> = (0..=random.below(8))
+        .map(|_| i64::try_from(random.below(40)).expect("small"))
+        .collect();
+    let city = format!("city-{}", random.below(5));
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.iter().copied().collect::<Vec<_>>())),
+            Arc::new(StringArray::from(vec![city.as_str(); ids.len()])),
+        ],
+    )
+    .expect("rows");
+    let writer = engine
+        .open_writer(table, "topic", SegmentLimits::default())
+        .await
+        .expect("writer");
+    let mut partitions = writer.open_partitions(0..1).expect("partitions");
+    expected.offset += 1;
+    partitions[0]
+        .write(&batch, expected.offset)
+        .await
+        .expect("write");
+    drop((partitions, writer));
+    engine.stop_ingestion(table).await.expect("save");
+    for id in ids {
+        if table == "events" {
+            expected.events.push((id, city.clone()));
+        } else {
+            expected.accounts.insert(id, city.clone());
+        }
+    }
+}
+
+/// Wait until the indexer has nothing to do and merging has stopped changing
+/// the files.
+async fn idle(engine: &Engine) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = Vec::new();
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let builds = engine.index_status();
+        let now: Vec<_> = TABLES.iter().map(|table| segments(engine, table)).collect();
+        if builds.completed == builds.total && now == last {
+            return;
+        }
+        last = now;
+        assert!(Instant::now() < deadline, "the indexer never settled");
+    }
+}
+
+/// The data and delete files each remaining snapshot of `table` names, after
+/// checking that its manifest list, manifests and files are on disk: the
+/// current snapshot's first.
+async fn walk(engine: &mut Engine, table: &str) -> Vec<BTreeSet<PathBuf>> {
+    let sink = Arc::clone(&engine.parts().3.iceberg_sink);
+    let loaded = sink.load_owned_table(table).await.expect("load");
+    let metadata = loaded.metadata();
+    let current = metadata.current_snapshot_id();
+    let mut snapshots: Vec<_> = metadata.snapshots().collect();
+    snapshots.sort_by_key(|snapshot| Some(snapshot.snapshot_id()) != current);
+    let mut named = Vec::new();
+    for snapshot in snapshots {
+        assert!(
+            Path::new(snapshot.manifest_list()).exists(),
+            "'{table}' lost a manifest list"
+        );
+        let list = loaded
+            .manifest_list_reader(snapshot)
+            .load()
+            .await
+            .expect("manifest list");
+        let mut files = BTreeSet::new();
+        for manifest in list.entries() {
+            assert!(
+                Path::new(&manifest.manifest_path).exists(),
+                "'{table}' lost a manifest"
+            );
+            let manifest = loaded
+                .manifest_reader()
+                .read(manifest)
+                .await
+                .expect("manifest");
+            for entry in manifest.entries() {
+                if entry.is_alive() {
+                    let path = PathBuf::from(entry.file_path());
+                    assert!(path.exists(), "'{table}' lost {}", path.display());
+                    files.insert(path);
+                }
+            }
+        }
+        named.push(files);
+    }
+    named
+}
+
+/// Every snapshot's files are there, every live data file has its index
+/// folder, and the tables answer with every row.
+async fn check(engine: &mut Engine, data_dir: &Path, expected: &Expected) {
+    for table in TABLES {
+        walk(engine, table).await;
+        for id in segments(engine, table) {
+            let folder = data_dir.join("tables").join(table).join(&id);
+            assert!(folder.is_dir(), "'{table}' lost the index folder of {id}");
+        }
+    }
+    let mut events = expected.events.clone();
+    events.sort();
+    let events: Vec<_> = events.into_iter().collect();
+    let accounts: Vec<_> = expected.accounts.clone().into_iter().collect();
+    for (table, wanted) in [("events", events), ("accounts", accounts)] {
+        let query = format!("SELECT id, city FROM {table} ORDER BY id, city");
+        let mut got = Vec::new();
+        for batch in engine
+            .session()
+            .sql(&query)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("run")
+        {
+            let cities = datafusion::arrow::compute::cast(batch.column(1), &DataType::Utf8)
+                .expect("city as text");
+            let cities = cities.as_any().downcast_ref::<StringArray>().expect("text");
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ids");
+            for row in 0..batch.num_rows() {
+                got.push((ids.value(row), cities.value(row).to_owned()));
+            }
+        }
+        assert_eq!(got, wanted, "{table}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_file_a_remaining_snapshot_uses_is_ever_deleted() {
+    let called_off = CalledOffFiles::default();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(called_off.clone()),
+    )
+    .expect("no other test sets the subscriber");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let data_dir = directory.path().join("data");
+    let mut random = Random(0x5EED);
+    let mut expected = Expected::default();
+    let mut engine = Engine::open(EngineOptions::new(&data_dir))
+        .await
+        .expect("open");
+    let upsert = TableSettings {
+        upsert: Some(UpsertConfig {
+            mode: UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+        }),
+        ..TableSettings::default()
+    };
+    for (table, settings) in TABLES.into_iter().zip([merging(), upsert]) {
+        engine
+            .create_table(table, &schema(), settings)
+            .await
+            .expect("create");
+        engine
+            .set_inverted(table, &["city".to_owned()])
+            .await
+            .expect("index");
+        save(&mut engine, table, &mut random, &mut expected).await;
+    }
+
+    let (mut removed, mut restarts) = (0, 0);
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for step in 0..120 {
+        let table = TABLES[usize::try_from(random.below(2)).expect("index")];
+        for file in files(&data_dir.join("warehouse"), ".parquet") {
+            if !seen.contains(&file) {
+                eprintln!("DBG step {step} new {}", file.display());
+                seen.insert(file);
+            }
+        }
+        for t in TABLES {
+            for set in walk(&mut engine, t).await {
+                for f in set {
+                    eprintln!(
+                        "DBG named {} {}",
+                        f.file_name().unwrap().to_string_lossy(),
+                        step
+                    );
+                }
+            }
+        }
+        match random.below(10) {
+            x if {
+                eprintln!("DBG step {step} {table} op {x}");
+                false
+            } => {}
+            0..=5 => save(&mut engine, table, &mut random, &mut expected).await,
+            6..=8 => {
+                idle(&engine).await;
+                // As of a moment a day after one of the remaining snapshots,
+                // so that some go and some stay.
+                let sink = Arc::clone(&engine.parts().3.iceberg_sink);
+                let loaded = sink.load_owned_table(table).await.expect("load");
+                let mut times: Vec<i64> = loaded
+                    .metadata()
+                    .snapshots()
+                    .map(|snapshot| snapshot.timestamp_ms())
+                    .collect();
+                times.sort_unstable();
+                let count = u64::try_from(times.len()).expect("count");
+                let time = times[usize::try_from(random.below(count)).expect("index")];
+                let day = i64::try_from(RETENTION.as_millis()).expect("a day");
+                expire(
+                    &sink,
+                    &data_dir,
+                    table,
+                    time + day,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("remove old history");
+                let after = sink.load_owned_table(table).await.expect("load");
+                removed += loaded.metadata().snapshots().len() - after.metadata().snapshots().len();
+                check(&mut engine, &data_dir, &expected).await;
+            }
+            _ => {
+                idle(&engine).await;
+                engine.shutdown().await;
+                drop(engine);
+                engine = Engine::open(EngineOptions::new(&data_dir))
+                    .await
+                    .expect("open again");
+                restarts += 1;
+                check(&mut engine, &data_dir, &expected).await;
+            }
+        }
+    }
+    assert!(removed > 20 && restarts > 3, "{removed} {restarts}");
+
+    // Nothing was killed, so a day after the last save the data and delete
+    // files on disk are the current snapshot's. A restart may have called off a
+    // merge during its commit: that file, by name, may be there too.
+    idle(&engine).await;
+    for table in TABLES {
+        remove_history(&mut engine, table, A_DAY_LATER).await;
+    }
+    check(&mut engine, &data_dir, &expected).await;
+    let called_off: BTreeSet<_> = called_off
+        .0
+        .lock()
+        .expect("files")
+        .iter()
+        .filter_map(|path| path.file_name().map(ToOwned::to_owned))
+        .collect();
+    for table in TABLES {
+        let named = walk(&mut engine, table).await;
+        assert_eq!(named.len(), 1, "{table}");
+        let named: BTreeSet<_> = named[0]
+            .iter()
+            .filter_map(|path| path.file_name().map(ToOwned::to_owned))
+            .collect();
+        let left_over: Vec<_> = files(
+            &data_dir.join("warehouse").join("flaredb").join(table),
+            ".parquet",
+        )
+        .iter()
+        .filter_map(|path| path.file_name().map(ToOwned::to_owned))
+        .filter(|name| !named.contains(name) && !called_off.contains(name))
+        .collect();
+        assert!(left_over.is_empty(), "'{table}' kept {left_over:?}");
+    }
     engine.shutdown().await;
 }
