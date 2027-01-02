@@ -56,6 +56,7 @@ mod prune_probe_cache;
 mod prune_probe_startree_gate;
 mod query_path_e2e;
 mod s3_inmemory_e2e;
+mod scale_check;
 mod segment_pruning_e2e;
 mod selective_scan_cache_e2e;
 mod shared_scan_provider_e2e;
