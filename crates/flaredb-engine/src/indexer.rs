@@ -621,6 +621,11 @@ impl BackgroundIndexer {
         self.merging.is_unresolved(table)
     }
 
+    #[cfg(test)]
+    pub(crate) const fn merge_control(&self) -> &Arc<MergeControl> {
+        &self.merging
+    }
+
     /// `table` was read from Iceberg again, or is gone.
     pub(crate) fn merge_resolved(&self, table: &str) {
         self.merging.resolved(table);

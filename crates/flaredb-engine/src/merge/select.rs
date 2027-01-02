@@ -188,6 +188,27 @@ mod tests {
     }
 
     #[test]
+    fn with_the_default_limits_a_narrow_table_stops_at_rows_and_a_wide_one_at_bytes() {
+        let config = crate::merge::MergeConfig::default();
+        let limits = Limits {
+            rows: config.max_file_rows(),
+            bytes: config.max_file_bytes(),
+        };
+        // Saves of 500,000 rows, at 50 and at 200 bytes a row on disk.
+        for (row_bytes, files, rows) in [(50, 10, 5_000_000), (200, 5, 2_500_000)] {
+            let candidates: Vec<Candidate<u64>> = (0..12)
+                .map(|_| Candidate {
+                    bytes: 500_000 * row_bytes,
+                    ..file(500_000)
+                })
+                .collect();
+            let run = select(&candidates, limits, 100).unwrap();
+            assert_eq!(run.len(), files, "{row_bytes} bytes a row");
+            assert_eq!(run.len() as u64 * 500_000, rows);
+        }
+    }
+
+    #[test]
     fn a_full_file_is_left_out_and_does_not_separate_its_neighbours() {
         assert_eq!(pick(&[750; 3], 100), None);
         assert_eq!(
